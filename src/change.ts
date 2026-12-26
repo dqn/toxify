@@ -36,7 +36,7 @@ function endpoints(git: Git, spec: string): [base: string, head: string] {
   return [parent, commit];
 }
 
-function addedLines(git: Git, base: string, head: string, file: string): Set<number> {
+export function addedLines(git: Git, base: string, head: string, file: string): Set<number> {
   const lines = new Set<number>();
   const diff = git.run([
     "--literal-pathspecs", "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-ext-diff", "--no-color",

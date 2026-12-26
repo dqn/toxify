@@ -10,12 +10,14 @@ import { ExitError } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { ignoreReason } from "./ignore.ts";
+import { judgeLines } from "./lines.ts";
 import { appendLog, loggedTests, type LogRecord } from "./log.ts";
 import { type TypeError, typeErrors } from "./typecheck.ts";
 import { type Judged, judge, type Verdict } from "./verdict.ts";
 import { type Report, runVitest } from "./vitest.ts";
 
 const HELP = `usage: prove-red [options] [<commit> | <base>..<head>] [-- <vitest args>]
+       prove-red lines [options] [<commit> | <base>..<head>] [-- <command>]   (see prove-red lines --help)
 
 Runs the tests a change adds twice, with the change and with its source files reverted, and lists
 the ones that pass both times. Without a commit or a range, the change is what HEAD adds since its
@@ -64,6 +66,7 @@ const started = Date.now();
 let logged: { file: string; record: Omit<LogRecord, "exit" | "ms"> } | undefined;
 
 async function main(): Promise<number> {
+  if (process.argv[2] === "lines") return judgeLines(process.argv.slice(3));
   const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
     tokens: true,

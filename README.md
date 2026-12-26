@@ -58,6 +58,31 @@ Added tests in an `e2e` directory run only with `--e2e`, since they may act on r
 
 Options and exit statuses are in `prove-red --help`.
 
+## Line by line
+
+Reverting the whole change shows that a test notices the change, not that it notices each part of it.
+`prove-red lines` removes the lines the change adds to source files one at a time, runs a command
+each time, and lists the lines the command passes without.
+
+```sh
+prove-red lines                       # with the tests the change adds or edits, in Vitest
+prove-red lines <commit> -- go test ./...
+prove-red lines --source .github HEAD -- node --test scripts/workflow.test.js
+```
+
+```text
+ ✗ src/add.ts:3 if (a > 1e15) throw new Error("too large");
+
+2 added line(s) tried: 1 needed, 1 not needed for the command to pass
+```
+
+It works for any language, since the command decides. Blank lines, comments, and lines a JavaScript
+or TypeScript file does not parse without are skipped. A line of a TypeScript file that only the type
+check needs is not listed. A line without which the command does not finish in time counts as needed.
+
+It only removes whole lines, so it does not tell whether the tests check both sides of a condition.
+For that, use a mutation testing tool for your language.
+
 ## What gets reverted
 
 Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles, package manifests,

@@ -1,4 +1,4 @@
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -69,6 +69,12 @@ export class Repo {
 
   run(args: string[], cwd?: string, env?: Record<string, string>): Promise<Result> {
     return this.start(args, cwd, env).result;
+  }
+
+  /** The running processes whose command line names this repository. */
+  processes(): string[] {
+    const { stdout } = spawnSync("ps", ["-axo", "command"], { encoding: "utf8" });
+    return stdout.split("\n").filter((line) => line.includes(this.dir));
   }
 
   [Symbol.dispose](): void {

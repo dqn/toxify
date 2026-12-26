@@ -52,6 +52,10 @@ export class Copy {
     return fs.readFileSync(path.join(this.dir, name), "utf8");
   }
 
+  write(name: string, text: string): void {
+    fs.writeFileSync(path.join(this.dir, name), text);
+  }
+
   remove(): void {
     fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
   }
