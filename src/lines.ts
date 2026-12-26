@@ -324,7 +324,7 @@ async function tryAll(
 
   const started = Date.now();
   const before = await run();
-  const took = Date.now() - started;
+  const first = Date.now() - started;
   if (before.status !== 0) {
     const end = before.output.trim().split("\n").slice(-20).join("\n");
     throw new ExitError(`the command fails with every line in place:\n${end}`);
@@ -337,9 +337,17 @@ async function tryAll(
     variants > 0 ? `up to ${variants} change(s)` : "",
     tried.length > whole ? `${tried.length - whole} change(s)` : "",
   ].filter(Boolean).join(" and ");
-  const estimate = took * (tried.length + variants);
+  const runs = tried.length + variants;
+  let took = first;
+  if (budget !== undefined && first * (1 + runs) > budget) {
+    // The first run in a new directory can build what later ones find in a cache, as Go's does.
+    const again = Date.now();
+    await run();
+    took = Math.min(first, Date.now() - again);
+  }
+  const estimate = took * runs;
   const about = `${what}, about ${Math.ceil(estimate / 1000)}s`;
-  if (budget !== undefined && took + estimate > budget) {
+  if (budget !== undefined && first + estimate > budget) {
     // Leaves room for runs that take longer than the first one.
     const batches = split(toTry, runsOf, batch, Math.floor((0.8 * budget) / took) - 1);
     const advice = batches
@@ -356,7 +364,7 @@ async function tryAll(
     const text = copy.read(file);
     copy.write(file, mutated);
     try {
-      const { status, timedOut, output } = await run(timeout ?? took * 2 + 10_000);
+      const { status, timedOut, output } = await run(timeout ?? first * 2 + 10_000);
       if (timedOut) return "timeout";
       if (status !== 0) {
         const error = buildError(output);

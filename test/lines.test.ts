@@ -347,6 +347,15 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     expect(nothing.status).toBe(2);
   });
 
+  test("does not take a slow first run, such as one that builds, for the budget", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "1\n2\n3\n" });
+    const built = path.join(repo.dir, "../built");
+    const command = ["--", "sh", "-c", `[ -e '${built}' ] || { sleep 2; touch '${built}'; }`];
+    const { status, stderr } = await repo.run(["lines", "a.txt:1-3", "--budget", "5", ...command]);
+    expect(stderr).toMatch(/trying 3 line\(s\), about [12]s/);
+    expect(status).toBe(1);
+  });
+
   test("stops before a run over the budget, and takes the batches it names", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "1\n2\n\n3\n4\n5\n6\n7\n8\n" });
     const slow = ["--", "node", "-e", "setTimeout(() => {}, 1000)"];
