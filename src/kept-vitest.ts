@@ -1,6 +1,6 @@
 import path from "node:path";
-import type { Runner, Started } from "./child.ts";
-import type { Reply, Request } from "./vitest-process.ts";
+import type { Limits, Runner, Started } from "./child.ts";
+import type { RelatedRequest, Reply, Request, RunRequest } from "./vitest-process.ts";
 import { type Failure, inOrder, reportingTo } from "./vitest.ts";
 
 const PROCESS = path.join(import.meta.dirname, `vitest-process${path.extname(import.meta.filename)}`);
@@ -23,7 +23,7 @@ export function vitestArguments(command: string[]): string[] | undefined {
 /**
  * A Vitest that stays between runs, which saves the start of one for each. It runs the test files in
  * new processes or threads each time, so what stays is the config, the global setup, and the
- * transformed files that did not change.
+ * transformed files that did not change. File names, given and returned, are relative to the root.
  */
 export class KeptVitest {
   readonly #process: Started;
@@ -34,20 +34,29 @@ export class KeptVitest {
     this.#process = runner.start(process.execPath, [PROCESS, ...args], cwd, env);
   }
 
-  /** Run the tests, given and returned relative to the root. "ended" is for one that cannot run them. */
-  async run({ changed, tests }: { changed: string[]; tests?: string[] | undefined }, timeoutMs?: number): Promise<Reply | "timeout" | "ended"> {
-    const absolute = (names: string[]) => names.map((name) => path.join(this.#root, name));
-    const relative = (names: string[]) => names.map((name) => path.relative(this.#root, name).split(path.sep).join("/"));
-    const request: Request = { changed: absolute(changed), ...(tests && { tests: absolute(tests) }) };
-    const reply = await this.#process.ask<Request, Reply>(request, timeoutMs);
+  #absolute = (names: string[]) => names.map((name) => path.join(this.#root, name));
+  #relative = (names: string[]) => names.map((name) => path.relative(this.#root, name).split(path.sep).join("/"));
+
+  /** Run the tests. "ended" is for one that cannot run them. */
+  async run(request: RunRequest, limits: Limits): Promise<Reply | "timeout" | "ended"> {
+    const { changed, tests } = request;
+    const absolute: Request = { ...request, changed: this.#absolute(changed), ...(tests && { tests: this.#absolute(tests) }) };
+    const reply = await this.#process.ask<Request, Reply>(absolute, limits);
     if (typeof reply === "string") return reply;
     const failed = reply.failed.map(({ file, line, name, message }): Failure => ({
-      file: relative([file])[0]!,
+      file: this.#relative([file])[0]!,
       line,
       name,
       message: (message.trim().split("\n")[0] ?? "").replaceAll(this.#root + path.sep, ""),
     }));
-    return { passed: reply.passed, ran: relative(reply.ran), failing: relative(reply.failing), failed: inOrder(failed) };
+    const took = Object.fromEntries(Object.entries(reply.took).map(([name, ms]) => [this.#relative([name])[0]!, ms]));
+    return { ...reply, took, failing: this.#relative(reply.failing), failed: inOrder(failed) };
+  }
+
+  /** The test files that import any of the files, themselves or through others. */
+  async related(files: string[]): Promise<string[] | undefined> {
+    const reply = await this.#process.ask<RelatedRequest, string[]>({ related: this.#absolute(files) });
+    return typeof reply === "string" ? undefined : this.#relative(reply);
   }
 
   async close(): Promise<void> {

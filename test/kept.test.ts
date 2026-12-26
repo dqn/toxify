@@ -72,8 +72,7 @@ describe.concurrent("karaburi lines with a Vitest that it keeps", () => {
       const fresh = await repo.run(["lines", "--fresh", ...args]);
       const { lines } = JSON.parse(kept.stdout) as { lines: { verdict: string }[] };
       expect(JSON.parse(kept.stdout)).toEqual(JSON.parse(fresh.stdout));
-      // One to keep, and one for each that survives.
-      expect(some).toBe(1 + lines.filter(({ verdict }) => verdict === "survived").length);
+      expect(some).toBe(1);
       expect(starts(repo)).toBe(1 + lines.filter(({ verdict }) => verdict !== "skipped").length);
       expect(kept.status).toBe(1);
     });
@@ -87,7 +86,7 @@ export default () => {
 };
 `;
     using repo = new Repo({ ...files, "vitest.config.ts": CONFIG('globalSetup: "src/test-setup.ts"'), "src/test-setup.ts": setup, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, ""), "src/b.test.ts": "" });
-    const { stdout } = await repo.run(["lines", "--json", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+    const { stdout } = await repo.run(["lines", "--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
     const { lines } = JSON.parse(stdout) as { lines: { line: number; verdict: string }[] };
     expect(lines.map(({ line, verdict }) => [line, verdict])).toEqual([[1, "killed"], [7, "survived"]]);
   });
@@ -107,6 +106,32 @@ test("once", () => {
     const { stdout, stderr } = await repo.run(["lines", "--jobs", "1", "--whole-lines", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src/a.test.ts"]);
     expect(verdicts(stdout)).toMatchObject({ "src/a.ts:1": "killed", "src/a.ts:3": "survived", "src/a.ts:7": "survived" });
     expect(stderr).toContain("starting Vitest for each run, since the tests fail in one that keeps running");
+  });
+
+  for (const [name, loads] of [
+    ["imports", 'import { limits } from "./src/a.ts";\nconst count = limits.length;\n'],
+    ["reads", 'const count = fs.readFileSync("src/a.ts", "utf8").includes("[1, 2]") ? 2 : 0;\n'],
+  ] as const) {
+    test(`tries what passes again with a new one when the config ${name} the file`, async ({ expect }) => {
+      const config = CONFIG().replace("export default", `${loads}if (count !== 2) throw new Error("limits");\nexport default`);
+      using repo = new Repo({ ...files, "vitest.config.ts": config, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, "") });
+      const { stdout } = await repo.run(["lines", "--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+      expect(linesOf(stdout)).toEqual([[1, "killed"], [7, "survived"]]);
+    });
+  }
+
+  test("tries what passes again with a new one when a plugin hides the changes from it", async ({ expect }) => {
+    const plugin = `const seen = new Map();
+const load = (id) => {
+  if (!id.endsWith("/a.ts")) return;
+  if (!seen.has(id)) seen.set(id, fs.readFileSync(id, "utf8"));
+  return seen.get(id);
+};
+`;
+    const config = CONFIG().replace("export default {", `${plugin}export default { plugins: [{ name: "seen", enforce: "pre", load }],`);
+    using repo = new Repo({ ...files, "vitest.config.ts": config });
+    const { stdout } = await repo.run(["lines", "--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+    expect(linesOf(stdout)).toEqual([[1, "killed"], [7, "survived"]]);
   });
 
   test("tries again what it noticed before a run that does not finish", async ({ expect }) => {

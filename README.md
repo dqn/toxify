@@ -174,10 +174,13 @@ is taken as it is, so write a line break as a line break, not as `\n`.
 Each line and each change is a run of the command, so name one that runs only the tests that matter.
 Vitest runs in two copies at once, and any other command in one; `--jobs <n>` changes that.
 
-To save its start, `karaburi lines` keeps one Vitest running in each copy (Vitest 4 or later) and runs
-the tests in it again after each change. What passes there runs once more in a new Vitest, and at the
-end the tests that failed have to pass there without a change; otherwise those changes are tried
-again, each in a new Vitest. `--fresh` starts a new one for every run.
+To save its start, `karaburi lines` keeps one Vitest running in each copy (Vitest 4 or later) and
+runs the tests in it again after each change. What passes there runs once more in a new Vitest when
+that could tell more: when the config or a global setup can load the changed file, or as long as
+nothing has shown that the running one sees changes to it. At the end the tests that failed have to
+pass there without a change; otherwise those changes are tried again, each in a new Vitest.
+`--fresh` starts a new one for every run. The type check runs beside the tests, and keeps one
+TypeScript running up to version 6.
 
 `--skip <file>:<lines>` leaves lines out. With `--budget <seconds>`, `karaburi lines` stops before
 runs that would take longer. For a command it then names the parts to run one after another, such as

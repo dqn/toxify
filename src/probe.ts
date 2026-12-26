@@ -7,6 +7,8 @@ export type Probe = {
   text: string;
   /** The test files that reached each offset, after the run, or undefined where that cannot be told. */
   reached: () => (Set<string> | undefined)[];
+  /** Whether a test file loaded the module in that run. */
+  loaded: () => boolean;
 };
 
 type Place = {
@@ -50,6 +52,7 @@ export function probed(file: string, text: string, offsets: number[], out: strin
   if (!parse(file, result)) return undefined;
   return {
     text: result,
+    loaded: () => readNotes(out).files.has(LOADED),
     reached: () => {
       const { files, unknown, shared } = readNotes(out);
       return wanted.map(({ id, onLoad }) => (unknown.has(id) || (onLoad && shared) ? undefined : (files.get(id) ?? new Set())));

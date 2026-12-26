@@ -17,7 +17,7 @@ process.exit();
 
 /**
  * The tests that import any of the files, themselves or through others, or undefined when the
- * Vitest of `cwd` cannot tell. It leaves out e2e tests, which can act on real services.
+ * Vitest of `cwd` cannot tell.
  */
 export async function relatedTests(runner: Runner, copy: Copy, cwd: string, files: string[]): Promise<string[] | undefined> {
   const out = path.join(copy.dir, ".git/karaburi-related.json");
@@ -26,5 +26,8 @@ export async function relatedTests(runner: Runner, copy: Copy, cwd: string, file
   if (!fs.existsSync(out)) return undefined;
   const found = JSON.parse(fs.readFileSync(out, "utf8")) as string[];
   fs.rmSync(out);
-  return [...new Set(found)].map((name) => path.relative(copy.dir, name).split(path.sep).join("/")).filter((name) => !isE2e(name));
+  return found.map((name) => path.relative(copy.dir, name).split(path.sep).join("/"));
 }
+
+/** Leaves out e2e tests, which can act on real services. */
+export const withoutE2e = (tests: string[]): string[] => [...new Set(tests)].filter((name) => !isE2e(name));

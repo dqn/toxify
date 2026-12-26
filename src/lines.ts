@@ -11,7 +11,7 @@ import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { readReplacements } from "./replace.ts";
 import { chosen, eachOf, type Line, replacementsIn, runsOf, type Trial, trialsIn } from "./trials.ts";
-import { Attempts } from "./try.ts";
+import { Attempts, copiesFor } from "./try.ts";
 import { linesAround } from "./variants.ts";
 
 export const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
@@ -60,7 +60,7 @@ options:
   --batch <k>/<n>      only try the k-th of n parts of the lines
   --jobs <n>           try this many at once, each in a copy of its own (default: 2 with Vitest, and
                        otherwise 1)
-  --fresh              start Vitest anew for each run, instead of only for what passes in one that stays
+  --fresh              start Vitest anew for each run, instead of keeping one running in each copy
   --json               print the result as JSON
   -h, --help           print this help
 
@@ -137,9 +137,13 @@ export async function judgeLines(argv: string[]): Promise<number> {
   const commits = targets.length === 0 && positionals[0] ? committed(git, positionals[0]) : undefined;
 
   const runner = new Runner();
-  const copy = new Copy(git, commits?.head);
-  let attempts: Attempts | undefined;
+  const copies = Copy.several(git, commits?.head, values.list ? 1 : copiesFor(given, jobs));
+  const options = { timeout, budget, jobs, keep: !values.fresh, everyFailure: values.only.length > 0 };
+  const attempts = new Attempts(runner, copies, path.relative(git.root, cwd), options);
   try {
+    const words = given.length > 0 ? ({ dir }: Copy) => given.map((word) => inCopy(word, git.root, dir)) : undefined;
+    if (!values.list) attempts.prepare(words);
+    const copy = await copies[0]!;
     log(`tree ${copy.git.run(["rev-parse", `${copy.commit}^{tree}`]).trim()}`);
     const scope = targets.length > 0
       ? givenLines(copy, git, cwd, targets)
@@ -169,10 +173,9 @@ export async function judgeLines(argv: string[]): Promise<number> {
       return 0;
     }
     if (toTry.length > 0) {
-      const options = { timeout, budget, jobs, keep: !values.fresh, everyFailure: values.only.length > 0, changed: [...scope.files.keys(), ...scope.tests], toTry, batch };
-      attempts = new Attempts(runner, copy, path.relative(git.root, cwd), options);
-      if (given.length > 0) await attempts.withCommand(({ dir }) => given.map((word) => inCopy(word, git.root, dir)), trials);
-      else await attempts.withTests(scope.tests, trials);
+      const all = { changed: [...scope.files.keys(), ...scope.tests], toTry, batch };
+      if (words) await attempts.withCommand(words, trials, all);
+      else await attempts.withTests(scope.tests, trials, all);
     }
     const lines = trials.flatMap((trial) => [
       trial.line,
@@ -194,8 +197,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
     );
     return lines.some((line) => line.verdict === "survived") ? 1 : 0;
   } finally {
-    await attempts?.close();
-    copy.remove();
+    await attempts.close();
   }
 }
 
@@ -243,7 +245,7 @@ function changedLines(
   const outside = change.reverted.filter((name) => !inCwd(name));
   if (outside.length > 0) log(`not tried, outside the current directory: ${outside.join(", ")}`);
   const tests = [...change.addedLines.keys()].filter((name) => inCwd(name) && !isE2e(name));
-  const files = change.reverted.filter((name) => inCwd(name) && copy.hasFile(name));
+  const files = copy.filesAmong(change.reverted.filter(inCwd));
   return {
     label,
     tests,

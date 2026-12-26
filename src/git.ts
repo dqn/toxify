@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { ExitError } from "./errors.ts";
 
 export class Git {
@@ -30,6 +30,21 @@ export class Git {
       throw new ExitError(`git ${args[0]} failed: ${(result.stderr || String(result.error)).trim()}`);
     }
     return result.stdout;
+  }
+
+  /** Run one that takes long, while other things go on. */
+  async wait(args: string[]): Promise<string> {
+    const child = spawn("git", args, { cwd: this.root, env: { ...process.env, ...this.#env }, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    let errors = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => (output += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk) => (errors += chunk));
+    const status = await new Promise((resolve) => {
+      child.on("error", (error) => resolve(String(error)));
+      child.on("close", resolve);
+    });
+    if (status !== 0) throw new ExitError(`git ${args[0]} failed: ${errors.trim() || status}`);
+    return output;
   }
 
   /** The names a command prints with `-z`. */

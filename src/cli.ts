@@ -131,7 +131,7 @@ async function main(): Promise<number> {
   if (dirty.length > 0) log(`uncommitted changes are left out: ${dirty.join(", ")}`);
 
   const runner = new Runner();
-  const copy = new Copy(git, change.head);
+  const copy = await Copy.create(git, change.head);
   try {
     const directory = path.join(copy.dir, path.relative(git.root, cwd));
     const judged = await judgeIn(copy, directory, { runner, change, files, args: passed });
@@ -146,7 +146,7 @@ async function main(): Promise<number> {
     }
     return judged.some((test) => test.verdict === "broken") ? 2 : 0;
   } finally {
-    copy.remove();
+    await copy.remove();
   }
 }
 

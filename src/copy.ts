@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { Git } from "./git.ts";
 
+/** Four take half as long as one, and more do not help. */
+const CHECKOUT_WORKERS = Math.min(4, os.availableParallelism());
+
 /** Entries of node_modules that tools and package managers write to while they run. */
 const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-lock\.json|yarn-)/;
 
@@ -20,9 +23,22 @@ export class Copy {
   /** The ID of the commit it has, which only its own repository knows for the original's files. */
   readonly commit: string;
   readonly #original: Git;
+  /** What Git ignores in the original, and the scripts of pnpm there that were read so far. */
+  readonly #ignored: Promise<string[]>;
+  readonly #scripts: Map<string, string>;
+
+  static create(original: Git, commit?: string): Promise<Copy> {
+    return new Copy(original, commit).#fill();
+  }
+
+  /** Copies of the same files, made at the same time. */
+  static several(original: Git, commit: string | undefined, count: number): Promise<Copy>[] {
+    const first = new Copy(original, commit);
+    return [first.#fill(), ...Array.from({ length: count - 1 }, () => first.another())];
+  }
 
   /** `known` is a copy whose repository has the commit. */
-  constructor(original: Git, commit?: string, known?: Copy) {
+  private constructor(original: Git, commit?: string, known?: Copy) {
     this.#original = original;
     try {
       const format = original.run(["rev-parse", "--show-object-format"]).trim();
@@ -32,19 +48,32 @@ export class Copy {
       fs.mkdirSync(path.join(gitDir, "objects/info"), { recursive: true });
       const alternates = [path.resolve(original.root, objects), ...(known ? [path.join(known.dir, ".git/objects")] : [])];
       fs.writeFileSync(path.join(gitDir, "objects/info/alternates"), `${alternates.join("\n")}\n`);
-      fs.appendFileSync(path.join(gitDir, "config"), "[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n");
+      fs.appendFileSync(path.join(gitDir, "config"), `[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n[checkout]\n\tworkers = ${CHECKOUT_WORKERS}\n`);
       this.commit = commit ?? this.#commitOriginal();
-      this.git.run(["checkout", "-q", "--detach", this.commit]);
-      this.#linkIgnored();
+      const ignored = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
+      this.#ignored = known ? known.#ignored : original.wait(ignored).then((names) => names.split("\0").filter(Boolean));
+      this.#ignored.catch(() => {});
+      this.#scripts = known ? known.#scripts : new Map();
     } catch (error) {
-      this.remove();
+      fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
+      throw error;
+    }
+  }
+
+  async #fill(): Promise<this> {
+    try {
+      await this.git.wait(["checkout", "-q", "--detach", this.commit]);
+      this.#linkIgnored(await this.#ignored);
+      return this;
+    } catch (error) {
+      await this.remove();
       throw error;
     }
   }
 
   /** Another copy of the same files. */
-  another(): Copy {
-    return new Copy(this.#original, this.commit, this);
+  async another(): Promise<Copy> {
+    return new Copy(this.#original, this.commit, this).#fill();
   }
 
   /** Make `files` what they are in `commit`, deleting the ones it does not have. */
@@ -64,8 +93,15 @@ export class Copy {
 
   /** Whether the commit has a regular file of this name. Writing to a link would change its target. */
   hasFile(name: string): boolean {
-    const entries = this.git.names(["--literal-pathspecs", "ls-files", "-s", "-z", "--", name]);
-    return entries.some((entry) => entry.startsWith("100") && entry.endsWith(`\t${name}`));
+    return this.filesAmong([name]).length > 0;
+  }
+
+  /** The names that are ones of regular files in the commit. */
+  filesAmong(names: string[]): string[] {
+    if (names.length === 0) return [];
+    const entries = this.git.names(["--literal-pathspecs", "ls-files", "-s", "-z", "--", ...names]);
+    const files = new Set(entries.filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
+    return names.filter((name) => files.has(name));
   }
 
   read(name: string): string {
@@ -76,8 +112,8 @@ export class Copy {
     fs.writeFileSync(path.join(this.dir, name), text);
   }
 
-  remove(): void {
-    fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
+  async remove(): Promise<void> {
+    await fs.promises.rm(this.dir, { recursive: true, force: true, maxRetries: 3 });
   }
 
   /** Commit the original's files, other than ignored ones, to this repository alone. */
@@ -102,9 +138,8 @@ export class Copy {
     return this.git.run([...author, "commit-tree", tree, "-p", head, "-m", "The files as they are"]).trim();
   }
 
-  #linkIgnored(): void {
+  #linkIgnored(ignored: string[]): void {
     const { root } = this.#original;
-    const ignored = this.#original.names(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
     for (const entry of ignored) {
       const name = entry.replace(/\/$/, "");
       const from = path.join(root, name);
@@ -133,7 +168,8 @@ export class Copy {
    * what it starts in the original: the copy has no node_modules/.pnpm. False for any other file.
    */
   #writeScript(source: string, target: string): boolean {
-    const script = fs.readFileSync(source, "utf8");
+    const script = this.#scripts.get(source) ?? fs.readFileSync(source, "utf8");
+    this.#scripts.set(source, script);
     const started = script.startsWith("#!/bin/sh") && [...script.matchAll(STARTED)].at(-1)?.[1];
     if (!started) return false;
     const program = path.resolve(path.dirname(source), started);
