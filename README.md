@@ -104,6 +104,20 @@ These are the changes to conditions and arguments, one at a time:
 | the condition of an `if` or a `?:` | `true`, and `false` |
 | an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
 
+To try changes of your own instead, in any language, give a regular expression, and what to put in
+place of its matches:
+
+```sh
+karaburi lines ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
+karaburi lines src/add.ts:1-9 --sub ' && strict' -- vitest run src/add.test.ts   # without it
+karaburi lines src/add.ts:1-9 --sub '(\w+), (\w+)' --to '$2, $1' -- vitest run src/add.test.ts
+karaburi lines src/add.ts:1-9 --sub-literal 'a[0]' --to 'a[1]' -- vitest run src/add.test.ts
+```
+
+Each match is one change. `--sub` can be repeated, and `--to` belongs to the one before it. `^` and
+`$` match at each line, and a match can span lines. Apart from `$1`, `$<name>`, `$&`, and `$$`, `--to`
+is taken as it is, so write a line break as a line break, not as `\n`.
+
 Not every change is a missing test: one that leaves the behavior as it was, such as dropping a check
 that only saves time, always passes. Each one is another run of the command, so `--whole-lines`
 turns them off. For more kinds of changes, use a mutation testing tool for your language.

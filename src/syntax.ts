@@ -25,6 +25,12 @@ export function emptyLines(file: string, lines: string[]): Set<number> {
   return empty;
 }
 
+/** The offset each line starts at. */
+export const lineStarts = (text: string): number[] => [0, ...[...text.matchAll(/\n/g)].map((match) => match.index + 1)];
+
+/** The number of the line an offset is on. */
+export const lineAt = (starts: number[], offset: number): number => starts.findLastIndex((start) => start <= offset) + 1;
+
 /** The syntax tree of a JavaScript or TypeScript file, or undefined when it does not parse. */
 export function parse(file: string, text: string): Program | undefined {
   const { program, errors } = parseSync(path.basename(file), text);

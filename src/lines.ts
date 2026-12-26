@@ -7,6 +7,7 @@ import { Copy } from "./copy.ts";
 import { ExitError } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
+import { type Replacement, readReplacements, replaced } from "./replace.ts";
 import { emptyLines, parses } from "./syntax.ts";
 import { typeErrors } from "./typecheck.ts";
 import { variants } from "./variants.ts";
@@ -32,6 +33,10 @@ options:
   --source <pathspec>  also try the changed files it matches, such as .github (repeatable)
   --keep <pathspec>    do not try the changed files it matches (repeatable)
   --whole-lines        only remove lines
+  --sub <regex>        only try the lines without each match of this (repeatable)
+  --sub-literal <text> the same, for plain text
+  --to <text>          put this in place of the matches of the --sub before it; after a --sub,
+                       $1 and $<name> stand for its groups
   --timeout <seconds>  stop a run after this long, and count it as one that fails
                        (default: twice the time the command takes, plus 10)
   --json               print the result as JSON
@@ -54,7 +59,8 @@ type Verdict = "killed" | "types" | "timeout" | "survived" | "skipped";
 type Line = { file: string; line: number; text: string; change?: { from: string; to: string }; verdict: Verdict };
 /** The lines to try by file, and the tests to run when no command is given. */
 type Scope = { label: string; files: Map<string, Set<number>>; tests: string[] };
-type Trial = { line: Line; mutated: string; variants: Trial[] };
+/** `given` is the option that asks for it. */
+type Trial = { line: Line; mutated: string; variants: Trial[]; given?: string };
 
 const TARGET = /^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/;
 
@@ -64,14 +70,18 @@ export async function judgeLines(argv: string[]): Promise<number> {
   const separator = argv.indexOf("--");
   const own = separator === -1 ? argv : argv.slice(0, separator);
   const given = separator === -1 ? [] : argv.slice(separator + 1);
-  const { values, positionals } = parseArgs({
+  const { values, positionals, tokens } = parseArgs({
     args: own,
+    tokens: true,
     allowPositionals: true,
     options: {
       since: { type: "string" },
       source: { type: "string", multiple: true, default: [] },
       keep: { type: "string", multiple: true, default: [] },
       "whole-lines": { type: "boolean", default: false },
+      sub: { type: "string", multiple: true },
+      "sub-literal": { type: "string", multiple: true },
+      to: { type: "string", multiple: true },
       timeout: { type: "string" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -81,6 +91,10 @@ export async function judgeLines(argv: string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return 0;
   }
+  const replacements = readReplacements(
+    tokens.filter((token) => token.kind === "option").filter(({ name }) => name === "to" || name.startsWith("sub")),
+  );
+  if (values["whole-lines"] && replacements.length > 0) throw new ExitError("--whole-lines goes without --sub");
   const targets = positionals.filter((name) => TARGET.test(name));
   if (positionals.length > (targets.length || 1)) {
     throw new ExitError(`expected one commit or range, or lines of files, got ${positionals.join(" ")}`);
@@ -109,14 +123,21 @@ export async function judgeLines(argv: string[]): Promise<number> {
     if (dirty.length > 0) log(`uncommitted changes are left out: ${dirty.join(", ")}`);
     const trials = [...scope.files].flatMap(([file, lines]) => {
       const text = copy.read(file);
-      return text.includes("\0") ? [] : trialsIn(file, text, lines, !values["whole-lines"]);
+      if (text.includes("\0")) return [];
+      if (replacements.length > 0) return replacementsIn(file, text, lines, replacements);
+      return trialsIn(file, text, lines, !values["whole-lines"]);
     });
+    for (const { given } of replacements.filter(({ given }) => !trials.some((trial) => trial.given === given))) {
+      log(`nothing to change for ${given}`);
+    }
     if (trials.some((trial) => trial.line.verdict !== "skipped" || trial.variants.length > 0)) {
       if (given.length === 0 && scope.tests.length === 0) {
         throw new ExitError(`${scope.label} changes no test here; name a command that tests it after --`);
       }
       const command = given.length > 0 ? given : ["vitest", "run", "--bail=1", ...scope.tests.map((name) => path.join(copy.dir, name))];
       await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, timeout, trials });
+    } else if (replacements.length > 0) {
+      throw new ExitError(`nothing to change in ${scope.label}`);
     } else if (targets.length > 0) {
       throw new ExitError(`no line to try in ${scope.label}: each is blank, a comment, or one the file does not parse without`);
     }
@@ -127,7 +148,10 @@ export async function judgeLines(argv: string[]): Promise<number> {
     process.stdout.write(
       values.json
         ? `${JSON.stringify({ change: scope.label, lines }, null, 2)}\n`
-        : describe(lines, targets.length > 0 ? "line(s)" : "added line(s)") || `${scope.label} adds no line to try here\n`,
+        : describe(lines, {
+            whole: targets.length > 0 ? "line(s) tried" : "added line(s) tried",
+            changed: replacements.length > 0 ? "change(s) tried" : "change(s) to conditions and arguments",
+          }) || `${scope.label} adds no line to try here\n`,
     );
     return lines.some((line) => line.verdict === "survived") ? 1 : 0;
   } finally {
@@ -199,6 +223,25 @@ function trialsIn(file: string, text: string, wanted: Set<number>, withVariants:
     });
 }
 
+/** The changes the replacements make to the lines that hold code. */
+function replacementsIn(file: string, text: string, wanted: Set<number>, replacements: Replacement[]): Trial[] {
+  const all = text.split("\n");
+  const empty = emptyLines(file, all);
+  const checked = parses(file, text);
+  const found = new Map<string, Trial>();
+  for (const replacement of replacements) {
+    for (const { line, from, to, text: mutated } of replaced(text, wanted, replacement)) {
+      if (empty.has(line - 1) || found.has(mutated)) continue;
+      const verdict = checked && !parses(file, mutated) ? "skipped" : "killed";
+      const change = { from, to };
+      if (verdict === "skipped") log(`not tried, the file does not parse with it: ${file}:${line} ${summary(change)}`);
+      const entry = { file, line, text: all[line - 1]!.trim(), change, verdict } as const;
+      found.set(mutated, { line: entry, mutated, variants: [], given: replacement.given });
+    }
+  }
+  return [...found.values()].sort((a, b) => a.line.line - b.line.line);
+}
+
 /** The text with a line left empty, so that the others keep their numbers. */
 function without(text: string, line: number): string {
   const lines = text.split("\n");
@@ -223,10 +266,15 @@ async function tryAll(
     const end = before.output.trim().split("\n").slice(-20).join("\n");
     throw new ExitError(`the command fails with every line in place:\n${end}`);
   }
-  const whole = trials.filter((trial) => trial.line.verdict !== "skipped").length;
-  const changed = trials.reduce((sum, trial) => sum + trial.variants.length, 0);
-  const what = `${whole} line(s)${changed > 0 ? ` and up to ${changed} change(s)` : ""}`;
-  log(`trying ${what}, about ${Math.ceil((took * (whole + changed)) / 1000)}s`);
+  const tried = trials.filter((trial) => trial.line.verdict !== "skipped");
+  const whole = tried.filter((trial) => !trial.line.change).length;
+  const variants = trials.reduce((sum, trial) => sum + trial.variants.length, 0);
+  const what = [
+    whole > 0 ? `${whole} line(s)` : "",
+    variants > 0 ? `up to ${variants} change(s)` : "",
+    tried.length > whole ? `${tried.length - whole} change(s)` : "",
+  ].filter(Boolean).join(" and ");
+  log(`trying ${what}, about ${Math.ceil((took * (tried.length + variants)) / 1000)}s`);
 
   const known = new Map<string, Set<string>>();
   const typesIn = async (file: string) => (await typeErrors(runner, copy.dir, [file])).map((error) => JSON.stringify(error));
@@ -258,13 +306,13 @@ async function tryAll(
 }
 
 /** What was tried, or nothing. */
-function describe(lines: Line[], what: string): string {
+function describe(lines: Line[], what: { whole: string; changed: string }): string {
   const tried = lines.filter((line) => line.verdict !== "skipped");
   if (tried.length === 0) return "";
   const survived = tried.filter((line) => line.verdict === "survived");
   const listed = [...Map.groupBy(survived, (line) => `${line.file}:${line.line} ${line.text}`)].flatMap(([line, found]) => [
     ` ✗ ${line}`,
-    ...found.flatMap(({ change }) => (change ? [`     with \`${short(change.from)}\` replaced by \`${short(change.to)}\``] : [])),
+    ...found.flatMap(({ change }) => (change ? [`     ${summary(change)}`] : [])),
   ]);
   const sum = (of: Line[], what: string, noticed: string, not: string) => {
     if (of.length === 0) return [];
@@ -278,11 +326,14 @@ function describe(lines: Line[], what: string): string {
   return [
     ...listed,
     ...(listed.length > 0 ? [""] : []),
-    ...sum(tried.filter((line) => !line.change), `${what} tried`, "needed", "not needed for the command to pass"),
-    ...sum(tried.filter((line) => line.change), "change(s) to conditions and arguments", "noticed", "not noticed"),
+    ...sum(tried.filter((line) => !line.change), what.whole, "needed", "not needed for the command to pass"),
+    ...sum(tried.filter((line) => line.change), what.changed, "noticed", "not noticed"),
     "",
   ].join("\n");
 }
+
+const summary = ({ from, to }: { from: string; to: string }): string =>
+  to === "" ? `without \`${short(from)}\`` : `with \`${short(from)}\` replaced by \`${short(to)}\``;
 
 function short(code: string): string {
   const line = code.replace(/\s+/g, " ");

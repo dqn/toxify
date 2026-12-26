@@ -226,6 +226,45 @@ describe.concurrent("karaburi lines", () => {
     expect(named.status).toBe(2);
   });
 
+  test("tries only the changes it is given", async ({ expect }) => {
+    const check = `import fs from "node:fs";\nif (!/retries: [1-9]/.test(fs.readFileSync("ci.yml", "utf8"))) process.exit(1);\n`;
+    using repo = new Repo({ "check.mjs": check, "ci.yml": "# 3 tries\nretries: 3\ncache: true\n" });
+    const run = (...args: string[]) => repo.run(["lines", "ci.yml:1-3", ...args, "--", "node", "check.mjs"]);
+
+    const { stdout, stderr, status } = await run("--sub", "\\d", "--to", "0", "--sub", "\\d", "--to", "1", "--sub-literal", ": true", "--sub", "nope");
+    expect(stdout).toBe(
+      [
+        " ✗ ci.yml:2 retries: 3",
+        "     with `3` replaced by `1`",
+        " ✗ ci.yml:3 cache: true",
+        "     without `: true`",
+        "",
+        "3 change(s) tried: 1 noticed, 2 not noticed",
+        "",
+      ].join("\n"),
+    );
+    expect(stderr).toContain("trying 3 change(s)");
+    expect(stderr).toContain("nothing to change for --sub nope");
+    expect(status).toBe(1);
+
+    const none = await run("--sub", "nope");
+    expect(none.stderr).toContain("nothing to change in ci.yml:1-3");
+    expect(none.status).toBe(2);
+  });
+
+  test("names a given change that the file does not parse with", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+    const { stdout, stderr, status } = await repo.run(["lines", "--json", "HEAD", "--sub", " \\+ b", "--sub", "\\+"]);
+    expect(changes(stdout)).toEqual({ "5:  + b -> ": "killed", "5: + -> ": "skipped" });
+    expect(stderr).toContain("not tried, the file does not parse with it: src/add.ts:5 without `+`");
+    expect(status).toBe(0);
+
+    const broken = await repo.run(["lines", "HEAD", "--sub", "\\+"]);
+    expect(broken.stderr).toContain("nothing to change in HEAD");
+    expect(broken.status).toBe(2);
+  });
+
   test("works from a Git hook of another repository", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
@@ -301,6 +340,8 @@ describe.concurrent("karaburi lines", () => {
     ["no command after --", ["HEAD", "--"], "expected a command"],
     ["a timeout that is no number", ["--timeout", "soon"], "--timeout takes seconds"],
     ["an unknown option, with its own help", ["--nope"], "usage: karaburi lines"],
+    ["whole lines beside a change", ["--whole-lines", "--sub", "a"], "--whole-lines goes without --sub"],
+    ["a --to alone", ["--to", "a"], "--to goes right after"],
     ["a commit beside lines", ["HEAD", "src/add.ts:1", "--", "true"], "expected one commit or range, or lines of files"],
     ["a base beside a commit", ["--since", "HEAD", "HEAD"], "--since goes without a commit"],
     ["a base beside lines", ["--since", "HEAD", "src/add.ts:1", "--", "true"], "--since goes without a commit"],

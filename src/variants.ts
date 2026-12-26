@@ -1,8 +1,8 @@
 import type { Argument, Expression } from "oxc-parser";
 import { Visitor } from "oxc-parser";
-import { parse, parses } from "./syntax.ts";
+import { lineAt, lineStarts, parse, parses } from "./syntax.ts";
 
-/** A change to a condition or an argument. */
+/** A file with one change in it. */
 export type Variant = {
   /** The line the replaced code starts on. */
   line: number;
@@ -24,12 +24,11 @@ const OPPOSITES: Record<string, string> = { "===": "!==", "!==": "===", "==": "!
  */
 export function variants(file: string, text: string, lines: Set<number>): Variant[] {
   if (parses(file, text) !== true) return [];
-  const starts = [0, ...[...text.matchAll(/\n/g)].map((match) => match.index + 1)];
-  const lineAt = (offset: number) => starts.findLastIndex((start) => start <= offset) + 1;
+  const starts = lineStarts(text);
   const found = new Map<string, Variant>();
   const code = ({ start, end }: Span) => text.slice(start, end);
   const replace = (span: Span, to: string) => {
-    const line = lineAt(span.start);
+    const line = lineAt(starts, span.start);
     const changed = text.slice(0, span.start) + to + text.slice(span.end);
     if (!lines.has(line) || changed === text || !parses(file, changed)) return;
     found.set(changed, { line, from: code(span), to, text: changed });
