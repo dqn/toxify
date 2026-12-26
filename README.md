@@ -126,8 +126,9 @@ Each match is one change. `--sub` can be repeated, and `--to` belongs to the one
 is taken as it is, so write a line break as a line break, not as `\n`.
 
 Each line and each change is a run of the command, so name one that runs only the tests that matter.
-With `--budget <seconds>`, `karaburi lines` stops before the runs if they would take longer, and
-names the parts to run one after another, such as `--batch 1/3`.
+`--skip <file>:<lines>` leaves lines out. With `--budget <seconds>`, `karaburi lines` stops before
+the runs if they would take longer, and names the parts to run one after another, such as `--batch
+1/3`.
 
 Not every change is a missing test: one that leaves the behavior as it was, such as dropping a check
 that only saves time, always passes. `--whole-lines` turns them off. For more kinds of changes, use a

@@ -29,12 +29,15 @@ since the merge base with the default branch. With <file>:<lines>, such as src/a
 tries those lines of the file in the checkout, changed or not.
 
 It works on a temporary copy, and tries the changed files in the current directory. The command
-runs in the copy and must read those files, not a build of them.
+runs in the copy and must read those files, not a build of them. It first prints the Git tree of the
+files in the copy to stderr, which tells what the result is for.
 
 options:
   --since <commit>     take the merge base with this commit, not with the default branch
   --source <pathspec>  also try the changed files it matches, such as .github (repeatable)
   --keep <pathspec>    do not try the changed files it matches (repeatable)
+  --skip <file>:<lines>
+                       do not try these lines (repeatable)
   --around             in JavaScript and TypeScript, also try the other lines of each function of at
                        most 60 lines that the change adds to
   --whole-lines        only remove lines
@@ -86,6 +89,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       since: { type: "string" },
       source: { type: "string", multiple: true, default: [] },
       keep: { type: "string", multiple: true, default: [] },
+      skip: { type: "string", multiple: true, default: [] },
       around: { type: "boolean", default: false },
       "whole-lines": { type: "boolean", default: false },
       sub: { type: "string", multiple: true },
@@ -114,6 +118,8 @@ export async function judgeLines(argv: string[]): Promise<number> {
   if (targets.length > 0 && values.source.length + values.keep.length > 0) {
     throw new ExitError("--source and --keep choose among changed files, not lines");
   }
+  const noLines = values.skip.find((name) => !TARGET.test(name));
+  if (noLines !== undefined) throw new ExitError(`--skip takes <file>:<lines>, got ${noLines}`);
   if (targets.length > 0 && values.around) throw new ExitError("--around goes with a change, not with lines");
   if (separator !== -1 && given.length === 0) throw new ExitError("expected a command after --");
   if (targets.length > 0 && given.length === 0) throw new ExitError(`name a command that tests ${targets.join(" ")} after --`);
@@ -129,15 +135,19 @@ export async function judgeLines(argv: string[]): Promise<number> {
   const runner = new Runner();
   const copy = new Copy(git, commits?.head);
   try {
+    log(`tree ${copy.git.run(["rev-parse", `${copy.commit}^{tree}`]).trim()}`);
     const scope = targets.length > 0
       ? givenLines(copy, git, cwd, targets)
       : changedLines(copy, git, cwd, commits ?? inCheckout(git, values.since), values);
     const dirty = commits ? uncommitted(git, [...scope.files.keys(), ...scope.tests]) : [];
     if (dirty.length > 0) log(`uncommitted changes are left out: ${dirty.join(", ")}`);
-    const all = [...scope.files].flatMap(([file, lines]) => {
+    const skip = givenLines(copy, git, cwd, values.skip).files;
+    const all = [...scope.files].flatMap(([file, wanted]) => {
       const text = copy.read(file);
       if (text.includes("\0")) return [];
-      const around = values.around ? new Set([...linesAround(file, text, lines)].filter((line) => !lines.has(line))) : new Set<number>();
+      const kept = (lines: Iterable<number>) => new Set([...lines].filter((line) => !skip.get(file)?.has(line)));
+      const lines = kept(wanted);
+      const around = kept(values.around ? [...linesAround(file, text, wanted)].filter((line) => !wanted.has(line)) : []);
       if (replacements.length > 0) return replacementsIn(file, text, new Set([...lines, ...around]), replacements);
       return trialsIn(file, text, lines, around, !values["whole-lines"]);
     });

@@ -237,6 +237,46 @@ describe.concurrent("karaburi lines", () => {
     expect(named.status).toBe(2);
   });
 
+  test("names the tree of the files it tries", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "a\n" });
+    const committed = repo.git("rev-parse", "HEAD^{tree}");
+    repo.write({ "a.txt": "a\nb\n", "new.txt": "n\n" });
+    const command = ["--", "node", "--version"];
+    const [uncommitted, lines, head] = await Promise.all([
+      repo.run(["lines", ...command]),
+      repo.run(["lines", "a.txt:1", ...command]),
+      repo.run(["lines", "HEAD", ...command]),
+    ]);
+    repo.commit({});
+    const now = repo.git("rev-parse", "HEAD^{tree}");
+    expect(uncommitted.stderr).toContain(`karaburi: tree ${now}\n`);
+    expect(lines.stderr).toContain(`karaburi: tree ${now}\n`);
+    expect(head.stderr).toContain("has no parent");
+    const back = await repo.run(["lines", "--json", "HEAD", ...command]);
+    expect(back.stderr).toContain(`karaburi: tree ${now}\n`);
+    expect(now).not.toBe(committed);
+  });
+
+  test("leaves out the lines it is told to skip", async ({ expect }) => {
+    using repo = new Repo({ "a/x.txt": "1\n" });
+    repo.commit({ "a/x.txt": "1\n2\n3\n4\n", "a/y.txt": "1\n2\n" });
+    const run = (...args: string[]) => repo.run(["lines", "--json", ...args, "--", "node", "--version"], "a");
+    const change = await run("--skip", "x.txt:1-2,4", "--skip", "y.txt:1", "HEAD");
+    expect(verdicts(change.stdout)).toEqual({ "a/x.txt:3": "survived", "a/y.txt:2": "survived" });
+    const lines = await run("x.txt:1-3", "--skip", "x.txt:2");
+    expect(verdicts(lines.stdout)).toEqual({ "a/x.txt:1": "survived", "a/x.txt:3": "survived" });
+    const part = await run("x.txt:1-3", "--skip", "x.txt:2", "--sub", "\\d");
+    expect(changes(part.stdout)).toEqual({ "1: 1 -> ": "survived", "3: 3 -> ": "survived" });
+  });
+
+  test("skips lines around a change too", async ({ expect }) => {
+    const before = "export const a = () => {\n  one();\n  two();\n  three();\n};\n";
+    using repo = new Repo({ "a.js": before });
+    repo.commit({ "a.js": before.replace("three", "four") });
+    const { stdout } = await repo.run(["lines", "--json", "--around", "--skip", "a.js:2", "HEAD", "--", "node", "--version"]);
+    expect(verdicts(stdout)).toEqual({ "a.js:1": "skipped", "a.js:3": "survived", "a.js:4": "survived", "a.js:5": "skipped" });
+  });
+
   test("tries only the changes it is given", async ({ expect }) => {
     const check = `import fs from "node:fs";\nif (!/retries: [1-9]/.test(fs.readFileSync("ci.yml", "utf8"))) process.exit(1);\n`;
     using repo = new Repo({ "check.mjs": check, "ci.yml": "# 3 tries\nretries: 3\ncache: true\n" });
@@ -443,6 +483,7 @@ export const other = () => {
     ["a choice of files beside lines", ["--keep", "src", "src/add.ts:1", "--", "true"], "--source and --keep choose among changed files"],
     ["the lines around lines", ["--around", "src/add.ts:1", "--", "true"], "--around goes with a change, not with lines"],
     ["lines without a command", ["src/add.ts:1"], "name a command that tests src/add.ts:1 after --"],
+    ["a --skip without lines", ["--skip", "src/add.ts", "HEAD"], "--skip takes <file>:<lines>, got src/add.ts"],
     ["lines the file does not have", ["src/add.ts:1-2", "--", "true"], "src/add.ts has 1 line(s), not 1-2"],
     ["lines in reverse", ["src/add.ts:1-0", "--", "true"], "src/add.ts has 1 line(s), not 1-0"],
     ["a line before the first", ["src/add.ts:0", "--", "true"], "src/add.ts has 1 line(s), not 0"],
