@@ -69,11 +69,17 @@ changes one part at a time of the lines the command needs, such as a condition, 
 `await`, and lists the changes the command passes with.
 
 ```sh
-karaburi lines                       # with the tests the change adds or edits, in Vitest
+karaburi lines                       # with the tests it finds, in Vitest
 karaburi lines <commit> -- go test ./...
 karaburi lines --source .github HEAD -- node --test scripts/workflow.test.js
-karaburi lines src/add.ts:2,10-20 -- vitest run src/add.test.ts   # these lines, changed or not
+karaburi lines src/add.ts:2,10-20    # these lines, changed or not
 ```
+
+Without a command, it first runs the tests the change adds or edits. What those do not notice, it
+tries again with the other tests that import the file, itself or through other files, and run that
+line. If there is none, the result says `(no test runs it)`. Tests that fail without a change are left
+out, and so are tests in an `e2e` directory, which can act on real services. When many tests import
+the file this takes minutes, so give it a `--budget`, or name a command.
 
 Unlike `karaburi`, it is for use while you work: without a commit or a range, it also tries what you
 have not committed, staged or not. `--since <commit>` takes the merge base with that commit instead
@@ -157,9 +163,10 @@ Each match is one change. `--sub` can be repeated, and `--to` belongs to the one
 is taken as it is, so write a line break as a line break, not as `\n`.
 
 Each line and each change is a run of the command, so name one that runs only the tests that matter.
-`--skip <file>:<lines>` leaves lines out. With `--budget <seconds>`, `karaburi lines` stops before
-the runs if they would take longer, and names the parts to run one after another, such as `--batch
-1/3`.
+Vitest runs in two copies at once, and any other command in one; `--jobs <n>` changes that. `--skip
+<file>:<lines>` leaves lines out. With `--budget <seconds>`, `karaburi lines` stops before runs that
+would take longer. For a command it then names the parts to run one after another, such as `--batch
+1/3`. Without one, it keeps the result of the tests the change adds or edits, and says so.
 
 Not every change is a missing test: one that leaves the behavior as it was, such as dropping a check
 that only saves time, always passes. `--whole-lines` turns them off. For more kinds of changes, use a

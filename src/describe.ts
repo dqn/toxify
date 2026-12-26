@@ -25,13 +25,15 @@ export function describe(lines: Line[], chosen: boolean, what: { whole: string; 
 
 const heading = (mark: string, { file, line, unchanged, text }: Line) => ` ${mark} ${file}:${line}${unchanged ? " (unchanged)" : ""} ${text}`;
 
+const NO_TEST = " (no test runs it)";
+
 /** The changes to each line below it. */
 function grouped(lines: Line[], mark: string): string[] {
   return [...Map.groupBy(lines, (line) => `${line.file}:${line.line}`).values()].flatMap((found) => {
     const whole = found.find(({ change }) => !change);
     return [
-      `${heading(mark, found[0]!)}${whole ? ` [${whole.id}]` : ""}`,
-      ...found.flatMap(({ change, id }) => (change ? [`     ${summary(change)} [${id}]`] : [])),
+      `${heading(mark, found[0]!)}${whole ? ` [${whole.id}]${whole.uncovered ? NO_TEST : ""}` : ""}`,
+      ...found.flatMap(({ change, id, uncovered }) => (change ? [`     ${summary(change)} [${id}]${uncovered ? NO_TEST : ""}`] : [])),
     ];
   });
 }

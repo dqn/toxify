@@ -1,0 +1,89 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, test } from "vitest";
+import { changes, verdicts } from "./lines.ts";
+import { Repo } from "./repo.ts";
+
+describe.concurrent("karaburi lines without a command", () => {
+  const HALF = "export const half = (n: number) => {\n  if (n < 0) return -half(-n);\n  return Math.floor(n / 2);\n};\nexport const unused = (n: number) => n + 1;\n";
+  const testOf = (body: string, from = ".") => `import { expect, test } from "vitest";\nimport { half } from "${from}/half.ts";\ntest("half", () => {\n  ${body}\n});\n`;
+  const PROJECTS = `export default { test: { projects: [
+    { test: { name: "unit", include: ["src/**/*.test.ts"] } },
+    { test: { name: "e2e", include: ["e2e/**/*.test.ts"] } },
+  ] } };\n`;
+  const files = {
+    "vitest.config.ts": PROJECTS,
+    "src/half.ts": "export const half = (n: number) => 0;\n",
+    "src/old.test.ts": testOf("expect(half(-5)).toBe(-2);"),
+    "src/other.test.ts": 'import { test } from "vitest";\nimport "./half.ts";\ntest("other", () => {});\n',
+    "src/broken.test.ts": testOf("expect(half(4)).toBe(5);"),
+    "e2e/half.test.ts": `import fs from "node:fs";\nfs.writeFileSync(process.env.TMPDIR + "/../e2e-ran", "");\n${testOf("expect(half(-5)).toBe(-2);", "../src")}`,
+  };
+  const e2eRan = (repo: Repo) => fs.existsSync(path.join(repo.tmp, "../e2e-ran"));
+
+  test("tries what the changed tests do not notice with the others that run it", async ({ expect }) => {
+    using repo = new Repo(files);
+    repo.commit({ "src/half.ts": HALF, "src/half.test.ts": testOf("expect(half(4)).toBe(2);") });
+    const { stdout, stderr, status } = await repo.run(["lines", "--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({
+      "src/half.ts:1": "skipped",
+      "src/half.ts:2": "killed",
+      "src/half.ts:3": "killed",
+      "src/half.ts:4": "skipped",
+      "src/half.ts:5": "survived",
+    });
+    expect(changes(stdout)).toMatchObject({ "2: < -> <=": "survived", "2: n < 0 -> true": "killed", "2: n < 0 -> false": "killed", "2: -half(-n) -> half(-n)": "killed" });
+    const { lines } = JSON.parse(stdout) as { lines: { line: number; uncovered?: true; failed?: { file: string }[] }[] };
+    expect(lines.find(({ line }) => line === 2)!.failed).toMatchObject([{ file: "src/old.test.ts" }]);
+    expect(lines.filter(({ uncovered }) => uncovered).map(({ line }) => line)).toEqual([]);
+    expect(stderr).toContain("left out, failing without a change: src/broken.test.ts");
+    expect(e2eRan(repo)).toBe(false);
+    expect(status).toBe(1);
+  });
+
+  test("tries given lines with the tests that import the file", async ({ expect }) => {
+    using repo = new Repo(files);
+    repo.write({ "src/half.ts": HALF });
+    const { stdout } = await repo.run(["lines", "--json", "src/half.ts:2-5"]);
+    expect(verdicts(stdout)).toMatchObject({ "src/half.ts:2": "killed", "src/half.ts:3": "killed", "src/half.ts:5": "survived" });
+    expect(e2eRan(repo)).toBe(false);
+    const text = await repo.run(["lines", "src/half.ts:5", "--sub", "1", "--to", "2"]);
+    expect(text.stdout).toMatch(/^ ✗ src\/half\.ts:5 .*\n     with `1` replaced by `2` \[\w+\] \(no test runs it\)\n/);
+  });
+
+  test("says so when it cannot pick the tests", async ({ expect }) => {
+    using repo = new Repo({ "a.go": "package a\n\nvar x = 1\n" });
+    const { stderr, status } = await repo.run(["lines", "a.go:3"]);
+    expect(stderr).toContain("cannot tell which tests run a.go; name a command after --");
+    expect(status).toBe(2);
+  });
+
+  test("leaves the others out when they would take longer than the budget", async ({ expect }) => {
+    using repo = new Repo({ ...files, "src/old.test.ts": files["src/old.test.ts"].replace("  expect", "  await new Promise((resolve) => setTimeout(resolve, 3000));\n  expect").replace("() =>", "async () =>") });
+    repo.commit({ "src/half.ts": HALF, "src/half.test.ts": testOf("expect(half(4)).toBe(2);") });
+    const { stdout, stderr } = await repo.run(["lines", "--whole-lines", "--json", "--budget", "5", "HEAD"]);
+    expect(verdicts(stdout)).toMatchObject({ "src/half.ts:2": "survived", "src/half.ts:3": "killed" });
+    expect(stderr).toMatch(/not tried with every test that imports src\/half\.ts, .*over the budget of 5s/);
+  });
+});
+
+test.concurrent("tries in several copies at once, and in one when the command fails in several", async ({ expect }) => {
+  using repo = new Repo({ "a.js": "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n" });
+  const wait = "await new Promise((resolve) => setTimeout(resolve, 300));";
+  const count = `import fs from "node:fs";\nconst dir = process.env.TMPDIR + "/../running";\nfs.mkdirSync(dir, { recursive: true });\nconst mine = dir + "/" + process.pid;\nfs.writeFileSync(mine, "");\n${wait}\nconst n = fs.readdirSync(dir).length;\nfs.appendFileSync(dir + "-most", n + "\\n");\nfs.rmSync(mine);\nconst m = await import("./a.js");\n`;
+  repo.commit({ "check.mjs": `${count}process.exit(m.a === 1 && m.b === 2 ? 0 : 1);\n`, "alone.mjs": `${count}process.exit(n === 1 && m.a === 1 ? 0 : 1);\n` });
+  const most = () => {
+    const file = path.join(repo.tmp, "../running-most");
+    const found = Math.max(...fs.readFileSync(file, "utf8").trim().split("\n").map(Number));
+    fs.rmSync(file);
+    return found;
+  };
+  const several = await repo.run(["lines", "--json", "--whole-lines", "--jobs", "3", "a.js:1-3", "--", "node", "check.mjs"]);
+  expect(verdicts(several.stdout)).toEqual({ "a.js:1": "killed", "a.js:2": "killed", "a.js:3": "survived" });
+  expect(most()).toBeGreaterThan(1);
+  await repo.run(["lines", "--whole-lines", "a.js:1-3", "--", "node", "check.mjs"]);
+  expect(most()).toBe(1);
+  const alone = await repo.run(["lines", "--json", "--whole-lines", "--jobs", "3", "a.js:1-3", "--", "node", "alone.mjs"]);
+  expect(verdicts(alone.stdout)).toEqual({ "a.js:1": "killed", "a.js:2": "survived", "a.js:3": "survived" });
+  expect(alone.stderr).toContain("the command fails in several copies at once, so one at a time");
+});

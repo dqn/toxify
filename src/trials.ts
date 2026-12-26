@@ -26,9 +26,19 @@ export type Line = {
   verdict: Verdict;
   /** The tests that fail, when the command is Vitest. */
   failed?: Failure[];
+  /** No test that imports the file runs it. */
+  uncovered?: true;
 };
-/** `given` is the option that asks for it. */
-export type Trial = { line: Line; mutated: string; variants: Trial[]; given?: string };
+export type Trial = {
+  line: Line;
+  /** The file without the line, or with the change, and the offset it starts at. */
+  mutated: string;
+  at: number;
+  /** The changes to parts of the line. */
+  variants: Trial[];
+  /** The option that asks for it. */
+  given?: string;
+};
 
 /** How often a trial runs the command at most. */
 export const runsOf = ({ line, variants }: Trial): number => (line.verdict === "skipped" ? 0 : 1) + variants.length;
@@ -55,9 +65,11 @@ export function trialsIn(file: string, text: string, lines: Set<number>, around:
       return {
         line: { id: idOf(line), ...entry, verdict },
         mutated,
-        variants: parts.map(({ from, to, text }) => ({
-          line: { id: idOf(line, { from, to, mutated: text }), ...entry, change: { from, to }, verdict: "killed" },
-          mutated: text,
+        at: firstDifference(text, mutated),
+        variants: parts.map(({ from, to, text: mutated }) => ({
+          line: { id: idOf(line, { from, to, mutated }), ...entry, change: { from, to }, verdict: "killed" },
+          mutated,
+          at: firstDifference(text, mutated),
           variants: [],
         })),
       };
@@ -78,10 +90,16 @@ export function replacementsIn(file: string, text: string, wanted: Set<number>, 
       const change = { from, to };
       if (verdict === "skipped") log(`not tried, the file does not parse with it: ${file}:${line} ${summary(change)}`);
       const entry = { id: idOf(line, { from, to, mutated }), file, line, text: all[line - 1]!.trim(), change, verdict } as const;
-      found.set(mutated, { line: entry, mutated, variants: [], given: replacement.given });
+      found.set(mutated, { line: entry, mutated, at: firstDifference(text, mutated), variants: [], given: replacement.given });
     }
   }
   return [...found.values()].sort((a, b) => a.line.line - b.line.line);
+}
+
+function firstDifference(text: string, mutated: string): number {
+  let at = 0;
+  while (text[at] === mutated[at] && at < text.length) at++;
+  return at;
 }
 
 /** Gives the ID of the removal of a line, or of a change on it. */
@@ -98,9 +116,7 @@ function identify(file: string, text: string): (line: number, change?: { from: s
     const code = all[line - 1]!;
     const place: unknown[] = [file, code.trim(), repeated[line - 1]];
     if (change) {
-      let at = 0;
-      while (text[at] === change.mutated[at] && at < text.length) at++;
-      place.push(change.from, change.to, at - starts[line - 1]! - code.search(/\S/));
+      place.push(change.from, change.to, firstDifference(text, change.mutated) - starts[line - 1]! - code.search(/\S/));
     }
     return createHash("sha256").update(JSON.stringify(place)).digest("hex").slice(0, 8);
   };

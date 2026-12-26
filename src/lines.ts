@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { type Batch, batchOf } from "./batch.ts";
@@ -12,17 +11,20 @@ import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { readReplacements } from "./replace.ts";
 import { chosen, replacementsIn, runsOf, trialsIn } from "./trials.ts";
-import { tryAll } from "./try.ts";
+import { Attempts } from "./try.ts";
 import { linesAround } from "./variants.ts";
 
 export const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
-       karaburi lines [options] <file>:<lines>... -- <command>
+       karaburi lines [options] <file>:<lines>... [-- <command>]
 
 Removes each line a change adds to a source file, one at a time, runs the command each time, and
 lists the lines it still passes without. In JavaScript and TypeScript it then changes the parts of
 the lines the command needs, such as a condition, an argument, or an await, one at a time, and lists
-the changes it still passes with. Without a command, it runs the tests the change adds or edits with
-Vitest.
+the changes it still passes with.
+
+Without a command, it runs Vitest: first the tests the change adds or edits, and then, for what those
+do not notice, the other tests that import the file and run the line. It never runs a test in an e2e
+directory by itself.
 
 Without a commit or a range, the change is what the files in the checkout, committed or not, add
 since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
@@ -54,6 +56,8 @@ options:
   --budget <seconds>   stop before the runs when they would take longer, and name the batches
                        that would not
   --batch <k>/<n>      only try the k-th of n parts of the lines
+  --jobs <n>           try this many at once, each in a copy of its own (default: 2 with Vitest, and
+                       otherwise 1)
   --json               print the result as JSON
   -h, --help           print this help
 
@@ -89,6 +93,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       timeout: { type: "string" },
       budget: { type: "string" },
       batch: { type: "string" },
+      jobs: { type: "string" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -113,9 +118,10 @@ export async function judgeLines(argv: string[]): Promise<number> {
   if (noLines !== undefined) throw new ExitError(`--skip takes <file>:<lines>, got ${noLines}`);
   if (targets.length > 0 && values.around) throw new ExitError("--around goes with a change, not with lines");
   if (separator !== -1 && given.length === 0) throw new ExitError("expected a command after --");
-  if (targets.length > 0 && given.length === 0 && !values.list) throw new ExitError(`name a command that tests ${targets.join(" ")} after --`);
   const timeout = milliseconds("--timeout", values.timeout);
   const budget = milliseconds("--budget", values.budget);
+  const jobs = values.jobs === undefined ? undefined : Number(values.jobs);
+  if (jobs !== undefined && !(Number.isInteger(jobs) && jobs > 0)) throw new ExitError(`--jobs takes a whole number from 1, got ${values.jobs}`);
   const batch = readBatch(values.batch ?? "1/1");
 
   forgetHookRepository();
@@ -125,7 +131,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
 
   const runner = new Runner();
   const copy = new Copy(git, commits?.head);
-  const reports = fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-report-"));
+  let attempts: Attempts | undefined;
   try {
     log(`tree ${copy.git.run(["rev-parse", `${copy.commit}^{tree}`]).trim()}`);
     const scope = targets.length > 0
@@ -156,11 +162,10 @@ export async function judgeLines(argv: string[]): Promise<number> {
       return 0;
     }
     if (toTry.length > 0) {
-      if (given.length === 0 && scope.tests.length === 0) {
-        throw new ExitError(`${scope.label} changes no test here; name a command that tests it after --`);
-      }
-      const command = given.length > 0 ? given.map((word) => inCopy(word, git.root, copy.dir)) : ["vitest", "run", ...(values.only.length > 0 ? [] : ["--bail=1"]), ...scope.tests.map((name) => path.join(copy.dir, name))];
-      await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, reports, timeout, budget, trials, toTry, batch });
+      const options = { timeout, budget, jobs, everyFailure: values.only.length > 0, toTry, batch };
+      attempts = new Attempts(runner, copy, path.relative(git.root, cwd), options);
+      if (given.length > 0) await attempts.withCommand(({ dir }) => given.map((word) => inCopy(word, git.root, dir)), trials);
+      else await attempts.withTests(scope.tests, trials);
     }
     const lines = trials.flatMap((trial) => [
       trial.line,
@@ -182,8 +187,8 @@ export async function judgeLines(argv: string[]): Promise<number> {
     );
     return lines.some((line) => line.verdict === "survived") ? 1 : 0;
   } finally {
+    attempts?.remove();
     copy.remove();
-    fs.rmSync(reports, { recursive: true, force: true });
   }
 }
 

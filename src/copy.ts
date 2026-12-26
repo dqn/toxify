@@ -21,7 +21,8 @@ export class Copy {
   readonly commit: string;
   readonly #original: Git;
 
-  constructor(original: Git, commit?: string) {
+  /** `known` is a copy whose repository has the commit. */
+  constructor(original: Git, commit?: string, known?: Copy) {
     this.#original = original;
     try {
       const format = original.run(["rev-parse", "--show-object-format"]).trim();
@@ -29,7 +30,8 @@ export class Copy {
       const gitDir = path.join(this.dir, ".git");
       const objects = original.run(["rev-parse", "--git-path", "objects"]).trim();
       fs.mkdirSync(path.join(gitDir, "objects/info"), { recursive: true });
-      fs.writeFileSync(path.join(gitDir, "objects/info/alternates"), `${path.resolve(original.root, objects)}\n`);
+      const alternates = [path.resolve(original.root, objects), ...(known ? [path.join(known.dir, ".git/objects")] : [])];
+      fs.writeFileSync(path.join(gitDir, "objects/info/alternates"), `${alternates.join("\n")}\n`);
       fs.appendFileSync(path.join(gitDir, "config"), "[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n");
       this.commit = commit ?? this.#commitOriginal();
       this.git.run(["checkout", "-q", "--detach", this.commit]);
@@ -38,6 +40,11 @@ export class Copy {
       this.remove();
       throw error;
     }
+  }
+
+  /** Another copy of the same files. */
+  another(): Copy {
+    return new Copy(this.#original, this.commit, this);
   }
 
   /** Make `files` what they are in `commit`, deleting the ones it does not have. */

@@ -9,6 +9,10 @@ export type Report = {
   tests: TestResult[];
   /** Why each test file that ran no test did not load. */
   loadErrors: Map<string, string>;
+  /** The test files in which anything failed. */
+  failed: Set<string>;
+  /** How long each test file took, in milliseconds. */
+  took: Map<string, number>;
 };
 
 /** A test that failed, or a test file that did not load, which has no line and no name. */
@@ -19,6 +23,8 @@ type JsonReport = {
     name: string;
     status: string;
     message?: string;
+    startTime: number;
+    endTime: number;
     assertionResults: {
       fullName: string;
       status: string;
@@ -36,17 +42,24 @@ export function findUp(from: string, relative: string): string | undefined {
   }
 }
 
-/** Run test files, given and reported relative to `root`, with the Vitest nearest `cwd`. */
+type Run = { root: string; cwd: string; files: string[]; args: string[] };
+
+/**
+ * Run test files, given and reported relative to `root`, with the Vitest nearest `cwd`. Undefined
+ * when it runs out of the time it is given.
+ */
+export async function runVitest(runner: Runner, run: Run): Promise<Report>;
+export async function runVitest(runner: Runner, run: Run & { timeoutMs?: number }): Promise<Report | undefined>;
 export async function runVitest(
   runner: Runner,
-  { root, cwd, files, args }: { root: string; cwd: string; files: string[]; args: string[] },
-): Promise<Report> {
+  { root, cwd, files, args, timeoutMs }: Run & { timeoutMs?: number },
+): Promise<Report | undefined> {
   const bin = findUp(cwd, "node_modules/.bin/vitest");
   if (!bin) throw new ExitError(`no node_modules/.bin/vitest in ${cwd} or above it`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-report-"));
   try {
     const out = path.join(dir, "report.json");
-    const { output } = await runner.run(
+    const { output, timedOut } = await runner.run(
       bin,
       [
         "run",
@@ -57,7 +70,9 @@ export async function runVitest(
         ...args,
       ],
       cwd,
+      timeoutMs ? { timeoutMs } : {},
     );
+    if (timedOut) return undefined;
     if (!fs.existsSync(out)) {
       throw new ExitError(`Vitest wrote no report:\n${output.trim().split("\n").slice(-20).join("\n")}`);
     }
@@ -88,11 +103,15 @@ export function readFailures(out: string, root: string): Failure[] | undefined {
 function parseReport(report: JsonReport, root: string, files?: Set<string>): Report {
   const tests: TestResult[] = [];
   const loadErrors = new Map<string, string>();
+  const failed = new Set<string>();
+  const took = new Map<string, number>();
   const firstLine = (text: string | null | undefined) =>
     ((text ?? "").trim().split("\n")[0] ?? "").replaceAll(root + path.sep, "");
   for (const result of report.testResults) {
     const file = path.relative(root, result.name).split(path.sep).join("/");
     if (files && !files.has(file)) continue;
+    took.set(file, result.endTime - result.startTime);
+    if (result.status === "failed") failed.add(file);
     if (result.assertionResults.length === 0 && result.status === "failed") {
       loadErrors.set(file, firstLine(result.message));
     }
@@ -106,5 +125,5 @@ function parseReport(report: JsonReport, root: string, files?: Set<string>): Rep
       });
     }
   }
-  return { tests, loadErrors };
+  return { tests, loadErrors, failed, took };
 }
