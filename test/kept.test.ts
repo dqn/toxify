@@ -164,6 +164,18 @@ const load = (id) => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test("runs only the tests that the command chooses", async ({ expect }) => {
+    using repo = new Repo(files);
+    const run = async (...choice: string[]) => {
+      const { stdout } = await repo.run(["lines", "--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub-literal", "return sum", "--to", "return 0", "--", "vitest", "run", ...choice]);
+      const found = Object.fromEntries(linesOf(stdout));
+      return { found, starts: starts(repo) };
+    };
+    expect(await run("src/a.test.ts", "-t", "adds")).toEqual({ found: { 1: "survived", 5: "killed" }, starts: 1 });
+    expect(await run("src/a.test.ts", "--testNamePattern=limits")).toEqual({ found: { 1: "killed", 5: "survived" }, starts: 1 });
+    expect(await run("src/a.test.ts:6")).toEqual({ found: { 1: "killed", 5: "survived" }, starts: 1 });
+  });
+
   test("adds a copy for a long run, unless told how many to use", async ({ expect }) => {
     const names = Array.from({ length: 36 }, (_, index) => `n${index}`);
     const source = names.map((name, index) => `export const ${name} = ${index};\n`).join("");
