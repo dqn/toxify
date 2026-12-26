@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { type Change, readChange, uncommitted } from "./change.ts";
+import { type Change, committed, readChange, uncommitted } from "./change.ts";
 import { Interrupted, Runner } from "./child.ts";
 import { Copy } from "./copy.ts";
 import { ExitError } from "./errors.ts";
@@ -62,12 +62,14 @@ const EXPLANATIONS: Record<Verdict, string> = {
 const log = (message: string) => process.stderr.write(`karaburi: ${message}\n`);
 
 const started = Date.now();
+let help = HELP;
 let logged: { file: string; record: Omit<LogRecord, "exit" | "ms"> } | undefined;
 
 async function main(): Promise<number> {
   if (process.argv[2] === "lines") {
-    const { judgeLines } = await import("./lines.ts");
-    return judgeLines(process.argv.slice(3));
+    const lines = await import("./lines.ts");
+    help = lines.HELP;
+    return lines.judgeLines(process.argv.slice(3));
   }
   const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
@@ -93,7 +95,7 @@ async function main(): Promise<number> {
   forgetHookRepository();
   const cwd = fs.realpathSync(process.cwd());
   const git = Git.containing(cwd);
-  const change = readChange(git, specs[0], values);
+  const change = readChange(git, committed(git, specs[0]), values);
   if (values.log) {
     const record = {
       at: new Date(started).toISOString(),
@@ -235,7 +237,7 @@ try {
     log(error.message);
     process.exitCode = error.status;
   } else if (error instanceof Error && "code" in error && String(error.code).startsWith("ERR_PARSE_ARGS")) {
-    log(`${error.message}\n\n${HELP}`);
+    log(`${error.message}\n\n${help}`);
     process.exitCode = 2;
   } else {
     throw error;

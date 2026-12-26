@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { addedLines, readChange } from "./change.ts";
+import { addedLines, committed, inCheckout, type Range, readChange, uncommitted } from "./change.ts";
 import { Runner } from "./child.ts";
 import { Copy } from "./copy.ts";
 import { ExitError } from "./errors.ts";
@@ -12,17 +12,23 @@ import { typeErrors } from "./typecheck.ts";
 import { variants } from "./variants.ts";
 import { findUp } from "./vitest.ts";
 
-const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
+export const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
+       karaburi lines [options] <file>:<lines>... -- <command>
 
 Removes each line a change adds to a source file, one at a time, runs the command each time, and
 lists the lines it still passes without. In JavaScript and TypeScript it then changes each condition
 and argument on the lines the command needs, and lists the changes it still passes with. Without a
-command, it runs the tests the change adds or edits with Vitest. Without a commit or a range, the
-change is what HEAD adds since its merge base with the default branch. It works on a temporary copy
-of the commit, for the files in the current directory. The command must read those files, not a
-build of them.
+command, it runs the tests the change adds or edits with Vitest.
+
+Without a commit or a range, the change is what the files in the checkout, committed or not, add
+since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
+tries those lines of the file in the checkout, changed or not.
+
+It works on a temporary copy, and tries the changed files in the current directory. The command
+runs in the copy and must read those files, not a build of them.
 
 options:
+  --since <commit>     take the merge base with this commit, not with the default branch
   --source <pathspec>  also try the changed files it matches, such as .github (repeatable)
   --keep <pathspec>    do not try the changed files it matches (repeatable)
   --whole-lines        only remove lines
@@ -46,7 +52,11 @@ exit status:
  */
 type Verdict = "killed" | "types" | "timeout" | "survived" | "skipped";
 type Line = { file: string; line: number; text: string; change?: { from: string; to: string }; verdict: Verdict };
+/** The lines to try by file, and the tests to run when no command is given. */
+type Scope = { label: string; files: Map<string, Set<number>>; tests: string[] };
 type Trial = { line: Line; mutated: string; variants: Trial[] };
+
+const TARGET = /^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/;
 
 const log = (message: string) => process.stderr.write(`karaburi: ${message}\n`);
 
@@ -58,6 +68,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
     args: own,
     allowPositionals: true,
     options: {
+      since: { type: "string" },
       source: { type: "string", multiple: true, default: [] },
       keep: { type: "string", multiple: true, default: [] },
       "whole-lines": { type: "boolean", default: false },
@@ -70,57 +81,108 @@ export async function judgeLines(argv: string[]): Promise<number> {
     process.stdout.write(`${HELP}\n`);
     return 0;
   }
-  if (positionals.length > 1) throw new ExitError(`expected one commit or range, got ${positionals.join(" ")}`);
+  const targets = positionals.filter((name) => TARGET.test(name));
+  if (positionals.length > (targets.length || 1)) {
+    throw new ExitError(`expected one commit or range, or lines of files, got ${positionals.join(" ")}`);
+  }
+  if (values.since !== undefined && positionals.length > 0) throw new ExitError("--since goes without a commit, a range, or lines");
+  if (targets.length > 0 && values.source.length + values.keep.length > 0) {
+    throw new ExitError("--source and --keep choose among changed files, not lines");
+  }
   if (separator !== -1 && given.length === 0) throw new ExitError("expected a command after --");
+  if (targets.length > 0 && given.length === 0) throw new ExitError(`name a command that tests ${targets.join(" ")} after --`);
   const timeout = values.timeout === undefined ? undefined : Number(values.timeout) * 1000;
   if (timeout !== undefined && !(timeout > 0)) throw new ExitError(`--timeout takes seconds, got ${values.timeout}`);
 
   forgetHookRepository();
   const cwd = fs.realpathSync(process.cwd());
   const git = Git.containing(cwd);
-  const change = readChange(git, positionals[0], values);
-  const inCwd = (name: string) => !path.relative(cwd, path.join(git.root, name)).startsWith("..");
-  const outside = change.reverted.filter((name) => !inCwd(name));
-  if (outside.length > 0) log(`not tried, outside the current directory: ${outside.join(", ")}`);
+  const commits = targets.length === 0 && positionals[0] ? committed(git, positionals[0]) : undefined;
 
   const runner = new Runner();
-  const copy = new Copy(git, change.head);
+  const copy = new Copy(git, commits?.head);
   try {
-    const trials: Trial[] = [];
-    for (const file of change.reverted.filter(inCwd)) {
-      const added = addedLines(git, change.base, change.head, file);
-      if (added.size === 0) continue;
+    const scope = targets.length > 0
+      ? givenLines(copy, git, cwd, targets)
+      : changedLines(copy, git, cwd, commits ?? inCheckout(git, values.since), values);
+    const dirty = commits ? uncommitted(git, [...scope.files.keys(), ...scope.tests]) : [];
+    if (dirty.length > 0) log(`uncommitted changes are left out: ${dirty.join(", ")}`);
+    const trials = [...scope.files].flatMap(([file, lines]) => {
       const text = copy.read(file);
-      if (!text.includes("\0")) trials.push(...trialsIn(file, text, added, !values["whole-lines"]));
-    }
+      return text.includes("\0") ? [] : trialsIn(file, text, lines, !values["whole-lines"]);
+    });
     if (trials.some((trial) => trial.line.verdict !== "skipped" || trial.variants.length > 0)) {
-      const tests = [...change.addedLines.keys()].filter((name) => inCwd(name) && !isE2e(name));
-      if (given.length === 0 && tests.length === 0) {
-        throw new ExitError(`${change.label} changes no test here; name a command that tests it after --`);
+      if (given.length === 0 && scope.tests.length === 0) {
+        throw new ExitError(`${scope.label} changes no test here; name a command that tests it after --`);
       }
-      const command = given.length > 0 ? given : ["vitest", "run", "--bail=1", ...tests.map((name) => path.join(copy.dir, name))];
+      const command = given.length > 0 ? given : ["vitest", "run", "--bail=1", ...scope.tests.map((name) => path.join(copy.dir, name))];
       await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, timeout, trials });
+    } else if (targets.length > 0) {
+      throw new ExitError(`no line to try in ${scope.label}: each is blank, a comment, or one the file does not parse without`);
     }
     const lines = trials.flatMap((trial) => [
       trial.line,
       ...trial.variants.map((variant) => variant.line).filter((line) => line.verdict !== "skipped"),
     ]);
-    process.stdout.write(values.json ? `${JSON.stringify({ change: change.label, lines }, null, 2)}\n` : describe(change.label, lines));
+    process.stdout.write(
+      values.json
+        ? `${JSON.stringify({ change: scope.label, lines }, null, 2)}\n`
+        : describe(lines, targets.length > 0 ? "line(s)" : "added line(s)") || `${scope.label} adds no line to try here\n`,
+    );
     return lines.some((line) => line.verdict === "survived") ? 1 : 0;
   } finally {
     copy.remove();
   }
 }
 
-/** The added lines that are not blank. The verdict of each that is not skipped is still to come. */
-function trialsIn(file: string, text: string, added: Set<number>, withVariants: boolean): Trial[] {
+/** The lines the change up to the copy's commit adds to source files in `cwd`. */
+function changedLines(
+  copy: Copy,
+  git: Git,
+  cwd: string,
+  { label, base }: Omit<Range, "head">,
+  options: { source: string[]; keep: string[] },
+): Scope {
+  const change = readChange(copy.git, { label, base, head: copy.commit }, options);
+  const inCwd = (name: string) => !path.relative(cwd, path.join(git.root, name)).startsWith("..");
+  const outside = change.reverted.filter((name) => !inCwd(name));
+  if (outside.length > 0) log(`not tried, outside the current directory: ${outside.join(", ")}`);
+  const tests = [...change.addedLines.keys()].filter((name) => inCwd(name) && !isE2e(name));
+  const files = change.reverted.filter((name) => inCwd(name) && copy.hasFile(name));
+  return { label, tests, files: new Map(files.map((name) => [name, addedLines(copy.git, base, copy.commit, name)])) };
+}
+
+function givenLines(copy: Copy, git: Git, cwd: string, targets: string[]): Scope {
+  const files = new Map<string, Set<number>>();
+  const label = targets.map((target) => {
+    const [, given, ranges] = TARGET.exec(target)!;
+    const name = path.relative(git.root, path.resolve(cwd, given!)).split(path.sep).join("/");
+    if (name.startsWith("..") || !copy.hasFile(name)) {
+      throw new ExitError(`cannot try ${given}: Git ignores it, or it is not a regular file of this repository`);
+    }
+    const count = copy.read(name).replace(/\n$/, "").split("\n").length;
+    const lines = files.get(name) ?? new Set();
+    files.set(name, lines);
+    for (const range of ranges!.split(",")) {
+      const [start = 0, end = start] = range.split("-").map(Number);
+      if (start < 1 || end < start || end > count) throw new ExitError(`${name} has ${count} line(s), not ${range}`);
+      for (let line = start; line <= end; line++) lines.add(line);
+    }
+    return `${name}:${ranges}`;
+  });
+  return { label: label.join(" "), files, tests: [] };
+}
+
+/** The lines that are not blank. The verdict of each that is not skipped is still to come. */
+function trialsIn(file: string, text: string, wanted: Set<number>, withVariants: boolean): Trial[] {
   const all = text.split("\n");
   const empty = emptyLines(file, all);
   const checked = parses(file, text);
-  const code = new Set([...added].filter((line) => !empty.has(line - 1)));
+  const code = new Set([...wanted].filter((line) => !empty.has(line - 1)));
   const byLine = Map.groupBy(withVariants ? variants(file, text, code) : [], (variant) => variant.line);
-  return [...added]
+  return [...wanted]
     .filter((line) => all[line - 1]?.trim())
+    .sort((a, b) => a - b)
     .map((line) => {
       const mutated = without(text, line);
       const verdict = code.has(line) && !(checked && !parses(file, mutated)) ? "killed" : "skipped";
@@ -195,9 +257,10 @@ async function tryAll(
   }
 }
 
-function describe(label: string, lines: Line[]): string {
+/** What was tried, or nothing. */
+function describe(lines: Line[], what: string): string {
   const tried = lines.filter((line) => line.verdict !== "skipped");
-  if (tried.length === 0) return `${label} adds no line to try here\n`;
+  if (tried.length === 0) return "";
   const survived = tried.filter((line) => line.verdict === "survived");
   const listed = [...Map.groupBy(survived, (line) => `${line.file}:${line.line} ${line.text}`)].flatMap(([line, found]) => [
     ` ✗ ${line}`,
@@ -215,7 +278,7 @@ function describe(label: string, lines: Line[]): string {
   return [
     ...listed,
     ...(listed.length > 0 ? [""] : []),
-    ...sum(tried.filter((line) => !line.change), "added line(s) tried", "needed", "not needed for the command to pass"),
+    ...sum(tried.filter((line) => !line.change), `${what} tried`, "needed", "not needed for the command to pass"),
     ...sum(tried.filter((line) => line.change), "change(s) to conditions and arguments", "noticed", "not noticed"),
     "",
   ].join("\n");

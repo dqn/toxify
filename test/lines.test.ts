@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, test } from "vitest";
 import { Repo } from "./repo.ts";
 
@@ -132,6 +133,99 @@ describe.concurrent("karaburi lines", () => {
     expect(comment.status).toBe(0);
   });
 
+  test("tries what is not committed yet, unless it is given a commit", async ({ expect }) => {
+    using repo = new Repo({});
+    repo.commit(base);
+    repo.write({ "src/add.ts": base["src/add.ts"].replace("a + b", "b + a") });
+    repo.git("add", "-A");
+    const draft = { "src/add.ts": GUARDED, "src/more.test.ts": base["src/add.test.ts"] };
+    repo.write(draft);
+    // With a split index, Git also writes to files beside the index, and `git status` does so too.
+    repo.git("config", "core.splitIndex", "true");
+    repo.git("config", "splitIndex.maxPercentChange", "0");
+    repo.git("update-index", "--split-index");
+    repo.git("status");
+    const inGit = () => fs.readdirSync(path.join(repo.dir, ".git"), { recursive: true }).sort();
+    const state = () => [inGit(), repo.git("status", "--porcelain"), repo.git("ls-files", "-s")];
+    const before = state();
+
+    const { stdout, status } = await repo.run(["lines", "--json"]);
+    expect(verdicts(stdout)).toMatchObject({ "src/add.ts:3": "survived", "src/add.ts:5": "killed" });
+    expect(status).toBe(1);
+    expect(state()).toEqual(before);
+    for (const [name, text] of Object.entries(draft)) expect(repo.read(name)).toBe(text);
+    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+
+    const committed = await repo.run(["lines", "HEAD"]);
+    expect(committed.stderr).toContain("uncommitted changes are left out: src/add.ts\n");
+    expect(committed.stdout).toContain("1 added line(s) tried: 1 needed");
+  });
+
+  test("tries a file that Git tracks although it ignores it", async ({ expect }) => {
+    using repo = new Repo({ ".gitignore": "node_modules\n*.log\n" });
+    repo.write({ "kept.log": "kept\n" });
+    repo.git("add", "-f", "kept.log");
+    const { stdout } = await repo.run(["lines", "--json", "kept.log:1", "--", "node", "--version"]);
+    expect(verdicts(stdout)).toEqual({ "kept.log:1": "survived" });
+  });
+
+  test("tries the changed files it is told to", async ({ expect }) => {
+    using repo = new Repo({ "a.mjs": "", "b.mjs": "", ".github/ci.yml": "" });
+    repo.commit({ "a.mjs": "export {};\n", "b.mjs": "export {};\n", ".github/ci.yml": "name: ci\n" });
+    const { stdout } = await repo.run(["lines", "--json", "--source", ".github", "--keep", "b.mjs", "HEAD", "--", "node", "--version"]);
+    expect(verdicts(stdout)).toEqual({ ".github/ci.yml:1": "survived", "a.mjs:1": "survived" });
+  });
+
+  test("tries what the checkout adds since a commit", async ({ expect }) => {
+    using repo = new Repo({ "a.mjs": "const a = 1;\n", "b.mjs": "const b = 1;\n", "c.mjs": "const c = 1;\n" });
+    repo.commit({ "a.mjs": "const a = 1;\nexport { a };\n" });
+    repo.commit({ "b.mjs": "const b = 1;\nexport { b };\n" });
+    repo.write({ "c.mjs": "const c = 1;\nexport { c };\n" });
+    const { stdout } = await repo.run(["lines", "--json", "--since", "HEAD~1", "--", "node", "--version"]);
+    expect(verdicts(stdout)).toEqual({ "b.mjs:2": "survived", "c.mjs:2": "survived" });
+  });
+
+  test("tries the given lines, changed or not", async ({ expect }) => {
+    using repo = new Repo({ ...base, "src/add.ts": GUARDED, "lib/twice.mjs": "export const twice = (n) => {\n  return n * 2;\n};\n" });
+    const command = ["--", "vitest", "run", "add.test.ts"];
+    const { stdout, status } = await repo.run(["lines", "--json", "add.ts:2,3-5", ...command], "src");
+    expect(verdicts(stdout)).toEqual({ "src/add.ts:2": "skipped", "src/add.ts:3": "survived", "src/add.ts:5": "killed" });
+    expect(status).toBe(1);
+
+    repo.write({ "src/add.ts": `// Adds.\n${GUARDED}` });
+    const several = await repo.run(["lines", "add.ts:4", "../lib/twice.mjs:2", "add.ts:6", ...command], "src");
+    expect(several.stdout).toBe(
+      [
+        ' ✗ src/add.ts:4 if (a > 1e15) throw new Error("too large");',
+        " ✗ lib/twice.mjs:2 return n * 2;",
+        "",
+        "3 line(s) tried: 1 needed, 2 not needed for the command to pass",
+        "",
+      ].join("\n"),
+    );
+
+    const nothing = await repo.run(["lines", "add.ts:1-3", ...command], "src");
+    expect(nothing.stderr).toContain("no line to try in src/add.ts:1-3");
+    expect(nothing.status).toBe(2);
+  });
+
+  test("leaves a symbolic link, and the file it points to, alone", async ({ expect }) => {
+    using repo = new Repo({});
+    const outside = path.join(repo.dir, "../outside.mjs");
+    fs.writeFileSync(outside, "export {};\n");
+    fs.symlinkSync(outside, path.join(repo.dir, "link.mjs"));
+    repo.commit({ "own.mjs": "export {};\n" });
+    const check = `const fs = require("node:fs"); if (fs.readFileSync(${JSON.stringify(outside)}, "utf8") !== "export {};\\n") fs.writeFileSync(${JSON.stringify(`${outside}.changed`)}, "");`;
+
+    const { stdout } = await repo.run(["lines", "--json", "HEAD", "--", "node", "-e", check]);
+    expect(fs.existsSync(`${outside}.changed`)).toBe(false);
+    expect(verdicts(stdout)).toEqual({ "own.mjs:1": "survived" });
+
+    const named = await repo.run(["lines", "link.mjs:1", "--", "node", "-e", check]);
+    expect(named.stderr).toContain("cannot try link.mjs");
+    expect(named.status).toBe(2);
+  });
+
   test("works from a Git hook of another repository", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
@@ -206,7 +300,19 @@ describe.concurrent("karaburi lines", () => {
     ["two changes", ["HEAD", "HEAD~1"], "expected one commit or range"],
     ["no command after --", ["HEAD", "--"], "expected a command"],
     ["a timeout that is no number", ["--timeout", "soon"], "--timeout takes seconds"],
-    ["an unknown option", ["--nope"], "--nope"],
+    ["an unknown option, with its own help", ["--nope"], "usage: karaburi lines"],
+    ["a commit beside lines", ["HEAD", "src/add.ts:1", "--", "true"], "expected one commit or range, or lines of files"],
+    ["a base beside a commit", ["--since", "HEAD", "HEAD"], "--since goes without a commit"],
+    ["a base beside lines", ["--since", "HEAD", "src/add.ts:1", "--", "true"], "--since goes without a commit"],
+    ["a choice of files beside lines", ["--keep", "src", "src/add.ts:1", "--", "true"], "--source and --keep choose among changed files"],
+    ["lines without a command", ["src/add.ts:1"], "name a command that tests src/add.ts:1 after --"],
+    ["lines the file does not have", ["src/add.ts:1-2", "--", "true"], "src/add.ts has 1 line(s), not 1-2"],
+    ["lines in reverse", ["src/add.ts:1-0", "--", "true"], "src/add.ts has 1 line(s), not 1-0"],
+    ["a line before the first", ["src/add.ts:0", "--", "true"], "src/add.ts has 1 line(s), not 0"],
+    ["a directory", ["src:1", "--", "true"], "cannot try src"],
+    ["a file Git ignores", ["node_modules/vitest/package.json:1", "--", "true"], "cannot try node_modules/vitest/package.json"],
+    ["a file that is not there", ["src/no.ts:1", "--", "true"], "cannot try src/no.ts"],
+    ["a file outside the repository", ["../no.ts:1", "--", "true"], "cannot try ../no.ts"],
   ])("rejects %s", async (_, args, message) => {
     using repo = new Repo(base);
     const { status, stderr } = await repo.run(["lines", ...args]);

@@ -72,7 +72,12 @@ command passes with.
 karaburi lines                       # with the tests the change adds or edits, in Vitest
 karaburi lines <commit> -- go test ./...
 karaburi lines --source .github HEAD -- node --test scripts/workflow.test.js
+karaburi lines src/add.ts:2,10-20 -- vitest run src/add.test.ts   # these lines, changed or not
 ```
+
+Unlike `karaburi`, it is for use while you work: without a commit or a range, it also tries what you
+have not committed, staged or not. `--since <commit>` takes the merge base with that commit instead
+of the default branch. Given lines are those of the file as it is in your checkout.
 
 ```text
  ✗ src/add.ts:2 if (strict && a > 1e15) {
@@ -112,9 +117,10 @@ with `--source <pathspec>` and `--keep <pathspec>`.
 ## Where it runs
 
 `karaburi` checks the commit out into a temporary directory, runs both times there, and deletes it.
-It never edits your checkout, and uncommitted changes do not take part. The copy links to the
-installed packages and to everything else Git ignores, such as build output. A link to a package of
-the same repository points to the copy, so a change to that package is reverted too.
+It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
+given a commit. The copy links to the installed packages and to everything else Git ignores, such as
+build output. A link to a package of the same repository points to the copy, so a change to that
+package is reverted too.
 
 ## In a pre-push hook
 

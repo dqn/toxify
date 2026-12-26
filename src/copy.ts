@@ -7,25 +7,29 @@ import { Git } from "./git.ts";
 const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-lock\.json|yarn-)/;
 
 /**
- * A temporary checkout of one commit, in a repository of its own that borrows the original's
- * objects. What Git ignores in the original, such as build output, is linked to.
+ * A temporary checkout of one commit, or of the original's files as they are, in a repository of its
+ * own that borrows the original's objects. What Git ignores in the original, such as build output, is
+ * linked to.
  */
 export class Copy {
   readonly dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-")));
-  readonly #git = new Git(this.dir);
+  readonly git = new Git(this.dir);
+  /** The ID of the commit it has, which only its own repository knows for the original's files. */
+  readonly commit: string;
   readonly #original: Git;
 
-  constructor(original: Git, commit: string) {
+  constructor(original: Git, commit?: string) {
     this.#original = original;
     try {
       const format = original.run(["rev-parse", "--show-object-format"]).trim();
-      this.#git.run(["init", "-q", "--template=", `--object-format=${format}`]);
+      this.git.run(["init", "-q", "--template=", `--object-format=${format}`]);
       const gitDir = path.join(this.dir, ".git");
       const objects = original.run(["rev-parse", "--git-path", "objects"]).trim();
       fs.mkdirSync(path.join(gitDir, "objects/info"), { recursive: true });
       fs.writeFileSync(path.join(gitDir, "objects/info/alternates"), `${path.resolve(original.root, objects)}\n`);
       fs.appendFileSync(path.join(gitDir, "config"), "[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n");
-      this.#git.run(["checkout", "-q", "--detach", commit]);
+      this.commit = commit ?? this.#commitOriginal();
+      this.git.run(["checkout", "-q", "--detach", this.commit]);
       this.#linkIgnored();
     } catch (error) {
       this.remove();
@@ -35,10 +39,10 @@ export class Copy {
 
   /** Make `files` what they are in `commit`, deleting the ones it does not have. */
   setFiles(commit: string, files: string[]): void {
-    const inCommit = new Set(this.#git.names(["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit]));
+    const inCommit = new Set(this.git.names(["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit]));
     const present = files.filter((name) => inCommit.has(name));
     if (present.length > 0) {
-      this.#git.run(
+      this.git.run(
         ["--literal-pathspecs", "checkout", "-q", commit, "--pathspec-from-file=-", "--pathspec-file-nul"],
         present.join("\0"),
       );
@@ -46,6 +50,12 @@ export class Copy {
     for (const name of files) {
       if (!inCommit.has(name)) fs.rmSync(path.join(this.dir, name), { force: true });
     }
+  }
+
+  /** Whether the commit has a regular file of this name. Writing to a link would change its target. */
+  hasFile(name: string): boolean {
+    const entries = this.git.names(["--literal-pathspecs", "ls-files", "-s", "-z", "--", name]);
+    return entries.some((entry) => entry.startsWith("100") && entry.endsWith(`\t${name}`));
   }
 
   read(name: string): string {
@@ -58,6 +68,28 @@ export class Copy {
 
   remove(): void {
     fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+
+  /** Commit the original's files, other than ignored ones, to this repository alone. */
+  #commitOriginal(): string {
+    const { root } = this.#original;
+    const gitDir = path.join(this.dir, ".git");
+    const index = path.resolve(root, this.#original.run(["rev-parse", "--git-path", "index"]).trim());
+    const ownIndex = path.join(gitDir, "original-index");
+    if (fs.existsSync(index)) fs.copyFileSync(index, ownIndex);
+    const git = new Git(root, {
+      GIT_INDEX_FILE: ownIndex,
+      GIT_OBJECT_DIRECTORY: path.join(gitDir, "objects"),
+      // A split index would be written in part to the original's directory.
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.splitIndex",
+      GIT_CONFIG_VALUE_0: "false",
+    });
+    git.run(["add", "-A"]);
+    const tree = git.run(["write-tree"]).trim();
+    const head = git.run(["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+    const author = ["-c", "user.name=karaburi", "-c", "user.email=karaburi"];
+    return this.git.run([...author, "commit-tree", tree, "-p", head, "-m", "The files as they are"]).trim();
   }
 
   #linkIgnored(): void {

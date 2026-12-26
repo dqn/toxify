@@ -4,9 +4,11 @@ import { ExitError } from "./errors.ts";
 export class Git {
   /** Where its commands run: the root of a work tree. */
   readonly root: string;
+  readonly #env: Record<string, string>;
 
-  constructor(root: string) {
+  constructor(root: string, env: Record<string, string> = {}) {
     this.root = root;
+    this.#env = env;
   }
 
   static containing(directory: string): Git {
@@ -14,7 +16,7 @@ export class Git {
   }
 
   #spawn(args: string[], input?: string) {
-    return spawnSync("git", args, { cwd: this.root, encoding: "utf8", input, maxBuffer: 1024 ** 3 });
+    return spawnSync("git", args, { cwd: this.root, env: { ...process.env, ...this.#env }, encoding: "utf8", input, maxBuffer: 1024 ** 3 });
   }
 
   try(args: string[]): string | undefined {
