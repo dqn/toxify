@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { type Change, committed, readChange, uncommitted } from "./change.ts";
 import { Interrupted, Runner } from "./child.ts";
 import { Copy } from "./copy.ts";
-import { ExitError } from "./errors.ts";
+import { ExitError, log } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { ignoreReason } from "./ignore.ts";
@@ -58,8 +58,6 @@ const EXPLANATIONS: Record<Verdict, string> = {
   broken: "fails with the change too",
   skipped: "is skipped",
 };
-
-const log = (message: string) => process.stderr.write(`karaburi: ${message}\n`);
 
 const started = Date.now();
 let help = HELP;

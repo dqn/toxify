@@ -81,12 +81,12 @@ of the default branch. Given lines are those of the file as it is in your checko
 
 ```text
  ✗ src/add.ts:2 if (strict && a > 1e15) {
-     with `strict && a > 1e15` replaced by `a > 1e15`
-     with `>` replaced by `>=`
-     with `1e15` replaced by `1000000000000001`
- ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");
+     with `strict && a > 1e15` replaced by `a > 1e15` [21dd7dcc]
+     with `>` replaced by `>=` [9dd0d463]
+     with `1e15` replaced by `1000000000000001` [519cfad2]
+ ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large"); [dad11d29]
  ✗ src/add.ts:6 return Math.max(a + b, -1e15);
-     with `1e15` replaced by `1000000000000001`
+     with `1e15` replaced by `1000000000000001` [f4e4157e]
 
 3 added line(s) tried: 2 needed, 1 not needed for the command to pass
 13 change(s) inside a line: 9 noticed, 4 not noticed
@@ -126,6 +126,21 @@ English phrase. So are strings that name something, such as the module of an `im
 
 A change can also stop a test from checking a line it leaves as it is. `--around` tries the other
 lines of the functions the change adds to as well.
+
+After you change a test, try again only what it is for. `--list` shows what there is to try without
+running anything, and `--only` takes an ID from the list or from a result, which stays the same when
+other lines move. It then shows each test that fails, when the command is Vitest:
+
+```sh
+karaburi lines --list
+karaburi lines --only 9dd0d463 --only 519cfad2
+```
+
+```text
+ ✓ src/add.ts:2 if (strict && a > 1e15) {
+     with `>` replaced by `>=` [9dd0d463]
+       src/add.test.ts:9 adds up to the limit: Error: too large
+```
 
 To try changes of your own instead, in any language, give a regular expression, and what to put in
 place of its matches:

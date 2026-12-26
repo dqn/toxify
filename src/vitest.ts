@@ -11,6 +11,9 @@ export type Report = {
   loadErrors: Map<string, string>;
 };
 
+/** A test that failed, or a test file that did not load, which has no line and no name. */
+export type Failure = { file: string; line: number; name: string; message: string };
+
 type JsonReport = {
   testResults: {
     name: string;
@@ -64,14 +67,32 @@ export async function runVitest(
   }
 }
 
-function parseReport(report: JsonReport, root: string, files: Set<string>): Report {
+/** A command that runs Vitest, made to write its report to a file as well, or undefined for another. */
+export function reportingTo(out: string, command: string[]): string[] | undefined {
+  const runsVitest = command.slice(0, 4).some((word) => /^vitest(\.mjs)?$/.test(path.basename(word)));
+  if (!runsVitest || command.some((word) => word.startsWith("--outputFile"))) return undefined;
+  const shown = command.some((word) => word.startsWith("--reporter")) ? [] : ["--reporter=default"];
+  return [...command, ...shown, "--reporter=json", `--outputFile.json=${out}`, "--includeTaskLocation"];
+}
+
+/** What failed in the run that wrote the report. */
+export function readFailures(out: string, root: string): Failure[] | undefined {
+  if (!fs.existsSync(out)) return undefined;
+  const { tests, loadErrors } = parseReport(JSON.parse(fs.readFileSync(out, "utf8")) as JsonReport, root);
+  return [
+    ...[...loadErrors].map(([file, message]) => ({ file, line: 0, name: "", message })),
+    ...tests.filter(({ status }) => status === "failed").map(({ file, line, name, message }) => ({ file, line, name, message })),
+  ];
+}
+
+function parseReport(report: JsonReport, root: string, files?: Set<string>): Report {
   const tests: TestResult[] = [];
   const loadErrors = new Map<string, string>();
   const firstLine = (text: string | null | undefined) =>
     ((text ?? "").trim().split("\n")[0] ?? "").replaceAll(root + path.sep, "");
   for (const result of report.testResults) {
     const file = path.relative(root, result.name).split(path.sep).join("/");
-    if (!files.has(file)) continue;
+    if (files && !files.has(file)) continue;
     if (result.assertionResults.length === 0 && result.status === "failed") {
       loadErrors.set(file, firstLine(result.message));
     }
