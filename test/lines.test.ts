@@ -94,6 +94,17 @@ describe.concurrent("karaburi lines", () => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test("stops what a command leaves running, even with its output open", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "a\n" });
+    const left = `setTimeout(() => {}, 20_000); // ${repo.dir}`;
+    const leave = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(left)}], { stdio: "inherit" }).unref();`;
+    const started = Date.now();
+    const { stdout } = await repo.run(["lines", "--json", "a.txt:1", "--", "node", "-e", leave]);
+    expect(verdicts(stdout)).toEqual({ "a.txt:1": "survived" });
+    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(repo.processes()).toEqual([]);
+  });
+
   test("cannot tell when the command fails with every line in place", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED });

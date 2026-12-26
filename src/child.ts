@@ -30,7 +30,8 @@ export class Runner {
     try {
       process.kill(-this.#child.pid, signal);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      // macOS answers EPERM for a group in which every process has already ended.
+      if (!["ESRCH", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
   }
 
@@ -60,6 +61,8 @@ export class Runner {
     }, options.timeoutMs);
     const status = await new Promise<number | null>((resolve, reject) => {
       child.on("error", (error) => reject(new ExitError(`could not run ${command}: ${error.message}`)));
+      // What it leaves running can keep its output open, which would hold back the close event.
+      child.on("exit", () => this.#kill("SIGKILL"));
       child.on("close", resolve);
     }).finally(() => {
       clearTimeout(timer || undefined);

@@ -164,6 +164,8 @@ In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `acti
 - A test that reads build output instead of the source passes without the change, because nothing is
   rebuilt.
 - `*.test-d.ts` files are not run.
+- Without the change, a test can leave a process running that the change would have stopped.
+  `karaburi` stops what a command leaves, except a process started in a group of its own.
 - A test that writes to an ignored directory, such as `dist`, writes to the one in your checkout.
 - The installed packages are the checkout's, whatever the commit's lockfile says. pnpm does not
   reinstall them when a test or command runs a script.
