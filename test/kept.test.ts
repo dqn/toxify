@@ -164,6 +164,25 @@ const load = (id) => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test("adds a copy for a long run, unless told how many to use", async ({ expect }) => {
+    const names = Array.from({ length: 36 }, (_, index) => `n${index}`);
+    const source = names.map((name, index) => `export const ${name} = ${index};\n`).join("");
+    const slow = `import { expect, test } from "vitest";
+import * as all from "./a.ts";
+test("all", async () => {
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  expect(Object.keys(all).length).toBe(36);
+});
+`;
+    using repo = new Repo({ ...files, "src/a.ts": source, "src/a.test.ts": slow });
+    const run = async (...options: string[]) => {
+      const { stdout } = await repo.run(["lines", "--json", "--whole-lines", ...options, "src/a.ts:1-36", "--", "vitest", "run", "src/a.test.ts"]);
+      return { found: new Set(linesOf(stdout).map(([, verdict]) => verdict)), starts: starts(repo) };
+    };
+    expect(await run()).toEqual({ found: new Set(["killed"]), starts: 3 });
+    expect(await run("--jobs", "2")).toEqual({ found: new Set(["killed"]), starts: 2 });
+  });
+
   test("leaves no process when it is stopped", async ({ expect }) => {
     using repo = new Repo({ ...files, "src/b.test.ts": TESTS.replace("() => {\n  expect(total", "async () => {\n  await new Promise((resolve) => setTimeout(resolve, 2000));\n  expect(total") });
     const { child, result } = repo.start(["lines", "--jobs", "2", "src/a.ts:1-7", "--", "vitest", "run", "src"]);

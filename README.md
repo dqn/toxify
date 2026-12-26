@@ -172,7 +172,8 @@ Each match is one change. `--sub` can be repeated, and `--to` belongs to the one
 is taken as it is, so write a line break as a line break, not as `\n`.
 
 Each line and each change is a run of the command, so name one that runs only the tests that matter.
-Vitest runs in two copies at once, and any other command in one; `--jobs <n>` changes that.
+Vitest runs in two copies at once, or three for a long run of a few test files, and any other command
+in one; `--jobs <n>` changes that.
 
 To save its start, `karaburi lines` keeps one Vitest running in each copy (Vitest 4 or later) and
 runs the tests in it again after each change. What passes there runs once more in a new Vitest when

@@ -35,6 +35,9 @@ const WORKERS = Math.max(1, os.availableParallelism() - 1);
 /** On 12 cores, two take about half as long as one, and four as long as two. */
 const VITEST_JOBS = Math.min(2, WORKERS);
 
+/** How long the runs have to take, in milliseconds, for one more copy to save more than it costs. */
+const WORTH_ANOTHER = 8000;
+
 /** About how many of the runs pass, which is more often fewer. */
 const PASSING_SHARE = 1 / 3;
 
@@ -142,13 +145,20 @@ export class Attempts {
       throw new ExitError(`${count(trials)}, about ${seconds(estimate(took))}, over the budget of ${budget / 1000}s; ${advice}`);
     }
     const options = { ...this.#share(), cost: first, timeoutMs: timeout ?? first * 2 + 10_000 };
-    const ready = (async () => {
+    const prepared = (async () => {
       options.cost = took = Math.min(took, (await again) ?? took);
       log(`trying ${count(trials)}, about ${seconds(estimate(took))}${benches.length > 1 ? `, ${benches.length} at a time` : ""}`);
+      return benches[0]!;
     })();
+    const another = prepared.then(() => {
+      const areFew = (benches.length + 1) * this.#shared.passing.size <= WORKERS;
+      const isWorth = this.#options.jobs === undefined && isKept && benches.length > 1 && areFew && estimate(took) > WORTH_ANOTHER;
+      return isWorth ? this.#another(command) : undefined;
+    });
+    const joining = [prepared, ...benches.slice(1).map((bench) => Promise.resolve(bench)), another];
 
     const toJudge = trials.flatMap((trial) => (trial.line.verdict === "skipped" ? trial.variants : [trial]));
-    await this.#each(benches, toJudge, (bench, trial) => bench.judge(trial, command, options), (trial) => trial.variants, ready);
+    await this.#each(joining, toJudge, (bench, trial) => bench.judge(trial, command, options), (trial) => trial.variants);
     if (this.#broken.length > 0) log(`not counted, the code does not build: ${this.#broken.join(", ")}`);
   }
 
@@ -207,7 +217,7 @@ export class Attempts {
       return result.verdict === "survived" && !reached ? { ...result, uncovered: true } : result;
     };
     const toJudge = trials.flatMap((trial) => (isOpen(trial) ? [trial] : trial.variants.filter((part) => tests.length === 0 || isOpen(part))));
-    await this.#each(benches, toJudge, judge, (trial) => {
+    await this.#each(benches.map((bench) => Promise.resolve(bench)), toJudge, judge, (trial) => {
       for (const part of trial.variants) untried.add(part);
       return trial.variants;
     });
@@ -267,33 +277,42 @@ export class Attempts {
     return settled(this.#benches.slice(0, jobs));
   }
 
+  /** One more bench, unless the command fails there. */
+  async #another(command: Command): Promise<Bench | undefined> {
+    const copy = (await this.#benches[0]!).copy.another();
+    const bench = copy.then((one) => new Bench(one, this.#shared));
+    this.#benches.push(bench);
+    const { status } = await (await bench).before(command, this.#share());
+    return status === 0 ? bench : undefined;
+  }
+
   /**
    * Judge the trials, each on the next bench that is free, and then the parts of each that a test
-   * needs: a line reported as a whole needs a test before its parts are worth trying. The first bench
+   * needs: a line reported as a whole needs a test before its parts are worth trying. Each bench
    * joins when it is ready.
    */
-  async #each(benches: Bench[], trials: Trial[], judge: Judge, partsOf: (trial: Trial) => Trial[], ready?: Promise<void>): Promise<void> {
+  async #each(joining: Promise<Bench | undefined>[], trials: Trial[], judge: Judge, partsOf: (trial: Trial) => Trial[]): Promise<void> {
     const next = (trial: Trial) => (trial.line.verdict === "survived" ? skip(trial.variants) : partsOf(trial));
-    await this.#pool(benches, trials, judge, next, ready);
+    await this.#pool(joining, trials, judge, next);
+    const benches = (await settled(joining)).filter((bench) => bench !== undefined);
     await settled(benches.map((bench) => bench.confirm()));
     const doubtful = [...this.#shared.afresh];
     const isLine = (trial: Trial) => trials.includes(trial);
-    await this.#pool(benches, doubtful.filter(isLine), judge, (trial) => (trial.line.verdict === "survived" ? skip(trial.variants) : []));
-    await this.#pool(benches, doubtful.filter((trial) => !isLine(trial) && trial.line.verdict !== "skipped"), judge, () => []);
+    await this.#pool(joining, doubtful.filter(isLine), judge, (trial) => (trial.line.verdict === "survived" ? skip(trial.variants) : []));
+    await this.#pool(joining, doubtful.filter((trial) => !isLine(trial) && trial.line.verdict !== "skipped"), judge, () => []);
     this.#shared.afresh.clear();
   }
 
-  async #pool(benches: Bench[], trials: Trial[], judge: Judge, next: (trial: Trial) => Trial[], ready?: Promise<void>): Promise<void> {
-    if (trials.length === 0) return void (await ready);
+  async #pool(joining: Promise<Bench | undefined>[], trials: Trial[], judge: Judge, next: (trial: Trial) => Trial[]): Promise<void> {
     const queue = new Queue(trials);
     const stopping = (error: unknown): never => {
       queue.stop();
       throw error;
     };
     const checks: Promise<void>[] = [];
-    await settled(benches.map(async (bench, index) => {
-      if (index === 0) await ready;
-      for (let trial = await queue.take(); trial; trial = await queue.take()) {
+    await settled(joining.map(async (joined) => {
+      const bench = await joined;
+      for (let trial = bench && (await queue.take()); bench && trial; trial = await queue.take()) {
         const one = trial;
         const result = await judge(bench, one);
         // The bench goes on while the type check runs.

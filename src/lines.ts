@@ -58,8 +58,8 @@ options:
   --budget <seconds>   stop before the runs when they would take longer, and name the batches
                        that would not
   --batch <k>/<n>      only try the k-th of n parts of the lines
-  --jobs <n>           try this many at once, each in a copy of its own (default: 2 with Vitest, and
-                       otherwise 1)
+  --jobs <n>           try this many at once, each in a copy of its own (default: 2 with Vitest, or 3
+                       for a long run of a few test files, and otherwise 1)
   --fresh              start Vitest anew for each run, instead of keeping one running in each copy
   --json               print the result as JSON
   -h, --help           print this help
