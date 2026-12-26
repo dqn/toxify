@@ -308,6 +308,46 @@ describe.concurrent("karaburi", () => {
     expect(fs.readlinkSync(path.join(modules, "@x/math"))).toBe("../../../math");
   });
 
+  test("starts a tool that pnpm 10 installed", async ({ expect }) => {
+    using repo = new Repo(base);
+    const modules = path.join(repo.dir, "node_modules");
+    const vitest = fs.realpathSync(path.join(modules, "vitest"));
+    fs.rmSync(modules);
+    fs.mkdirSync(path.join(modules, ".pnpm/vitest@5/node_modules"), { recursive: true });
+    fs.mkdirSync(path.join(modules, ".bin"));
+    fs.symlinkSync(vitest, path.join(modules, ".pnpm/vitest@5/node_modules/vitest"));
+    fs.symlinkSync(".pnpm/vitest@5/node_modules/vitest", path.join(modules, "vitest"));
+    const script = `#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")\nexec node  "$basedir/../.pnpm/vitest@5/node_modules/vitest/vitest.mjs" "$@"\n`;
+    fs.writeFileSync(path.join(modules, ".bin/vitest"), script, { mode: 0o755 });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    const { stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(stderr).not.toContain("Cannot find module");
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    const lines = await repo.run(["lines", "src/add.ts:1", "--", "vitest", "run"]);
+    expect(lines.stdout).toContain("1 line(s) tried");
+  });
+
+  test("reverts a workspace package whose command a test runs", { timeout: 60_000 }, async ({ expect }) => {
+    using repo = new Repo({
+      "package.json": '{"type":"module","devDependencies":{"vitest":"5.1.2"}}\n',
+      "pnpm-workspace.yaml": "packages: [packages/*]\n",
+      "packages/tool/package.json": '{"name":"tool","version":"1.0.0","type":"module","bin":"./cli.js"}\n',
+      "packages/tool/cli.js": 'console.log("old");\n',
+      "packages/app/package.json": '{"name":"app","type":"module","dependencies":{"tool":"workspace:*"}}\n',
+    });
+    fs.rmSync(path.join(repo.dir, "node_modules"));
+    execFileSync("pnpm", ["install", "--prefer-offline"], { cwd: repo.dir, stdio: "ignore" });
+    const bin = path.join(repo.dir, "packages/app/node_modules/.bin/tool");
+    const older = `#!/bin/sh\nbasedir=$(dirname "$0")\nexec node  "$basedir/../../../tool/cli.js" "$@"\n`;
+    const runsTool = `import { execFileSync } from "node:child_process";\nimport { expect, test } from "vitest";\ntest("prints", () => {\n  expect(execFileSync("node_modules/.bin/tool", { encoding: "utf8" })).toBe("new\\n");\n});\n`;
+    repo.commit({ "packages/tool/cli.js": 'console.log("new");\n', "packages/app/tool.test.ts": runsTool });
+    for (const script of [fs.readFileSync(bin, "utf8"), older]) {
+      fs.writeFileSync(bin, script);
+      const { stdout } = await repo.run(["--json", "HEAD"], "packages/app");
+      expect(verdicts(stdout), script).toEqual({ prints: "proved" });
+    }
+  });
+
   test("ignores the repository Git names to a hook", async ({ expect }) => {
     using repo = new Repo(base);
     const git = path.join(repo.dir, ".git");

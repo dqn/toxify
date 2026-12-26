@@ -6,6 +6,9 @@ import { Git } from "./git.ts";
 /** Entries of node_modules that tools and package managers write to while they run. */
 const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-lock\.json|yarn-)/;
 
+/** What a script that pnpm writes to node_modules/.bin starts, from the directory of the script. */
+const STARTED = /\$basedir\w*"?\/'?([^"'\n]+)/g;
+
 /**
  * A temporary checkout of one commit, or of the original's files as they are, in a repository of its
  * own that borrows the original's objects. What Git ignores in the original, such as build output, is
@@ -113,8 +116,24 @@ export class Copy {
       const source = path.join(from, entry.name);
       const target = path.join(to, entry.name);
       if (/^(@.*|\.bin)$/.test(entry.name) && entry.isDirectory()) this.#linkModules(source, target);
+      else if (path.basename(from) === ".bin" && entry.isFile() && this.#writeScript(source, target)) continue;
       else if (fs.existsSync(source)) fs.symlinkSync(this.#inWorkspace(source) ?? source, target);
     }
+  }
+
+  /**
+   * Have a script of pnpm start the copy's own package when it is one of the workspace, and otherwise
+   * what it starts in the original: the copy has no node_modules/.pnpm. False for any other file.
+   */
+  #writeScript(source: string, target: string): boolean {
+    const script = fs.readFileSync(source, "utf8");
+    const started = script.startsWith("#!/bin/sh") && [...script.matchAll(STARTED)].at(-1)?.[1];
+    if (!started) return false;
+    const program = path.resolve(path.dirname(source), started);
+    const ours = fs.existsSync(program) && this.#inWorkspace(program) !== undefined;
+    const original = `'${source.replaceAll("'", `'\\''`)}'`;
+    fs.writeFileSync(target, ours ? script : `#!/bin/sh\nexec ${original} "$@"\n`, { mode: 0o755 });
+    return true;
   }
 
   #inWorkspace(source: string): string | undefined {
