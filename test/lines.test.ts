@@ -305,6 +305,45 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     expect(none.status).toBe(2);
   });
 
+  test("tries the lines around the change in the same function when it is told to", async ({ expect }) => {
+    const before = `export const add = (a: number, b: number) => {
+  if (a > 1e15) throw new Error("too large");
+  if (
+    b > 1e15
+  ) throw new Error("too large");
+  return a + b;
+};
+
+export const other = () => {
+  console.log("other");
+};
+`;
+    using repo = new Repo({ ...base, "src/add.ts": before });
+    const more = `test("adds more", () => {\n  expect(add(0, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": before.replace("a + b", "b + a"), "src/add.test.ts": base["src/add.test.ts"] + more });
+
+    const plain = await repo.run(["lines", "--json", "HEAD"]);
+    expect(verdicts(plain.stdout)).toEqual({ "src/add.ts:6": "killed" });
+
+    const json = await repo.run(["lines", "--json", "--around", "HEAD"]);
+    expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:1": "skipped", "src/add.ts:2": "survived", "src/add.ts:6": "killed" });
+    expect(Object.keys(verdicts(json.stdout))).not.toContain("src/add.ts:10");
+    expect(changes(json.stdout)).toEqual({ "4: b > 1e15 -> true": "killed", "4: b > 1e15 -> false": "survived" });
+
+    const text = await repo.run(["lines", "--around", "HEAD"]);
+    expect(text.stdout).toBe(
+      [
+        ' ✗ src/add.ts:2 (unchanged) if (a > 1e15) throw new Error("too large");',
+        " ✗ src/add.ts:4 (unchanged) b > 1e15",
+        "     with `b > 1e15` replaced by `false`",
+        "",
+        "2 line(s) tried: 1 needed, 1 not needed for the command to pass",
+        "2 change(s) to conditions, calls, arrays, and regexes: 1 noticed, 1 not noticed",
+        "",
+      ].join("\n"),
+    );
+  });
+
   test("names a given change that the file does not parse with", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
@@ -348,6 +387,7 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
       "2: strict && a > 1e15 -> a > 1e15": "survived",
       "2: strict && a > 1e15 -> true": "killed",
       "2: strict && a > 1e15 -> false": "killed",
+      "6: Math.max(a + b, -1e15) -> Math": "killed",
     });
 
     const text = await repo.run(["lines", "HEAD"]);
@@ -358,7 +398,7 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
         ' ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");',
         "",
         "3 added line(s) tried: 2 needed, 1 not needed for the command to pass",
-        "5 change(s) to conditions and arguments: 4 noticed, 1 not noticed",
+        "6 change(s) to conditions, calls, arrays, and regexes: 5 noticed, 1 not noticed",
         "",
       ].join("\n"),
     );
@@ -401,6 +441,7 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     ["a base beside a commit", ["--since", "HEAD", "HEAD"], "--since goes without a commit"],
     ["a base beside lines", ["--since", "HEAD", "src/add.ts:1", "--", "true"], "--since goes without a commit"],
     ["a choice of files beside lines", ["--keep", "src", "src/add.ts:1", "--", "true"], "--source and --keep choose among changed files"],
+    ["the lines around lines", ["--around", "src/add.ts:1", "--", "true"], "--around goes with a change, not with lines"],
     ["lines without a command", ["src/add.ts:1"], "name a command that tests src/add.ts:1 after --"],
     ["lines the file does not have", ["src/add.ts:1-2", "--", "true"], "src/add.ts has 1 line(s), not 1-2"],
     ["lines in reverse", ["src/add.ts:1-0", "--", "true"], "src/add.ts has 1 line(s), not 1-0"],

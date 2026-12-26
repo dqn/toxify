@@ -65,8 +65,8 @@ Options and exit statuses are in `karaburi --help`.
 Reverting the whole change shows that a test notices the change, not that it notices each part of it.
 `karaburi lines` removes the lines the change adds to source files one at a time, runs a command
 each time, and lists the lines the command passes without. In JavaScript and TypeScript it also
-changes the conditions and arguments on the lines the command needs, and lists the changes the
-command passes with.
+changes the conditions, arguments, method calls, arrays, and regexes on the lines the command needs,
+and lists the changes the command passes with.
 
 ```sh
 karaburi lines                       # with the tests the change adds or edits, in Vitest
@@ -85,7 +85,7 @@ of the default branch. Given lines are those of the file as it is in your checko
  ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");
 
 3 added line(s) tried: 2 needed, 1 not needed for the command to pass
-5 change(s) to conditions and arguments: 4 noticed, 1 not noticed
+6 change(s) to conditions, calls, arrays, and regexes: 5 noticed, 1 not noticed
 ```
 
 Here the tests never call `add` with `strict` off, and nothing checks line 5.
@@ -96,7 +96,7 @@ code does not build without, going by the output of `go test` or `cargo`. A line
 file that only the type check notices is not listed. A line without which the command does not finish
 in time counts as needed.
 
-These are the changes to conditions and arguments, one at a time:
+These are the changes in JavaScript and TypeScript, one at a time:
 
 | Code | Changed to |
 | --- | --- |
@@ -104,6 +104,12 @@ These are the changes to conditions and arguments, one at a time:
 | `a && b`, `a \|\| b`, `a ?? b` | `a`, and `b` |
 | the condition of an `if` or a `?:` | `true`, and `false` |
 | an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
+| `a.b(c)` | `a` |
+| `[a, b]` | `[b]`, and `[a]` |
+| `/^a\|b/i` | `/a\|b/i`, `/b/i`, `/^a/i`, and `/^a\|b/` |
+
+A change can also stop a test from checking a line it leaves as it is. `--around` tries the other
+lines of the functions the change adds to as well.
 
 To try changes of your own instead, in any language, give a regular expression, and what to put in
 place of its matches:
