@@ -238,6 +238,29 @@ describe.concurrent("karaburi lines", () => {
     expect(named.status).toBe(2);
   });
 
+  test("type-checks the changed files that import the line's file as well", async ({ expect }) => {
+    const use = (from: string) => `import { size } from "${from}";\nexport const twice: number = size.width * 2;\n`;
+    using repo = new Repo({ "tsconfig.json": TSCONFIG, "src/size.ts": "export const size = {};\n" });
+    const changed = { "src/size.ts": "export const size = {\n  width: 1,\n};\n" };
+    const run = async () => verdicts((await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"])).stdout);
+    repo.commit({ ...changed, "src/use.ts": use("./size.ts") });
+    expect(await run()).toMatchObject({ "src/size.ts:2": "types" });
+    repo.commit({ "src/size.ts": "export const size = {};\n", "src/use.ts": null });
+    repo.commit({ ...changed, "src/other.ts": "export const other = 1;\n" });
+    expect(await run()).toMatchObject({ "src/size.ts:2": "survived" });
+  });
+
+  test("marks the lines that the change only moves", async ({ expect }) => {
+    const block = "export const long = (values) => {\n  return values.map((value) => value * 2);\n};\n";
+    using repo = new Repo({ "a.js": `${block}export const a = 1;\n`, "b.js": "export const b = 1;\n" });
+    repo.commit({ "a.js": "export const a = 1;\n", "b.js": `export const b = 1;\nexport const c = 1;\n${block}` });
+    const command = ["--whole-lines", "HEAD", "--", "node", "--version"];
+    const { stdout } = await repo.run(["lines", ...command]);
+    expect(withoutIds(stdout)).toContain(" ✗ b.js:2 export const c = 1;\n ✗ b.js:4 (moved) return values.map((value) => value * 2);\n");
+    const json = JSON.parse((await repo.run(["lines", "--json", ...command])).stdout) as { lines: { line: number; moved?: true }[] };
+    expect(json.lines.filter(({ moved }) => moved).map(({ line }) => line)).toEqual([3, 4, 5]);
+  });
+
   test("names the tree of the files it tries", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "a\n" });
     const committed = repo.git("rev-parse", "HEAD^{tree}");

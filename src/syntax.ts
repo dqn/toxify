@@ -37,6 +37,22 @@ export function parse(file: string, text: string): Program | undefined {
   return errors.length === 0 ? program : undefined;
 }
 
+/** Whether a JavaScript or TypeScript file imports another, going by the names it imports from. */
+export function imports(from: string, text: string, file: string): boolean {
+  if (!PARSED.test(from)) return false;
+  const { staticImports, staticExports } = parseSync(path.basename(from), text).module;
+  const names = [
+    ...staticImports.map((one) => one.moduleRequest.value),
+    ...staticExports.flatMap((one) => one.entries.flatMap((entry) => entry.moduleRequest?.value ?? [])),
+  ];
+  const bare = (name: string) => name.replace(/\.[cm]?[jt]sx?$/, "").replace(/\/index$/, "");
+  return names.some((name) =>
+    name.startsWith(".")
+      ? bare(path.posix.join(path.posix.dirname(from), name)) === bare(file)
+      : /^[#@~]\//.test(name) && bare(file).endsWith(bare(name.slice(1))),
+  );
+}
+
 /** Whether the file parses, or undefined for a language there is no parser for. */
 export const parses = (file: string, text: string): boolean | undefined =>
   PARSED.test(file) ? parse(file, text) !== undefined : undefined;

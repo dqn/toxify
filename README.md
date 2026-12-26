@@ -103,9 +103,10 @@ limit.
 
 Removing lines works for any language, since the command decides. Blank lines, comments, and lines a
 JavaScript or TypeScript file does not parse without are skipped, and so are lines that Go or Rust
-code does not build without, going by the output of `go test` or `cargo`. A line or a change in a TypeScript
-file that only the type check notices is not listed. A line without which the command does not finish
-in time counts as needed.
+code does not build without, going by the output of `go test` or `cargo`. A line or a change in a
+TypeScript file that only the type check notices is not listed. That check covers the file and the
+changed files that import it, tests included. A line that the change only moves is marked `(moved)`.
+A line without which the command does not finish in time counts as needed.
 
 These are the changes in JavaScript and TypeScript, one at a time:
 
@@ -146,6 +147,14 @@ karaburi lines --only 9dd0d463 --only 519cfad2
  ✓ src/add.ts:2 if (strict && a > 1e15) {
      with `>` replaced by `>=` [9dd0d463]
        src/add.test.ts:9 adds up to the limit: Error: too large
+```
+
+When you change the tests alone, such as to fold two into one, keep a result from before and try again
+what it noticed. This lists what the tests no longer notice:
+
+```sh
+karaburi lines --json src/add.ts:1-9 > before.json
+karaburi lines --again before.json src/add.ts:1-9
 ```
 
 To try changes of your own instead, in any language, give a regular expression, and what to put in

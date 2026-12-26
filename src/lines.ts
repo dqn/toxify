@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { type Batch, batchOf } from "./batch.ts";
-import { addedLines, committed, inCheckout, type Range, readChange, uncommitted } from "./change.ts";
+import { addedLines, committed, inCheckout, movedLines, type Range, readChange, uncommitted } from "./change.ts";
 import { Runner } from "./child.ts";
 import { Copy } from "./copy.ts";
 import { describe, list, untried } from "./describe.ts";
@@ -10,7 +10,7 @@ import { ExitError, log } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { readReplacements } from "./replace.ts";
-import { chosen, replacementsIn, runsOf, trialsIn } from "./trials.ts";
+import { chosen, eachOf, type Line, replacementsIn, runsOf, type Trial, trialsIn } from "./trials.ts";
 import { Attempts } from "./try.ts";
 import { linesAround } from "./variants.ts";
 
@@ -51,6 +51,8 @@ options:
   --list               show what it would try, and the ID of each, without a run
   --only <id>          try only this one, whatever the rest of its line does, and show the tests that
                        fail (repeatable; the start of the ID is enough)
+  --again <file>       try only what an earlier run, whose --json output the file holds, says that the
+                       command notices, such as one from before a change to the tests
   --timeout <seconds>  stop a run after this long, and count it as one that fails
                        (default: twice the time the command takes, plus 10)
   --budget <seconds>   stop before the runs when they would take longer, and name the batches
@@ -67,7 +69,7 @@ exit status:
   2  cannot tell: wrong usage, or a command that fails with every line in place`;
 
 /** The lines to try by file, and the tests to run when no command is given. */
-type Scope = { label: string; files: Map<string, Set<number>>; tests: string[] };
+type Scope = { label: string; files: Map<string, Set<number>>; tests: string[]; moved?: Map<string, Set<number>> };
 const TARGET = /^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/;
 
 export async function judgeLines(argv: string[]): Promise<number> {
@@ -90,6 +92,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       to: { type: "string", multiple: true },
       list: { type: "boolean", default: false },
       only: { type: "string", multiple: true, default: [] },
+      again: { type: "string" },
       timeout: { type: "string" },
       budget: { type: "string" },
       batch: { type: "string" },
@@ -122,6 +125,8 @@ export async function judgeLines(argv: string[]): Promise<number> {
   const budget = milliseconds("--budget", values.budget);
   const jobs = values.jobs === undefined ? undefined : Number(values.jobs);
   if (jobs !== undefined && !(Number.isInteger(jobs) && jobs > 0)) throw new ExitError(`--jobs takes a whole number from 1, got ${values.jobs}`);
+  const again = values.again === undefined ? undefined : noticedIn(values.again);
+  if (again && values.only.length > 0) throw new ExitError("--again goes without --only");
   const batch = readBatch(values.batch ?? "1/1");
 
   forgetHookRepository();
@@ -147,9 +152,9 @@ export async function judgeLines(argv: string[]): Promise<number> {
       const lines = kept(wanted);
       const around = kept(values.around ? [...linesAround(file, text, wanted)].filter((line) => !wanted.has(line)) : []);
       if (replacements.length > 0) return replacementsIn(file, text, new Set([...lines, ...around]), replacements);
-      return trialsIn(file, text, lines, around, !values["whole-lines"]);
+      return trialsIn(file, text, { lines, around, moved: scope.moved?.get(file), withVariants: !values["whole-lines"] });
     });
-    const all = values.only.length > 0 ? chosen(found, values.only, scope.label) : found;
+    const all = values.only.length > 0 ? chosen(found, values.only, scope.label) : again ? stillThere(found, again, values.again!, scope.label) : found;
     for (const { given } of replacements.filter(({ given }) => !all.some((trial) => trial.given === given))) {
       log(`nothing to change for ${given}`);
     }
@@ -162,7 +167,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       return 0;
     }
     if (toTry.length > 0) {
-      const options = { timeout, budget, jobs, everyFailure: values.only.length > 0, toTry, batch };
+      const options = { timeout, budget, jobs, everyFailure: values.only.length > 0, changed: [...scope.files.keys(), ...scope.tests], toTry, batch };
       attempts = new Attempts(runner, copy, path.relative(git.root, cwd), options);
       if (given.length > 0) await attempts.withCommand(({ dir }) => given.map((word) => inCopy(word, git.root, dir)), trials);
       else await attempts.withTests(scope.tests, trials);
@@ -198,6 +203,25 @@ function milliseconds(option: string, seconds: string | undefined): number | und
   return Number(seconds) * 1000;
 }
 
+/** The IDs of what an earlier run says that the command notices. */
+function noticedIn(file: string): Set<string> {
+  let lines: Line[] | undefined;
+  try {
+    lines = (JSON.parse(fs.readFileSync(file, "utf8")) as { lines?: Line[] }).lines;
+  } catch (error) {
+    throw new ExitError(`cannot read ${file}: ${(error as Error).message}`);
+  }
+  if (!Array.isArray(lines)) throw new ExitError(`${file} is not a result of karaburi lines --json`);
+  return new Set(lines.filter(({ verdict }) => !["survived", "skipped"].includes(verdict)).map(({ id }) => id));
+}
+
+function stillThere(trials: Trial[], ids: Set<string>, file: string, label: string): Trial[] {
+  const found = eachOf(trials).filter((trial) => ids.has(trial.line.id));
+  if (found.length < ids.size) log(`${ids.size - found.length} of the ${ids.size} that ${file} noticed are not in ${label} any more`);
+  if (found.length === 0) throw new ExitError(`nothing that ${file} noticed is in ${label}`);
+  return found;
+}
+
 function readBatch(given: string): Batch {
   const [, k = 0, n = 0] = (/^(\d+)\/(\d+)$/.exec(given) ?? []).map(Number);
   if (k < 1 || k > n) throw new ExitError(`--batch takes <k>/<n>, got ${given}`);
@@ -218,7 +242,12 @@ function changedLines(
   if (outside.length > 0) log(`not tried, outside the current directory: ${outside.join(", ")}`);
   const tests = [...change.addedLines.keys()].filter((name) => inCwd(name) && !isE2e(name));
   const files = change.reverted.filter((name) => inCwd(name) && copy.hasFile(name));
-  return { label, tests, files: new Map(files.map((name) => [name, addedLines(copy.git, base, copy.commit, name)])) };
+  return {
+    label,
+    tests,
+    files: new Map(files.map((name) => [name, addedLines(copy.git, base, copy.commit, name)])),
+    moved: movedLines(copy.git, base, copy.commit),
+  };
 }
 
 function givenLines(copy: Copy, git: Git, cwd: string, targets: string[]): Scope {

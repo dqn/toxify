@@ -9,6 +9,7 @@ import { short, summary } from "./describe.ts";
 import { ExitError, log } from "./errors.ts";
 import { probed } from "./probe.ts";
 import { relatedTests } from "./related.ts";
+import { imports } from "./syntax.ts";
 import { type Line, runsOf, type Trial } from "./trials.ts";
 import { typeErrors } from "./typecheck.ts";
 import { type Failure, findUp, readFailures, reportingTo, runVitest } from "./vitest.ts";
@@ -23,10 +24,14 @@ export type Options = {
   jobs: number | undefined;
   /** Whether to run the other tests after one fails. */
   everyFailure: boolean;
+  /** The files to type-check with one that they import. */
+  changed: string[];
   /** The trials of every batch, and the batch that is tried. */
   toTry: Trial[];
   batch: Batch;
 };
+
+const TYPED = /\.[cm]?tsx?$/;
 
 /** As many as Vitest starts by default. */
 const WORKERS = Math.max(1, os.availableParallelism() - 1);
@@ -50,7 +55,13 @@ export class Attempts {
     this.#runner = runner;
     this.#options = options;
     this.#jobs = options.jobs;
-    this.#benches = [new Bench(runner, copy, directory)];
+    const importers = new Map<string, string[]>();
+    const typed = options.changed.filter((name) => TYPED.test(name) && copy.hasFile(name));
+    const withImporters = (file: string) => {
+      if (!importers.has(file)) importers.set(file, typed.filter((name) => name !== file && imports(name, copy.read(name), file)));
+      return [file, ...importers.get(file)!];
+    };
+    this.#benches = [new Bench(runner, copy, directory, withImporters)];
   }
 
   /** Remove the copies, apart from the one it was given. */
@@ -281,21 +292,24 @@ class Bench {
   readonly cwd: string;
   readonly #runner: Runner;
   readonly #directory: string;
+  /** The file and those to type-check with it. */
+  readonly #typedWith: (file: string) => string[];
   readonly #env: Record<string, string>;
   /** The type errors of each file as it is. */
   readonly #known = new Map<string, Set<string>>();
 
-  constructor(runner: Runner, copy: Copy, directory: string) {
+  constructor(runner: Runner, copy: Copy, directory: string, typedWith: (file: string) => string[]) {
     this.copy = copy;
     this.cwd = path.join(copy.dir, directory);
     this.#runner = runner;
     this.#directory = directory;
+    this.#typedWith = typedWith;
     const bin = findUp(this.cwd, "node_modules/.bin");
     this.#env = bin ? { PATH: `${bin}${path.delimiter}${process.env.PATH}` } : {};
   }
 
   another(): Bench {
-    return new Bench(this.#runner, this.copy.another(), this.#directory);
+    return new Bench(this.#runner, this.copy.another(), this.#directory, this.#typedWith);
   }
 
   /** Run the command, with a share of the workers when Vitest runs in several copies. */
@@ -326,7 +340,7 @@ class Bench {
         if (error) return { verdict: "skipped", broken: `${file}:${line}${change ? ` ${summary(change)}` : ""} (${short(error)})` };
         return { verdict: "killed", ...(result.failed && { failed: result.failed }) };
       }
-      if (!/\.[cm]?tsx?$/.test(file)) return { verdict: "survived" };
+      if (!TYPED.test(file)) return { verdict: "survived" };
       const errors = await this.#types(file);
       if (errors.length > 0 && !this.#known.has(file)) {
         this.copy.write(file, text);
@@ -339,7 +353,7 @@ class Bench {
   }
 
   async #types(file: string): Promise<string[]> {
-    const errors = await typeErrors(this.#runner, this.copy.dir, [file]);
+    const errors = await typeErrors(this.#runner, this.copy.dir, this.#typedWith(file));
     return errors.map((error) => JSON.stringify(error));
   }
 }

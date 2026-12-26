@@ -23,7 +23,8 @@ export function describe(lines: Line[], chosen: boolean, what: { whole: string; 
   ].join("\n");
 }
 
-const heading = (mark: string, { file, line, unchanged, text }: Line) => ` ${mark} ${file}:${line}${unchanged ? " (unchanged)" : ""} ${text}`;
+const heading = (mark: string, { file, line, unchanged, moved, text }: Line) =>
+  ` ${mark} ${file}:${line}${unchanged ? " (unchanged)" : ""}${moved ? " (moved)" : ""} ${text}`;
 
 const NO_TEST = " (no test runs it)";
 

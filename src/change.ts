@@ -65,6 +65,35 @@ export function addedLines(git: Git, base: string, head: string, file: string): 
   return lines;
 }
 
+/** The lines each file gains that the change only moves there, as `git diff --color-moved` tells. */
+export function movedLines(git: Git, base: string, head: string): Map<string, Set<number>> {
+  const colors = ["-c", "color.diff.new=green", "-c", "color.diff.newMoved=blue", "-c", "core.quotePath=false"];
+  const diff = git.run([
+    ...colors, "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-ext-diff", "--dst-prefix=b/",
+    "--color=always", "--color-moved=blocks", "--color-moved-ws=allow-indentation-change", base, head,
+  ]);
+  const moved = new Map<string, Set<number>>();
+  let lines = new Set<number>();
+  let at = 0;
+  let inHeader = false;
+  for (const raw of diff.split("\n")) {
+    const line = raw.replace(/\x1b\[[\d;]*m/g, "");
+    const hunk = /^@@ -\S+ \+(\d+)/.exec(line);
+    if (line.startsWith("diff --git ")) inHeader = true;
+    else if (hunk) {
+      at = Number(hunk[1]);
+      inHeader = false;
+    } else if (inHeader && line.startsWith("+++ ")) {
+      lines = new Set();
+      moved.set(line.slice("+++ b/".length), lines);
+    } else if (!inHeader && line.startsWith("+")) {
+      if (raw.startsWith("\x1b[34m")) lines.add(at);
+      at++;
+    }
+  }
+  return moved;
+}
+
 export function readChange(
   git: Git,
   { label, base, head }: Range,

@@ -22,6 +22,8 @@ export type Line = {
   line: number;
   text: string;
   unchanged?: true;
+  /** The change only moves the line there. */
+  moved?: true;
   change?: { from: string; to: string };
   verdict: Verdict;
   /** The tests that fail, when the command is Vitest. */
@@ -47,7 +49,11 @@ export const runsOf = ({ line, variants }: Trial): number => (line.verdict === "
  * The lines that are not blank. The verdict of each that is not skipped is still to come. A line
  * around the change has its parts tried only if it cannot be removed.
  */
-export function trialsIn(file: string, text: string, lines: Set<number>, around: Set<number>, withVariants: boolean): Trial[] {
+export function trialsIn(
+  file: string,
+  text: string,
+  { lines, around, moved, withVariants }: { lines: Set<number>; around: Set<number>; moved: Set<number> | undefined; withVariants: boolean },
+): Trial[] {
   const all = text.split("\n");
   const empty = emptyLines(file, all);
   const checked = parses(file, text);
@@ -60,7 +66,7 @@ export function trialsIn(file: string, text: string, lines: Set<number>, around:
     .map((line) => {
       const mutated = without(text, line);
       const verdict = code.has(line) && !(checked && !parses(file, mutated)) ? "killed" : "skipped";
-      const entry = { file, line, text: all[line - 1]!.trim(), ...(around.has(line) && { unchanged: true as const }) };
+      const entry = { file, line, text: all[line - 1]!.trim(), ...(around.has(line) && { unchanged: true as const }), ...(moved?.has(line) && { moved: true as const }) };
       const parts = around.has(line) && verdict !== "skipped" ? [] : (byLine.get(line) ?? []);
       return {
         line: { id: idOf(line), ...entry, verdict },
@@ -122,12 +128,13 @@ function identify(file: string, text: string): (line: number, change?: { from: s
   };
 }
 
-/**
- * The ones that `ids` name, or name the start of. A change that is named is tried whether or not its
- * line can be removed.
- */
+/** Each line and each change by itself, whether or not the line can be removed. */
+export const eachOf = (trials: Trial[]): Trial[] =>
+  trials.flatMap((trial) => [{ ...trial, variants: [] }, ...trial.variants]).filter((trial) => runsOf(trial) > 0);
+
+/** The ones that `ids` name, or name the start of. */
 export function chosen(trials: Trial[], ids: string[], label: string): Trial[] {
-  const each = trials.flatMap((trial) => [{ ...trial, variants: [] }, ...trial.variants]).filter((trial) => runsOf(trial) > 0);
+  const each = eachOf(trials);
   const wanted = ids.map((id) => {
     if (id.length < 4) throw new ExitError(`--only takes 4 characters or more of an ID, got ${id}`);
     const [found, another] = each.filter((trial) => trial.line.id.startsWith(id));

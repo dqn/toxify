@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, test } from "vitest";
 import { base, CLAMPS, GUARDED } from "./lines.ts";
 import { Repo } from "./repo.ts";
@@ -85,5 +87,28 @@ describe.concurrent("karaburi lines by ID", () => {
     expect(none.stderr).toContain("--only ffffffff names nothing in a.js:1-7");
     expect(none.status).toBe(2);
     expect((await run("ab")).stderr).toContain("--only takes 4 characters or more of an ID, got ab");
+  });
+
+  test("tries again what an earlier run noticed, and shows what is lost", async ({ expect }) => {
+    using repo = new Repo({ ...base, "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + 'test("throws", () => {\n  expect(() => add(2e15, 1)).toThrow();\n});\n' });
+    const command = ["src/add.ts:1-6", "--", "vitest", "run", "src/add.test.ts"];
+    const before = await repo.run(["lines", "--json", ...command]);
+    const kept = path.join(repo.tmp, "../before.json");
+    fs.writeFileSync(kept, before.stdout);
+    const noticed = tried(before.stdout).filter(({ verdict }) => verdict === "killed").map(({ id }) => id);
+    const same = await repo.run(["lines", "--json", "--again", kept, ...command]);
+    expect(tried(same.stdout).map(({ id, verdict }) => [id, verdict])).toEqual(noticed.map((id) => [id, "killed"]));
+    expect(same.status).toBe(0);
+
+    repo.write({ "src/add.test.ts": base["src/add.test.ts"], "src/add.ts": GUARDED.replace("a + b", "b + a") });
+    const less = await repo.run(["lines", "--again", kept, ...command]);
+    expect(less.stdout).toContain(' ✗ src/add.ts:3 if (a > 1e15) throw new Error("too large");');
+    expect(less.stdout).not.toContain("✓");
+    expect(less.stderr).toMatch(/\d+ of the \d+ that .*before\.json noticed are not in src\/add\.ts:1-6 any more/);
+    expect(less.status).toBe(1);
+
+    const wrong = await repo.run(["lines", "--again", path.join(repo.dir, "package.json"), ...command]);
+    expect(wrong.stderr).toContain("is not a result of karaburi lines --json");
+    expect(wrong.status).toBe(2);
   });
 });
