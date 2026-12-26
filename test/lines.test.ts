@@ -105,6 +105,29 @@ describe.concurrent("karaburi lines", () => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test("runs a command that names the checkout by its full path on the copy", async ({ expect }) => {
+    using repo = new Repo({ "a b/x.txt": "1\n2\n" });
+    const file = path.join(repo.dir, "a b/x.txt");
+    const check = `process.exit(require("fs").readFileSync(process.argv[1].replace("--file=", ""), "utf8").includes("2") ? 0 : 1)`;
+    for (const command of [
+      ["node", "-e", check, file],
+      ["node", "-e", check, "--", `--file=${file}`],
+      ["sh", "-c", `cd '${repo.dir}' && grep -q 2 'a b/x.txt'`],
+      ["sh", "-c", `cd ${repo.dir}; grep -q 2 'a b/x.txt'`],
+    ]) {
+      const { stdout } = await repo.run(["lines", "--json", "a b/x.txt:1-2", "--", ...command]);
+      expect(verdicts(stdout), command.join(" ")).toEqual({ "a b/x.txt:1": "survived", "a b/x.txt:2": "killed" });
+    }
+  });
+
+  test("leaves a path that only starts like the checkout's alone", async ({ expect }) => {
+    using repo = new Repo({ "x.txt": "1\n" });
+    const beside = `${repo.dir}-beside`;
+    fs.writeFileSync(beside, "");
+    const { stdout } = await repo.run(["lines", "--json", "x.txt:1", "--", "test", "-e", beside]);
+    expect(verdicts(stdout)).toEqual({ "x.txt:1": "survived" });
+  });
+
   test("cannot tell when the command fails with every line in place", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED });

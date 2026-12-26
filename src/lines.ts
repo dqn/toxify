@@ -28,9 +28,10 @@ Without a commit or a range, the change is what the files in the checkout, commi
 since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
 tries those lines of the file in the checkout, changed or not.
 
-It works on a temporary copy, and tries the changed files in the current directory. The command
-runs in the copy and must read those files, not a build of them. It first prints the Git tree of the
-files in the copy to stderr, which tells what the result is for.
+It works on a temporary copy, and tries the changed files in the current directory. The command runs
+in the copy, also where it names the checkout by its full path, and must read those files, not a
+build of them. It first prints the Git tree of the files in the copy to stderr, which tells what the
+result is for.
 
 options:
   --since <commit>     take the merge base with this commit, not with the default branch
@@ -161,7 +162,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       if (given.length === 0 && scope.tests.length === 0) {
         throw new ExitError(`${scope.label} changes no test here; name a command that tests it after --`);
       }
-      const command = given.length > 0 ? given : ["vitest", "run", "--bail=1", ...scope.tests.map((name) => path.join(copy.dir, name))];
+      const command = given.length > 0 ? given.map((word) => inCopy(word, git.root, copy.dir)) : ["vitest", "run", "--bail=1", ...scope.tests.map((name) => path.join(copy.dir, name))];
       await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, timeout, budget, trials, toTry, batch });
     }
     const lines = trials.flatMap((trial) => [
@@ -295,6 +296,11 @@ function without(text: string, line: number): string {
   const lines = text.split("\n");
   lines[line - 1] = lines[line - 1]!.endsWith("\r") ? "\r" : "";
   return lines.join("\n");
+}
+
+/** `word` of a command, with the full path of the checkout replaced by that of its copy. */
+function inCopy(word: string, root: string, copy: string): string {
+  return word.split(root).reduce((before, after) => before + (/^[\w.-]/.test(after) ? root : copy) + after);
 }
 
 async function tryAll(
