@@ -341,4 +341,56 @@ describe.concurrent("prove-red", () => {
     expect(bare.stderr).toContain("// prove-red-ignore: <reason>");
     expect(bare.status).toBe(1);
   });
+
+  test("appends each run to the log it is given", async ({ expect }) => {
+    using repo = new Repo(base);
+    const log = path.join(repo.dir, ".git/new/prove-red.jsonl");
+    const records = () => fs.readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+    repo.git("checkout", "-q", "-b", "fix");
+    const ignored = `// prove-red-ignore: zero stays zero\n${VACUOUS}`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + ignored });
+
+    expect((await repo.run(["--log", log, "HEAD"], "src")).status).toBe(0);
+    expect(records()).toEqual([
+      {
+        at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+        repository: path.join(repo.dir, ".git"),
+        branch: "fix",
+        directory: "src",
+        head: repo.git("rev-parse", "HEAD"),
+        exit: 0,
+        ms: expect.any(Number),
+        tests: [
+          { file: "src/add.test.ts", name: "clamps", verdict: "proved" },
+          { file: "src/add.test.ts", name: "adds zero", verdict: "ignored", reason: "zero stays zero" },
+        ],
+      },
+    ]);
+
+    repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": `${IMPORTS}test("lost", () => {\n  expect(add(1, 1)).toBe(3);\n});\n` });
+    expect((await repo.run(["--log", log, "HEAD"])).status).toBe(2);
+    expect(records().map((record) => [record.exit, record.directory, record.tests.length])).toEqual([[0, "src", 2], [2, "", 1]]);
+  });
+
+  test("logs a run that is stopped, and keeps its result when the log cannot be written", async ({ expect }) => {
+    using repo = new Repo(base);
+    const started = path.join(repo.dir, ".git/started");
+    const slow = `import { writeFileSync } from "node:fs";\ntest("waits", async () => {\n  writeFileSync(${JSON.stringify(started)}, "");\n  await new Promise((r) => setTimeout(r, 40_000));\n}, 50_000);\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + slow });
+    const log = path.join(repo.dir, ".git/log.jsonl");
+    const { child, result } = repo.start(["--log", log, "HEAD"]);
+    while (!fs.existsSync(started)) {
+      expect(child.exitCode).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    child.kill("SIGTERM");
+    await result;
+    expect(JSON.parse(fs.readFileSync(log, "utf8"))).toMatchObject({ exit: 143, tests: [] });
+
+    repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": IMPORTS + OLD_TEST });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    const unwritable = await repo.run(["--log", path.join(repo.dir, "package.json/log"), "HEAD"]);
+    expect(unwritable.stderr).toContain("could not write the log");
+    expect(unwritable.status).toBe(0);
+  });
 });

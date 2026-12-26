@@ -10,6 +10,7 @@ import { ExitError } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { ignoreReason } from "./ignore.ts";
+import { appendLog, loggedTests, type LogRecord } from "./log.ts";
 import { type TypeError, typeErrors } from "./typecheck.ts";
 import { type Judged, judge, type Verdict } from "./verdict.ts";
 import { type Report, runVitest } from "./vitest.ts";
@@ -29,6 +30,7 @@ options:
   --keep <pathspec>    do not revert the changed files it matches (repeatable)
   --e2e                also run the added tests in e2e directories, which may act on real services
   --json               print the result as JSON
+  --log <file>         append the verdicts and the time the run took to this file, as a line of JSON
   -h, --help           print this help
 
 exit status:
@@ -58,6 +60,9 @@ const EXPLANATIONS: Record<Verdict, string> = {
 
 const log = (message: string) => process.stderr.write(`prove-red: ${message}\n`);
 
+const started = Date.now();
+let logged: { file: string; record: Omit<LogRecord, "exit" | "ms"> } | undefined;
+
 async function main(): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
@@ -67,6 +72,7 @@ async function main(): Promise<number> {
       keep: { type: "string", multiple: true, default: [] },
       e2e: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
+      log: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -83,8 +89,20 @@ async function main(): Promise<number> {
   const cwd = fs.realpathSync(process.cwd());
   const git = Git.containing(cwd);
   const change = readChange(git, specs[0], values);
+  if (values.log) {
+    const record = {
+      at: new Date(started).toISOString(),
+      repository: git.run(["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim(),
+      branch: git.try(["symbolic-ref", "--short", "-q", "HEAD"])?.trim() ?? null,
+      directory: path.relative(git.root, cwd),
+      head: change.head,
+      tests: [],
+    };
+    logged = { file: path.resolve(values.log), record };
+  }
   const finish = (message: string, tests: Judged[] = []) => {
     const { label, reverted, kept } = change;
+    if (logged) logged.record.tests = loggedTests(tests);
     process.stdout.write(values.json ? `${JSON.stringify({ change: label, reverted, kept, tests }, null, 2)}\n` : `${message}\n`);
   };
 
@@ -216,5 +234,13 @@ try {
     process.exitCode = 2;
   } else {
     throw error;
+  }
+}
+
+if (logged) {
+  try {
+    appendLog(logged.file, { ...logged.record, exit: Number(process.exitCode ?? 0), ms: Date.now() - started });
+  } catch (error) {
+    log(`could not write the log: ${error instanceof Error ? error.message : error}`);
   }
 }

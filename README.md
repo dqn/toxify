@@ -85,6 +85,11 @@ pre-push:
 
 It does not suit pre-commit, since it judges commits and runs the tests twice.
 
+To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts,
+the reasons given in comments, and the time it took, and leaves out the messages of failed tests.
+From a checkout of this repository, `node scripts/report.ts <file>` then lists the tests that turned
+out to need a change, the ones allowed by a comment, and the time spent waiting.
+
 In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `actions/checkout`).
 
 ## Limitations
