@@ -263,6 +263,27 @@ describe.concurrent("karaburi lines", () => {
     expect(none.status).toBe(2);
   });
 
+  test("does not count a line that the code does not build without", async ({ expect }) => {
+    const check = `import fs from "node:fs";
+const code = fs.readFileSync("a.go", "utf8");
+if (!code.includes("sum := ")) console.log("./a.go:3:9: undefined: sum\\nFAIL\\tx [build failed]");
+if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
+`;
+    using repo = new Repo({ "check.mjs": check, "a.go": "sum := 1\nlog()\nreturn sum\n" });
+    const command = ["--", "node", "check.mjs"];
+    const json = await repo.run(["lines", "--json", "a.go:1-3", ...command]);
+    expect(verdicts(json.stdout)).toEqual({ "a.go:1": "skipped", "a.go:2": "survived", "a.go:3": "killed" });
+
+    const part = await repo.run(["lines", "a.go:1-3", "--sub", "sum := ", "--sub", "log", ...command]);
+    expect(part.stderr).toContain("not counted, the code does not build: a.go:1 without `sum := ` (./a.go:3:9: undefined: sum)");
+    expect(part.stdout).toContain("1 change(s) tried: 0 noticed, 1 not noticed");
+
+    const nothing = await repo.run(["lines", "a.go:1", ...command]);
+    expect(nothing.stderr).toContain("not counted, the code does not build: a.go:1 (");
+    expect(nothing.stderr).toContain("no line to try in a.go:1");
+    expect(nothing.status).toBe(2);
+  });
+
   test("names a given change that the file does not parse with", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });

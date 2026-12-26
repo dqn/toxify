@@ -91,7 +91,8 @@ of the default branch. Given lines are those of the file as it is in your checko
 Here the tests never call `add` with `strict` off, and nothing checks line 5.
 
 Removing lines works for any language, since the command decides. Blank lines, comments, and lines a
-JavaScript or TypeScript file does not parse without are skipped. A line or a change in a TypeScript
+JavaScript or TypeScript file does not parse without are skipped, and so are lines that Go or Rust
+code does not build without, going by the output of `go test` or `cargo`. A line or a change in a TypeScript
 file that only the type check notices is not listed. A line without which the command does not finish
 in time counts as needed.
 

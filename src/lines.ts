@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { buildError } from "./build.ts";
 import { addedLines, committed, inCheckout, type Range, readChange, uncommitted } from "./change.ts";
 import { Runner } from "./child.ts";
 import { Copy } from "./copy.ts";
@@ -53,7 +54,7 @@ exit status:
  * - `types`: only the type check fails
  * - `timeout`: the command does not finish
  * - `survived`: the command passes
- * - `skipped`: not tried, for a comment or a line the file does not parse without
+ * - `skipped`: it tells nothing, for a comment or a line the code does not parse or build without
  */
 type Verdict = "killed" | "types" | "timeout" | "survived" | "skipped";
 type Line = { file: string; line: number; text: string; change?: { from: string; to: string }; verdict: Verdict };
@@ -136,15 +137,17 @@ export async function judgeLines(argv: string[]): Promise<number> {
       }
       const command = given.length > 0 ? given : ["vitest", "run", "--bail=1", ...scope.tests.map((name) => path.join(copy.dir, name))];
       await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, timeout, trials });
-    } else if (replacements.length > 0) {
-      throw new ExitError(`nothing to change in ${scope.label}`);
-    } else if (targets.length > 0) {
-      throw new ExitError(`no line to try in ${scope.label}: each is blank, a comment, or one the file does not parse without`);
     }
     const lines = trials.flatMap((trial) => [
       trial.line,
       ...trial.variants.map((variant) => variant.line).filter((line) => line.verdict !== "skipped"),
     ]);
+    if (lines.every((line) => line.verdict === "skipped")) {
+      if (replacements.length > 0) throw new ExitError(`nothing to change in ${scope.label}`);
+      if (targets.length > 0) {
+        throw new ExitError(`no line to try in ${scope.label}: each is blank, a comment, or one the code does not parse or build without`);
+      }
+    }
     process.stdout.write(
       values.json
         ? `${JSON.stringify({ change: scope.label, lines }, null, 2)}\n`
@@ -278,13 +281,18 @@ async function tryAll(
 
   const known = new Map<string, Set<string>>();
   const typesIn = async (file: string) => (await typeErrors(runner, copy.dir, [file])).map((error) => JSON.stringify(error));
-  const judge = async ({ line: { file }, mutated }: Trial): Promise<Verdict> => {
+  const broken: string[] = [];
+  const judge = async ({ line: { file, line, change }, mutated }: Trial): Promise<Verdict> => {
     const text = copy.read(file);
     copy.write(file, mutated);
     try {
-      const { status, timedOut } = await run(timeout ?? took * 2 + 10_000);
+      const { status, timedOut, output } = await run(timeout ?? took * 2 + 10_000);
       if (timedOut) return "timeout";
-      if (status !== 0) return "killed";
+      if (status !== 0) {
+        const error = buildError(output);
+        if (error) broken.push(`${file}:${line}${change ? ` ${summary(change)}` : ""} (${short(error)})`);
+        return error ? "skipped" : "killed";
+      }
       if (!/\.[cm]?tsx?$/.test(file)) return "survived";
       const errors = await typesIn(file);
       if (errors.length > 0 && !known.has(file)) {
@@ -303,6 +311,7 @@ async function tryAll(
     const needed = trial.line.verdict !== "survived";
     for (const variant of trial.variants) variant.line.verdict = needed ? await judge(variant) : "skipped";
   }
+  if (broken.length > 0) log(`not counted, the code does not build: ${broken.join(", ")}`);
 }
 
 /** What was tried, or nothing. */
