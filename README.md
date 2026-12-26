@@ -1,9 +1,11 @@
-# prove-red
+# karaburi
 
 Find the tests a change adds that pass without the change.
 
+*Karaburi* (空振り) is Japanese for a swing and a miss.
+
 A test written along with a fix can pass for the wrong reason: it never reaches the fixed code, or it
-asserts something that was already true. `prove-red` runs the added tests twice, with the change and
+asserts something that was already true. `karaburi` runs the added tests twice, with the change and
 with its source files reverted, and lists the ones that pass both times.
 
 This is a prototype. It supports Vitest only and is not published to npm.
@@ -14,10 +16,10 @@ Run it in the package that has the tests, with the change committed. It needs Gi
 Vitest installed there.
 
 ```sh
-prove-red                      # what HEAD adds since its merge base with the default branch
-prove-red <commit>             # one commit, or a merged pull request by its merge commit
-prove-red <base>..<head>       # a range
-prove-red <commit> -- --project unit   # pass arguments to Vitest
+karaburi                      # what HEAD adds since its merge base with the default branch
+karaburi <commit>             # one commit, or a merged pull request by its merge commit
+karaburi <base>..<head>       # a range
+karaburi <commit> -- --project unit   # pass arguments to Vitest
 ```
 
 ```text
@@ -43,7 +45,7 @@ A `✗` is a question, not always a defect: a test can pin behavior that the cha
 Say so in a comment above the test, and it no longer fails the run. The reason is required.
 
 ```ts
-// prove-red-ignore: clamping must keep sums that are not negative
+// karaburi-ignore: clamping must keep sums that are not negative
 test("adds zero", () => {
   expect(add(0, 0)).toBe(0);
 });
@@ -54,20 +56,20 @@ A test that passes at runtime still counts as `✓` when it uses `expectTypeOf`,
 the type error can be what the test checks, or only come from calling what the change adds.
 
 Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services, and
-`prove-red` runs each test twice.
+`karaburi` runs each test twice.
 
-Options and exit statuses are in `prove-red --help`.
+Options and exit statuses are in `karaburi --help`.
 
 ## Line by line
 
 Reverting the whole change shows that a test notices the change, not that it notices each part of it.
-`prove-red lines` removes the lines the change adds to source files one at a time, runs a command
+`karaburi lines` removes the lines the change adds to source files one at a time, runs a command
 each time, and lists the lines the command passes without.
 
 ```sh
-prove-red lines                       # with the tests the change adds or edits, in Vitest
-prove-red lines <commit> -- go test ./...
-prove-red lines --source .github HEAD -- node --test scripts/workflow.test.js
+karaburi lines                       # with the tests the change adds or edits, in Vitest
+karaburi lines <commit> -- go test ./...
+karaburi lines --source .github HEAD -- node --test scripts/workflow.test.js
 ```
 
 ```text
@@ -91,7 +93,7 @@ with `--source <pathspec>` and `--keep <pathspec>`.
 
 ## Where it runs
 
-`prove-red` checks the commit out into a temporary directory, runs both times there, and deletes it.
+`karaburi` checks the commit out into a temporary directory, runs both times there, and deletes it.
 It never edits your checkout, and uncommitted changes do not take part. The copy links to the
 installed packages and to everything else Git ignores, such as build output. A link to a package of
 the same repository points to the copy, so a change to that package is reverted too.
@@ -104,8 +106,8 @@ Other jobs can run at the same time. With [Lefthook](https://lefthook.dev):
 pre-push:
   parallel: true
   jobs:
-    - name: prove-red
-      run: prove-red
+    - name: karaburi
+      run: karaburi
 ```
 
 It does not suit pre-commit, since it judges commits and runs the tests twice.

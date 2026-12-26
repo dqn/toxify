@@ -16,8 +16,8 @@ import { type TypeError, typeErrors } from "./typecheck.ts";
 import { type Judged, judge, type Verdict } from "./verdict.ts";
 import { type Report, runVitest } from "./vitest.ts";
 
-const HELP = `usage: prove-red [options] [<commit> | <base>..<head>] [-- <vitest args>]
-       prove-red lines [options] [<commit> | <base>..<head>] [-- <command>]   (see prove-red lines --help)
+const HELP = `usage: karaburi [options] [<commit> | <base>..<head>] [-- <vitest args>]
+       karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]   (see karaburi lines --help)
 
 Runs the tests a change adds twice, with the change and with its source files reverted, and lists
 the ones that pass both times. Without a commit or a range, the change is what HEAD adds since its
@@ -25,7 +25,7 @@ merge base with the default branch. Run it in the package that has the tests. It
 temporary copy of the commit, so it neither edits the checkout nor sees uncommitted changes.
 
 A test that is meant to pass without the change can say why in a comment above it:
-  // prove-red-ignore: <reason>
+  // karaburi-ignore: <reason>
 
 options:
   --source <pathspec>  also revert the changed files it matches (repeatable)
@@ -60,7 +60,7 @@ const EXPLANATIONS: Record<Verdict, string> = {
   skipped: "is skipped",
 };
 
-const log = (message: string) => process.stderr.write(`prove-red: ${message}\n`);
+const log = (message: string) => process.stderr.write(`karaburi: ${message}\n`);
 
 const started = Date.now();
 let logged: { file: string; record: Omit<LogRecord, "exit" | "ms"> } | undefined;
@@ -139,7 +139,7 @@ async function main(): Promise<number> {
     }
     finish(describe(judged), judged);
     if (judged.some((test) => test.verdict === "unproved")) {
-      log("if a test is meant to pass without the change, say why above it: // prove-red-ignore: <reason>");
+      log("if a test is meant to pass without the change, say why above it: // karaburi-ignore: <reason>");
       return 1;
     }
     return judged.some((test) => test.verdict === "broken") ? 2 : 0;
@@ -205,7 +205,7 @@ function applyComments(copy: Copy, judged: Judged[]): void {
       test.verdict = "ignored";
       test.reason = reason;
     } else if (reason === "") {
-      test.reason = "prove-red-ignore needs a reason";
+      test.reason = "karaburi-ignore needs a reason";
     }
   }
 }

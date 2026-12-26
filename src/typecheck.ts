@@ -13,7 +13,7 @@ export async function typeErrors(runner: Runner, root: string, files: string[]):
     const tsc = base && findUp(path.dirname(base), "node_modules/.bin/tsc");
     if (!base || !tsc) continue;
     // Beside the tsconfig.json it extends, so `types` and `rootDir` resolve as they do for the project.
-    const config = path.join(path.dirname(base), ".prove-red.tsconfig.json");
+    const config = path.join(path.dirname(base), ".karaburi.tsconfig.json");
     fs.writeFileSync(
       config,
       JSON.stringify({

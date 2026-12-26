@@ -1,10 +1,10 @@
-const DIRECTIVE = /prove-red-ignore\b(?::\s*(.*?))?\s*(?:\*\/)?\s*$/;
+const DIRECTIVE = /karaburi-ignore\b(?::\s*(.*?))?\s*(?:\*\/)?\s*$/;
 const COMMENT = /^\s*(\/\/|\/\*|\*)/;
 const DECLARATION = /\b(test|it)\b/;
 const TABLE = /^\s*\w*(test|it|Test|It)\w*\b.*\.(each|for)\b/;
 
 /**
- * The reason a `prove-red-ignore` comment above a test gives, empty when it gives none.
+ * The reason a `karaburi-ignore` comment above a test gives, empty when it gives none.
  * `line` is where Vitest places the test: for a table, the line that closes it.
  */
 export function ignoreReason(text: string, line: number): string | undefined {

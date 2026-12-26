@@ -40,7 +40,7 @@ export async function runVitest(
 ): Promise<Report> {
   const bin = findUp(cwd, "node_modules/.bin/vitest");
   if (!bin) throw new ExitError(`no node_modules/.bin/vitest in ${cwd} or above it`);
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prove-red-report-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-report-"));
   try {
     const out = path.join(dir, "report.json");
     const { output } = await runner.run(

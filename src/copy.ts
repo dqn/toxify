@@ -11,7 +11,7 @@ const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-l
  * objects. What Git ignores in the original, such as build output, is linked to.
  */
 export class Copy {
-  readonly dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "prove-red-")));
+  readonly dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-")));
   readonly #git = new Git(this.dir);
   readonly #original: Git;
 

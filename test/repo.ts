@@ -10,7 +10,7 @@ export type Result = { status: number | null; stdout: string; stderr: string };
 
 /** A disposable Git repository whose node_modules is this project's. */
 export class Repo {
-  readonly #home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "prove-red-test-")));
+  readonly #home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-test-")));
   readonly dir = path.join(this.#home, "repo");
   /** The temporary directory of the runs, which must not leave anything there. */
   readonly tmp = path.join(this.#home, "tmp");

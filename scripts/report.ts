@@ -72,7 +72,7 @@ function describe({ judged, fixed, dropped, ignored, open, time }: Summary): str
   return [
     `${judged} added test(s) judged`,
     "",
-    ...list("Allowed with prove-red-ignore", ignored, (i) => `\n    ${ignored[i]!.reason}`),
+    ...list("Allowed with karaburi-ignore", ignored, (i) => `\n    ${ignored[i]!.reason}`),
     ...list("Passed without the change, then changed to fail without it", fixed),
     ...list("Passed without the change, then removed or renamed", dropped),
     ...list("Still pass without the change", open, (i) => (open[i]!.pushed ? "  (pushed anyway)" : "")),

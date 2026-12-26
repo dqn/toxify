@@ -19,7 +19,7 @@ type Json = { lines: { file: string; line: number; verdict: string }[] };
 const verdicts = (stdout: string) =>
   Object.fromEntries((JSON.parse(stdout) as Json).lines.map((l) => [`${l.file}:${l.line}`, l.verdict]));
 
-describe.concurrent("prove-red lines", () => {
+describe.concurrent("karaburi lines", () => {
   test("names the added lines that the change's tests pass without", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });

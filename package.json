@@ -1,11 +1,11 @@
 {
-  "name": "prove-red",
+  "name": "karaburi",
   "version": "0.0.0",
   "private": true,
   "description": "Find the tests a change adds that pass without the change",
   "type": "module",
   "bin": {
-    "prove-red": "dist/cli.js"
+    "karaburi": "dist/cli.js"
   },
   "files": [
     "dist"

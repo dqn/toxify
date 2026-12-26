@@ -11,7 +11,7 @@ import { emptyLines, parses } from "./syntax.ts";
 import { typeErrors } from "./typecheck.ts";
 import { findUp } from "./vitest.ts";
 
-const HELP = `usage: prove-red lines [options] [<commit> | <base>..<head>] [-- <command>]
+const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
 
 Removes each line a change adds to a source file, one at a time, runs the command each time, and
 lists the lines it still passes without. Without a command, it runs the tests the change adds or
@@ -42,7 +42,7 @@ exit status:
 type Verdict = "killed" | "types" | "timeout" | "survived" | "skipped";
 type Line = { file: string; line: number; text: string; verdict: Verdict };
 
-const log = (message: string) => process.stderr.write(`prove-red: ${message}\n`);
+const log = (message: string) => process.stderr.write(`karaburi: ${message}\n`);
 
 export async function judgeLines(argv: string[]): Promise<number> {
   const separator = argv.indexOf("--");
