@@ -62,11 +62,11 @@ Options and exit statuses are in `karaburi --help`.
 
 ## Line by line
 
-Reverting the whole change shows that a test notices the change, not that it notices each part of it.
-`karaburi lines` removes the lines the change adds to source files one at a time, runs a command
+Reverting the whole change shows that a test notices the change, not that it notices each part of
+it. `karaburi lines` removes the lines the change adds to source files one at a time, runs a command
 each time, and lists the lines the command passes without. In JavaScript and TypeScript it also
-changes the conditions, arguments, method calls, arrays, and regexes on the lines the command needs,
-and lists the changes the command passes with.
+changes one part at a time of the lines the command needs, such as a condition, an argument, or an
+`await`, and lists the changes the command passes with.
 
 ```sh
 karaburi lines                       # with the tests the change adds or edits, in Vitest
@@ -82,13 +82,18 @@ of the default branch. Given lines are those of the file as it is in your checko
 ```text
  ✗ src/add.ts:2 if (strict && a > 1e15) {
      with `strict && a > 1e15` replaced by `a > 1e15`
+     with `>` replaced by `>=`
+     with `1e15` replaced by `1000000000000001`
  ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");
+ ✗ src/add.ts:6 return Math.max(a + b, -1e15);
+     with `1e15` replaced by `1000000000000001`
 
 3 added line(s) tried: 2 needed, 1 not needed for the command to pass
-6 change(s) to conditions, calls, arrays, and regexes: 5 noticed, 1 not noticed
+13 change(s) inside a line: 9 noticed, 4 not noticed
 ```
 
-Here the tests never call `add` with `strict` off, and nothing checks line 5.
+Here the tests never call `add` with `strict` off, nothing checks line 5, and no test is at either
+limit.
 
 Removing lines works for any language, since the command decides. Blank lines, comments, and lines a
 JavaScript or TypeScript file does not parse without are skipped, and so are lines that Go or Rust
@@ -100,13 +105,24 @@ These are the changes in JavaScript and TypeScript, one at a time:
 
 | Code | Changed to |
 | --- | --- |
-| `===`, `!==`, `==`, `!=`, `&&`, `\|\|` | its opposite |
+| `===`, `!==`, `==`, `!=`, `&&`, `\|\|`, `+`, `-`, `*`, `/`, `%`, `**`, `+=`, `-=`, `*=`, `/=`, `++`, `--` | its opposite, or a like operator |
+| `<`, `<=`, `>`, `>=` | the same with, or without, the boundary |
+| `&&=`, `\|\|=`, `??=` | `=` |
 | `a && b`, `a \|\| b`, `a ?? b` | `a`, and `b` |
 | the condition of an `if` or a `?:` | `true`, and `false` |
+| `!a`, `-a`, `await a` | `a` |
+| `a?.b` | `a.b` |
+| `true`, `1`, `"a"`, `` `a${b}` `` | `false`, `2`, `""`, ` `` ` |
 | an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
 | `a.b(c)` | `a` |
-| `[a, b]` | `[b]`, and `[a]` |
+| `some`, `startsWith`, `min`, and what is opposite to each | the other one |
+| `[a, b]`, `{ a, b }` | `[b]`, and `[a]`; the same for an object |
 | `/^a\|b/i` | `/a\|b/i`, `/b/i`, `/^a/i`, and `/^a\|b/` |
+| what a function returns | `undefined`, `[]`, or `true` and `false` |
+| a statement that takes several lines or shares one | nothing |
+
+Text for people to read is left alone: the message of a thrown error, and a string that reads as an
+English phrase. So are strings that name something, such as the module of an `import`.
 
 A change can also stop a test from checking a line it leaves as it is. `--around` tries the other
 lines of the functions the change adds to as well.

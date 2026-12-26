@@ -88,7 +88,7 @@ describe.concurrent("karaburi lines", () => {
     const check = `import { spawnSync } from "node:child_process";\nconst run = 'import("./count.mjs").then((m) => process.exit(m.count() === 3 ? 0 : 1)); // ${repo.dir}';\nprocess.exit(spawnSync(process.execPath, ["-e", run], { stdio: "inherit" }).status ?? 1);\n`;
     repo.commit({ "count.mjs": loop, "check.test.mjs": check });
 
-    const { stdout, status } = await repo.run(["lines", "--json", "--timeout", "2", "HEAD", "--", "node", "check.test.mjs"]);
+    const { stdout, status } = await repo.run(["lines", "--json", "--whole-lines", "--timeout", "2", "HEAD", "--", "node", "check.test.mjs"]);
     expect(verdicts(stdout)).toMatchObject({ "count.mjs:4": "timeout", "count.mjs:6": "killed" });
     expect(status).toBe(0);
     expect(repo.processes()).toEqual([]);
@@ -158,7 +158,7 @@ describe.concurrent("karaburi lines", () => {
   test("sums up in text, and leaves out a file the change deletes", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/old.ts": "export {};\n" });
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS, "src/old.ts": null });
-    const { stdout } = await repo.run(["lines", "HEAD"]);
+    const { stdout } = await repo.run(["lines", "--whole-lines", "HEAD"]);
     expect(stdout.split("\n\n")[1]).toBe("2 added line(s) tried: 1 needed, 1 not needed for the command to pass\n");
 
     repo.commit({ "src/add.ts": `// Adds.\n${GUARDED}` });
@@ -227,7 +227,7 @@ describe.concurrent("karaburi lines", () => {
     expect(status).toBe(1);
 
     repo.write({ "src/add.ts": `// Adds.\n${GUARDED}` });
-    const several = await repo.run(["lines", "add.ts:4", "../lib/twice.mjs:2", "add.ts:6", ...command], "src");
+    const several = await repo.run(["lines", "--whole-lines", "add.ts:4", "../lib/twice.mjs:2", "add.ts:6", ...command], "src");
     expect(several.stdout).toBe(
       [
         ' ✗ src/add.ts:4 if (a > 1e15) throw new Error("too large");',
@@ -400,7 +400,14 @@ export const other = () => {
     const json = await repo.run(["lines", "--json", "--around", "HEAD"]);
     expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:1": "skipped", "src/add.ts:2": "survived", "src/add.ts:6": "killed" });
     expect(Object.keys(verdicts(json.stdout))).not.toContain("src/add.ts:10");
-    expect(changes(json.stdout)).toEqual({ "4: b > 1e15 -> true": "killed", "4: b > 1e15 -> false": "survived" });
+    expect(changes(json.stdout)).toEqual({
+      "4: b > 1e15 -> true": "killed",
+      "4: b > 1e15 -> false": "survived",
+      "4: > -> >=": "survived",
+      "4: 1e15 -> 1000000000000001": "survived",
+      '5: throw new Error("too large"); -> ;': "survived",
+      "6: + -> -": "killed",
+    });
 
     const text = await repo.run(["lines", "--around", "HEAD"]);
     expect(text.stdout).toBe(
@@ -408,9 +415,13 @@ export const other = () => {
         ' ✗ src/add.ts:2 (unchanged) if (a > 1e15) throw new Error("too large");',
         " ✗ src/add.ts:4 (unchanged) b > 1e15",
         "     with `b > 1e15` replaced by `false`",
+        "     with `>` replaced by `>=`",
+        "     with `1e15` replaced by `1000000000000001`",
+        ' ✗ src/add.ts:5 (unchanged) ) throw new Error("too large");',
+        '     with `throw new Error("too large");` replaced by `;`',
         "",
         "2 line(s) tried: 1 needed, 1 not needed for the command to pass",
-        "2 change(s) to conditions, calls, arrays, and regexes: 1 noticed, 1 not noticed",
+        "6 change(s) inside a line: 2 noticed, 4 not noticed",
         "",
       ].join("\n"),
     );
@@ -438,7 +449,7 @@ export const other = () => {
     expect(status).toBe(1);
   });
 
-  test("changes the conditions and arguments of the lines the tests need", async ({ expect }) => {
+  test("changes the parts of the lines the tests need", async ({ expect }) => {
     using repo = new Repo(base);
     const strict = `export const add = (a: number, b: number, strict = true) => {
   if (strict && a > 1e15) {
@@ -454,12 +465,19 @@ export const other = () => {
     const json = await repo.run(["lines", "--json", "HEAD"]);
     expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:2": "skipped", "src/add.ts:5": "survived", "src/add.ts:6": "killed" });
     expect(changes(json.stdout)).toEqual({
+      "1: true -> false": "killed",
       "2: && -> ||": "killed",
       "2: strict && a > 1e15 -> strict": "killed",
       "2: strict && a > 1e15 -> a > 1e15": "survived",
       "2: strict && a > 1e15 -> true": "killed",
       "2: strict && a > 1e15 -> false": "killed",
-      "6: Math.max(a + b, -1e15) -> Math": "killed",
+      "2: > -> >=": "survived",
+      "2: 1e15 -> 1000000000000001": "survived",
+      "6: Math.max(a + b, -1e15) -> undefined": "killed",
+      "6: max -> min": "killed",
+      "6: + -> -": "killed",
+      "6: -1e15 -> 1e15": "killed",
+      "6: 1e15 -> 1000000000000001": "survived",
     });
 
     const text = await repo.run(["lines", "HEAD"]);
@@ -467,10 +485,14 @@ export const other = () => {
       [
         " ✗ src/add.ts:2 if (strict && a > 1e15) {",
         "     with `strict && a > 1e15` replaced by `a > 1e15`",
+        "     with `>` replaced by `>=`",
+        "     with `1e15` replaced by `1000000000000001`",
         ' ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");',
+        " ✗ src/add.ts:6 return Math.max(a + b, -1e15);",
+        "     with `1e15` replaced by `1000000000000001`",
         "",
         "3 added line(s) tried: 2 needed, 1 not needed for the command to pass",
-        "6 change(s) to conditions, calls, arrays, and regexes: 5 noticed, 1 not noticed",
+        "13 change(s) inside a line: 9 noticed, 4 not noticed",
         "",
       ].join("\n"),
     );
@@ -496,8 +518,10 @@ export const other = () => {
       "3: unit !== undefined -> true": "killed",
       "3: unit !== undefined -> false": "types",
       "3: !== -> ===": "killed",
+      "2: + -> -": "killed",
+      "3: + -> -": "survived",
     });
-    expect(status).toBe(0);
+    expect(status).toBe(1);
   });
 
   test.each([

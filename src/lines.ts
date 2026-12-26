@@ -19,9 +19,9 @@ export const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>]
        karaburi lines [options] <file>:<lines>... -- <command>
 
 Removes each line a change adds to a source file, one at a time, runs the command each time, and
-lists the lines it still passes without. In JavaScript and TypeScript it then changes each condition,
-argument, method call, array element, and regex on the lines the command needs, and lists the
-changes it still passes with. Without a command, it runs the tests the change adds or edits with
+lists the lines it still passes without. In JavaScript and TypeScript it then changes the parts of
+the lines the command needs, such as a condition, an argument, or an await, one at a time, and lists
+the changes it still passes with. Without a command, it runs the tests the change adds or edits with
 Vitest.
 
 Without a commit or a range, the change is what the files in the checkout, committed or not, add
@@ -180,7 +180,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
         ? `${JSON.stringify({ change: scope.label, lines }, null, 2)}\n`
         : describe(lines, {
             whole: targets.length > 0 || values.around ? "line(s) tried" : "added line(s) tried",
-            changed: replacements.length > 0 ? "change(s) tried" : "change(s) to conditions, calls, arrays, and regexes",
+            changed: replacements.length > 0 ? "change(s) tried" : "change(s) inside a line",
           }) || `${scope.label} adds no line to try here\n`,
     );
     return lines.some((line) => line.verdict === "survived") ? 1 : 0;

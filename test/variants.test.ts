@@ -6,55 +6,54 @@ const changes = (text: string, file = "a.ts", lines = text.split("\n").map((_, i
 
 describe("variants", () => {
   test("changes each condition", () => {
-    expect(changes("if (a === 1 && b) go();\nconst c = d ? 1 : 2;\n").sort()).toEqual([
+    expect(changes("if (a === c && b) {}\nconst e = d ? f : g;\n").sort()).toEqual([
       "1: && -> ||",
       "1: === -> !==",
-      "1: a === 1 && b -> a === 1",
-      "1: a === 1 && b -> b",
-      "1: a === 1 && b -> false",
-      "1: a === 1 && b -> true",
+      "1: a === c && b -> a === c",
+      "1: a === c && b -> b",
+      "1: a === c && b -> false",
+      "1: a === c && b -> true",
       "2: d -> false",
       "2: d -> true",
     ]);
   });
 
   test("cuts a default value to either side", () => {
-    expect(changes("const a = b ?? 1;\n")).toEqual(["1: b ?? 1 -> b", "1: b ?? 1 -> 1"]);
+    expect(changes("const a = b ?? c;\n")).toEqual(["1: b ?? c -> b", "1: b ?? c -> c"]);
   });
 
   test("does not make a loop endless", () => {
-    expect(changes("while (a && b) go();\nfor (; c; ) go();\n")).toEqual(["1: a && b -> a", "1: a && b -> b", "1: && -> ||"]);
+    expect(changes("while (a && b) {}\nfor (; c; ) {}\n")).toEqual(["1: a && b -> a", "1: a && b -> b", "1: && -> ||"]);
   });
 
   test("replaces each argument by the next one of its kind", () => {
-    expect(changes('f(a, b, "x", c);\nnew G(1, 2);\nh(a, a);\ni(a, "x");\n')).toEqual([
+    expect(changes('f(a, b, {}, c);\nnew G(a, b);\nh(a, a);\ni(a, {});\n')).toEqual([
       "1: a -> b",
       "1: b -> c",
       "1: c -> b",
-      "2: 1 -> 2",
-      "2: 2 -> 1",
+      "2: a -> b",
+      "2: b -> a",
     ]);
   });
 
   test("replaces a method call by what it is called on", () => {
-    expect(changes("const a = b.filter(c).slice(1);\nconst d = e?.trim();\n")).toEqual([
-      "1: b.filter(c).slice(1) -> b.filter(c)",
+    expect(changes("const a = b.filter(c).slice(d);\nconst d = e.trim();\n")).toEqual([
+      "1: b.filter(c).slice(d) -> b.filter(c)",
       "1: b.filter(c) -> b",
-      "2: e?.trim() -> e",
+      "2: e.trim() -> e",
     ]);
     expect(changes("d = f(a);\nd = a[b](c);\nd = new a.B(c);\n")).toEqual([]);
   });
 
-  test("leaves a call that is a line by itself to the removal of the line", () => {
-    expect(changes("a.b();\nawait a.b();\nc?.d();\n")).toEqual([]);
-    expect(changes("if (a) b.c();\n")).toContain("1: b.c() -> b");
-    expect(changes("a.b(\n);\n")).toEqual(["1: a.b(\n) -> a"]);
+  test("leaves a statement that is a line by itself to the removal of the line", () => {
+    expect(changes("a.b();\na = b;\nthrow a;\n")).toEqual([]);
+    expect(changes("await a.b();\nc?.d();\n")).toEqual(["1: await a.b() -> a.b()", "2: ?. -> ."]);
   });
 
   test("removes each element of an array, other than one on a line of its own", () => {
-    expect(changes("const a = [b, ...c, 1];\n")).toEqual(["1: b,  -> ", "1: ...c,  -> ", "1: , 1 -> "]);
+    expect(changes("const a = [b, ...c, d];\n")).toEqual(["1: b,  -> ", "1: ...c,  -> ", "1: , d -> "]);
     expect(changes("const a = [\n  b,\n  c, d,\n  e\n];\n")).toEqual(["3: c,  -> ", "3: d,\n   -> "]);
-    expect(changes("const a = [b], [c] = d, e = [, 1];\n")).toEqual([]);
+    expect(changes("const a = [b,], [c] = d, e = [, f];\n")).toEqual(["1: b, -> "]);
     expect(changes("const a = [b, c, , d];\n")).toEqual(["1: b,  -> ", "1: , c -> "]);
   });
 
@@ -62,8 +61,92 @@ describe("variants", () => {
     expect(changes("const a = /^b$/i;\n")).toEqual(["1: /^b$/i -> /b$/i", "1: /^b$/i -> /^b/i", "1: /^b$/i -> /^b$/"]);
   });
 
+  test("removes each property of an object, other than one on a line of its own", () => {
+    expect(changes("const a = { b, ...c, d: e };\n")).toEqual(["1: b,  -> ", "1: ...c,  -> ", "1: , d: e -> "]);
+    expect(changes("const a = {\n  b,\n  c: d,\n};\nconst { e } = f({ g });\n")).toEqual(["5:  g  -> "]);
+  });
+
+  test("removes a statement that shares its line or takes several", () => {
+    expect(changes("if (a) b();\n")).toEqual(["1: a -> true", "1: a -> false", "1: b(); -> ;"]);
+    expect(changes("a.b(\n);\nthrow a(\n);\n")).toEqual(["1: a.b(\n); -> ;", "3: throw a(\n); -> ;"]);
+  });
+
+  test("does not wait for a promise", () => {
+    expect(changes("const a = await b;\nc(await d);\n")).toEqual(["1: await b -> b", "2: await d -> d"]);
+  });
+
+  test("empties what a function returns", () => {
+    expect(changes("function a() { return b.c; }\n")).toEqual(["1: b.c -> undefined"]);
+    expect(changes("const a = () => b(c);\nconst d = () => [e];\n")).toEqual(["1: b(c) -> undefined", "2: [e] -> []"]);
+    expect(changes("const a = (b) => b.has(c);\n")).toEqual(["1: b.has(c) -> true", "1: b.has(c) -> false", "1: b.has(c) -> b"]);
+    expect(changes("const a = (b) => b in c;\n")).toEqual(["1: b in c -> true", "1: b in c -> false"]);
+    expect(changes("() => {};\n() => undefined;\n() => null;\nfunction a() { return; }\nconst b = () => ({});\n")).toEqual([]);
+  });
+
+  test("changes numbers and booleans", () => {
+    expect(changes("const a = 10, b = false, c = 0x1f, d = 0.5;\n")).toEqual(["1: 10 -> 11", "1: false -> true", "1: 0x1f -> 32", "1: 0.5 -> 1.5"]);
+    expect(changes("const a = 1n, b = 1e300, c = null;\n")).toEqual([]);
+  });
+
+  test("moves the boundary of a comparison", () => {
+    expect(changes("const a = b < c;\nconst d = b >= c;\n")).toEqual(["1: < -> <=", "2: >= -> >"]);
+  });
+
+  test("changes arithmetic, other than the joining of strings", () => {
+    expect(changes("const a = b + c * d;\nlet e = -f;\ne += b;\ne ||= b;\ne++;\n")).toEqual([
+      "1: + -> -",
+      "1: * -> /",
+      "2: -f -> f",
+      "3: += -> -=",
+      "4: ||= -> =",
+      "5: ++ -> --",
+    ]);
+    expect(changes('const a = "" + b + c, d = b + (`${c}` + e);\n').filter((change) => change.includes("+ ->"))).toEqual([]);
+    expect(changes("for (;; a++) {}\n--b;\n")).toEqual(["2: -- -> ++"]);
+  });
+
+  test("drops a negation, other than that of a whole condition", () => {
+    expect(changes("const a = !b;\nif (!c) {}\n")).toEqual(["1: !b -> b", "2: !c -> true", "2: !c -> false"]);
+  });
+
+  test("reads on without a check for null", () => {
+    expect(changes("const a = b?.c, d = b?.[c], e = b?.();\n")).toEqual(["1: ?. -> .", "1: ?. -> ", "1: ?. -> "]);
+    expect(variants("a.ts", "a = b?.c?.[d];\n", new Set([1])).map(({ text }) => text)).toEqual(["a = b?.c[d];\n", "a = b.c?.[d];\n"]);
+  });
+
+  test("swaps a method for its counterpart", () => {
+    expect(changes("const a = b.startsWith(c), d = Math.min(e), f = b.some(g);\n")).toEqual([
+      "1: startsWith -> endsWith",
+      "1: min -> max",
+      "1: some -> every",
+    ]);
+  });
+
+  test("empties strings", () => {
+    expect(changes("const a = \"b\", c = `d${e}`, f = '', g = ``;\n")).toEqual(['1: "b" -> ""', "1: `d${e}` -> ``"]);
+  });
+
+  test("leaves alone strings that name something, are types, or are for people to read", () => {
+    const names = [
+      '"use strict";',
+      'import a from "b";',
+      'export * from "b";',
+      'const c = import("b");',
+      'let d: "e" | -1 | true;',
+      'const f = typeof g === "string";',
+      'throw new Error("no such file");',
+      'const h = "the name of the file";',
+      'const i = `the name of ${j}`;',
+      'interface K { "l-m": 1 }',
+      'enum N { "o-p" }',
+    ];
+    expect(changes(`${names.join("\n")}\n`).filter((change) => /-> (""|``)$|-> (2|false)$/.test(change))).toEqual([]);
+    expect(changes('const a = { "b-c": d, e: f };\n')).toEqual(['1: "b-c": d,  -> ', "1: , e: f -> "]);
+    expect(changes('const a = "for (const b of the) {";\n')).toHaveLength(1);
+  });
+
   test("gives the whole text of each, with only the change in it", () => {
-    const text = 'const label = "空振り 🏏"; if (a == b) go();\r\nstop();\r\n';
+    const text = '/* 空振り 🏏 */ if (a == b) {}\r\nstop();\r\n';
     expect(variants("a.js", text, new Set([1])).map((variant) => variant.text)).toEqual([
       text.replace("a == b", "true"),
       text.replace("a == b", "false"),
@@ -83,7 +166,7 @@ describe("variants", () => {
   });
 
   test("leaves out a change that changes nothing, repeats another, or does not parse", () => {
-    expect(changes("if (true) go();\n")).toEqual(["1: true -> false"]);
+    expect(changes("if (true) {}\n")).toEqual(["1: true -> false"]);
     expect(changes("if (a && a) go();\n").filter((change) => change.endsWith("-> a"))).toHaveLength(1);
     expect(changes("a ?? (b || c);\n")).toContain("1: || -> &&");
     expect(changes("a || function () {};\n")).toEqual(["1: a || function () {} -> a", "1: || -> &&"]);
