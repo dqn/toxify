@@ -1,9 +1,9 @@
-import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
+import { parseSync, type Program } from "oxc-parser";
 
 const HASH = /\.(sh|bash|zsh|ya?ml|toml|py|rb|tf)$|(^|\/)(Dockerfile|Makefile)$/;
 const SLASH = /\.([cm]?[jt]sx?|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs)$/;
-const PARSED = /\.[cm]?[jt]s$/;
+const PARSED = /\.[cm]?[jt]sx?$/;
 
 /** The indexes of the lines that hold nothing but blanks or a comment. */
 export function emptyLines(file: string, lines: string[]): Set<number> {
@@ -25,17 +25,12 @@ export function emptyLines(file: string, lines: string[]): Set<number> {
   return empty;
 }
 
-/** Whether Node can parse the file, or undefined for a language or a syntax it does not know. */
-export function parses(file: string, text: string): boolean | undefined {
-  if (!PARSED.test(path.basename(file))) return undefined;
-  const { emitWarning } = process;
-  process.emitWarning = () => {};
-  try {
-    stripTypeScriptTypes(text);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX";
-  } finally {
-    process.emitWarning = emitWarning;
-  }
+/** The syntax tree of a JavaScript or TypeScript file, or undefined when it does not parse. */
+export function parse(file: string, text: string): Program | undefined {
+  const { program, errors } = parseSync(path.basename(file), text);
+  return errors.length === 0 ? program : undefined;
 }
+
+/** Whether the file parses, or undefined for a language there is no parser for. */
+export const parses = (file: string, text: string): boolean | undefined =>
+  PARSED.test(file) ? parse(file, text) !== undefined : undefined;

@@ -64,7 +64,9 @@ Options and exit statuses are in `karaburi --help`.
 
 Reverting the whole change shows that a test notices the change, not that it notices each part of it.
 `karaburi lines` removes the lines the change adds to source files one at a time, runs a command
-each time, and lists the lines the command passes without.
+each time, and lists the lines the command passes without. In JavaScript and TypeScript it also
+changes the conditions and arguments on the lines the command needs, and lists the changes the
+command passes with.
 
 ```sh
 karaburi lines                       # with the tests the change adds or edits, in Vitest
@@ -73,17 +75,33 @@ karaburi lines --source .github HEAD -- node --test scripts/workflow.test.js
 ```
 
 ```text
- ✗ src/add.ts:3 if (a > 1e15) throw new Error("too large");
+ ✗ src/add.ts:2 if (strict && a > 1e15) {
+     with `strict && a > 1e15` replaced by `a > 1e15`
+ ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");
 
-2 added line(s) tried: 1 needed, 1 not needed for the command to pass
+3 added line(s) tried: 2 needed, 1 not needed for the command to pass
+5 change(s) to conditions and arguments: 4 noticed, 1 not noticed
 ```
 
-It works for any language, since the command decides. Blank lines, comments, and lines a JavaScript
-or TypeScript file does not parse without are skipped. A line of a TypeScript file that only the type
-check needs is not listed. A line without which the command does not finish in time counts as needed.
+Here the tests never call `add` with `strict` off, and nothing checks line 5.
 
-It only removes whole lines, so it does not tell whether the tests check both sides of a condition.
-For that, use a mutation testing tool for your language.
+Removing lines works for any language, since the command decides. Blank lines, comments, and lines a
+JavaScript or TypeScript file does not parse without are skipped. A line or a change in a TypeScript
+file that only the type check notices is not listed. A line without which the command does not finish
+in time counts as needed.
+
+These are the changes to conditions and arguments, one at a time:
+
+| Code | Changed to |
+| --- | --- |
+| `===`, `!==`, `==`, `!=`, `&&`, `\|\|` | its opposite |
+| `a && b`, `a \|\| b`, `a ?? b` | `a`, and `b` |
+| the condition of an `if` or a `?:` | `true`, and `false` |
+| an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
+
+Not every change is a missing test: one that leaves the behavior as it was, such as dropping a check
+that only saves time, always passes. Each one is another run of the command, so `--whole-lines`
+turns them off. For more kinds of changes, use a mutation testing tool for your language.
 
 ## What gets reverted
 

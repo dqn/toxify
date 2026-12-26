@@ -10,7 +10,6 @@ import { ExitError } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { ignoreReason } from "./ignore.ts";
-import { judgeLines } from "./lines.ts";
 import { appendLog, loggedTests, type LogRecord } from "./log.ts";
 import { type TypeError, typeErrors } from "./typecheck.ts";
 import { type Judged, judge, type Verdict } from "./verdict.ts";
@@ -66,7 +65,10 @@ const started = Date.now();
 let logged: { file: string; record: Omit<LogRecord, "exit" | "ms"> } | undefined;
 
 async function main(): Promise<number> {
-  if (process.argv[2] === "lines") return judgeLines(process.argv.slice(3));
+  if (process.argv[2] === "lines") {
+    const { judgeLines } = await import("./lines.ts");
+    return judgeLines(process.argv.slice(3));
+  }
   const { values, positionals, tokens } = parseArgs({
     allowPositionals: true,
     tokens: true,

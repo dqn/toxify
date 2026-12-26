@@ -15,9 +15,16 @@ const GUARDED = `export const add = (a: number, b: number) => {
 `;
 const CLAMPS = `test("adds more", () => {\n  expect(add(2, 2)).toBe(4);\n});\n`;
 
-type Json = { lines: { file: string; line: number; verdict: string }[] };
+const TSCONFIG =
+  '{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}\n';
+
+type Json = { lines: { file: string; line: number; change?: { from: string; to: string }; verdict: string }[] };
 const verdicts = (stdout: string) =>
-  Object.fromEntries((JSON.parse(stdout) as Json).lines.map((l) => [`${l.file}:${l.line}`, l.verdict]));
+  Object.fromEntries((JSON.parse(stdout) as Json).lines.filter((l) => !l.change).map((l) => [`${l.file}:${l.line}`, l.verdict]));
+const changes = (stdout: string) =>
+  Object.fromEntries(
+    (JSON.parse(stdout) as Json).lines.flatMap((l) => (l.change ? [[`${l.line}: ${l.change.from} -> ${l.change.to}`, l.verdict]] : [])),
+  );
 
 describe.concurrent("karaburi lines", () => {
   test("names the added lines that the change's tests pass without", async ({ expect }) => {
@@ -58,7 +65,7 @@ describe.concurrent("karaburi lines", () => {
   });
 
   test("counts a line that only the type check needs as killed", async ({ expect }) => {
-    using repo = new Repo({ ...base, "tsconfig.json": '{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}\n' });
+    using repo = new Repo({ ...base, "tsconfig.json": TSCONFIG });
     const wrong = `const wrong: string = 1;\n`;
     repo.commit({ "src/add.ts": wrong + base["src/add.ts"] });
     const typed = `${wrong}const sizes: { small: number; large: number } = {\n  small: 1,\n  large: 2,\n};\nexport const add = (a: number, b: number) => a + b + sizes.small - 1;\n`;
@@ -132,6 +139,67 @@ describe.concurrent("karaburi lines", () => {
     const { status, stderr } = await repo.run(["lines", "HEAD"], ".", { GIT_DIR: `${other.dir}/.git`, GIT_WORK_TREE: other.dir });
     expect(stderr).toContain("trying 2 line(s)");
     expect(status).toBe(1);
+  });
+
+  test("changes the conditions and arguments of the lines the tests need", async ({ expect }) => {
+    using repo = new Repo(base);
+    const strict = `export const add = (a: number, b: number, strict = true) => {
+  if (strict && a > 1e15) {
+    throw new Error("too large");
+  }
+  if (b > 1e15 && strict) console.log("large");
+  return Math.max(a + b, -1e15);
+};
+`;
+    const throws = `test("limits", () => {\n  expect(() => add(1e16, 0)).toThrow("too large");\n});\n`;
+    repo.commit({ "src/add.ts": strict, "src/add.test.ts": base["src/add.test.ts"] + throws });
+
+    const json = await repo.run(["lines", "--json", "HEAD"]);
+    expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:2": "skipped", "src/add.ts:5": "survived", "src/add.ts:6": "killed" });
+    expect(changes(json.stdout)).toEqual({
+      "2: && -> ||": "killed",
+      "2: strict && a > 1e15 -> strict": "killed",
+      "2: strict && a > 1e15 -> a > 1e15": "survived",
+      "2: strict && a > 1e15 -> true": "killed",
+      "2: strict && a > 1e15 -> false": "killed",
+    });
+
+    const text = await repo.run(["lines", "HEAD"]);
+    expect(text.stdout).toBe(
+      [
+        " ✗ src/add.ts:2 if (strict && a > 1e15) {",
+        "     with `strict && a > 1e15` replaced by `a > 1e15`",
+        ' ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large");',
+        "",
+        "3 added line(s) tried: 2 needed, 1 not needed for the command to pass",
+        "5 change(s) to conditions and arguments: 4 noticed, 1 not noticed",
+        "",
+      ].join("\n"),
+    );
+    expect(text.status).toBe(1);
+
+    const whole = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    expect(changes(whole.stdout)).toEqual({});
+    expect(verdicts(whole.stdout)).toEqual(verdicts(json.stdout));
+  });
+
+  test("fails for a change alone, and leaves one that only the type check notices", async ({ expect }) => {
+    using repo = new Repo({ ...base, "tsconfig.json": TSCONFIG });
+    const size = `export const add = (a: number, b: number, unit?: string) => {
+  const sum = a + b;
+  return unit !== undefined ? sum + unit.length : sum;
+};
+`;
+    repo.commit({ "src/add.ts": size, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+
+    const { stdout, status } = await repo.run(["lines", "--json", "HEAD"]);
+    expect(Object.values(verdicts(stdout))).not.toContain("survived");
+    expect(changes(stdout)).toEqual({
+      "3: unit !== undefined -> true": "killed",
+      "3: unit !== undefined -> false": "types",
+      "3: !== -> ===": "killed",
+    });
+    expect(status).toBe(0);
   });
 
   test.each([

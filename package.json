@@ -22,5 +22,8 @@
   },
   "engines": {
     "node": ">=22.18"
+  },
+  "dependencies": {
+    "oxc-parser": "0.163.0"
   }
 }
