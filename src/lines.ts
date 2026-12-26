@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { type Batch, batchOf, split } from "./batch.ts";
 import { buildError } from "./build.ts";
 import { addedLines, committed, inCheckout, type Range, readChange, uncommitted } from "./change.ts";
 import { Runner } from "./child.ts";
@@ -40,6 +41,9 @@ options:
                        $1 and $<name> stand for its groups
   --timeout <seconds>  stop a run after this long, and count it as one that fails
                        (default: twice the time the command takes, plus 10)
+  --budget <seconds>   stop before the runs when they would take longer, and name the batches
+                       that would not
+  --batch <k>/<n>      only try the k-th of n parts of the lines
   --json               print the result as JSON
   -h, --help           print this help
 
@@ -84,6 +88,8 @@ export async function judgeLines(argv: string[]): Promise<number> {
       "sub-literal": { type: "string", multiple: true },
       to: { type: "string", multiple: true },
       timeout: { type: "string" },
+      budget: { type: "string" },
+      batch: { type: "string" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -106,8 +112,9 @@ export async function judgeLines(argv: string[]): Promise<number> {
   }
   if (separator !== -1 && given.length === 0) throw new ExitError("expected a command after --");
   if (targets.length > 0 && given.length === 0) throw new ExitError(`name a command that tests ${targets.join(" ")} after --`);
-  const timeout = values.timeout === undefined ? undefined : Number(values.timeout) * 1000;
-  if (timeout !== undefined && !(timeout > 0)) throw new ExitError(`--timeout takes seconds, got ${values.timeout}`);
+  const timeout = milliseconds("--timeout", values.timeout);
+  const budget = milliseconds("--budget", values.budget);
+  const batch = readBatch(values.batch ?? "1/1");
 
   forgetHookRepository();
   const cwd = fs.realpathSync(process.cwd());
@@ -122,21 +129,24 @@ export async function judgeLines(argv: string[]): Promise<number> {
       : changedLines(copy, git, cwd, commits ?? inCheckout(git, values.since), values);
     const dirty = commits ? uncommitted(git, [...scope.files.keys(), ...scope.tests]) : [];
     if (dirty.length > 0) log(`uncommitted changes are left out: ${dirty.join(", ")}`);
-    const trials = [...scope.files].flatMap(([file, lines]) => {
+    const all = [...scope.files].flatMap(([file, lines]) => {
       const text = copy.read(file);
       if (text.includes("\0")) return [];
       if (replacements.length > 0) return replacementsIn(file, text, lines, replacements);
       return trialsIn(file, text, lines, !values["whole-lines"]);
     });
-    for (const { given } of replacements.filter(({ given }) => !trials.some((trial) => trial.given === given))) {
+    for (const { given } of replacements.filter(({ given }) => !all.some((trial) => trial.given === given))) {
       log(`nothing to change for ${given}`);
     }
-    if (trials.some((trial) => trial.line.verdict !== "skipped" || trial.variants.length > 0)) {
+    const toTry = all.filter((trial) => runsOf(trial) > 0);
+    const trials = values.batch ? batchOf(toTry, runsOf, batch) : all;
+    if (toTry.length > 0 && trials.length === 0) throw new ExitError(`batch ${values.batch} holds no line of ${scope.label}`);
+    if (toTry.length > 0) {
       if (given.length === 0 && scope.tests.length === 0) {
         throw new ExitError(`${scope.label} changes no test here; name a command that tests it after --`);
       }
       const command = given.length > 0 ? given : ["vitest", "run", "--bail=1", ...scope.tests.map((name) => path.join(copy.dir, name))];
-      await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, timeout, trials });
+      await tryAll(copy, path.join(copy.dir, path.relative(git.root, cwd)), { runner, command, timeout, budget, trials, toTry, batch });
     }
     const lines = trials.flatMap((trial) => [
       trial.line,
@@ -161,6 +171,21 @@ export async function judgeLines(argv: string[]): Promise<number> {
     copy.remove();
   }
 }
+
+function milliseconds(option: string, seconds: string | undefined): number | undefined {
+  if (seconds === undefined) return undefined;
+  if (!(Number(seconds) > 0)) throw new ExitError(`${option} takes seconds, got ${seconds}`);
+  return Number(seconds) * 1000;
+}
+
+function readBatch(given: string): Batch {
+  const [, k = 0, n = 0] = (/^(\d+)\/(\d+)$/.exec(given) ?? []).map(Number);
+  if (k < 1 || k > n) throw new ExitError(`--batch takes <k>/<n>, got ${given}`);
+  return { k, n };
+}
+
+/** How often a trial runs the command at most. */
+const runsOf = ({ line, variants }: Trial): number => (line.verdict === "skipped" ? 0 : 1) + variants.length;
 
 /** The lines the change up to the copy's commit adds to source files in `cwd`. */
 function changedLines(
@@ -255,7 +280,16 @@ function without(text: string, line: number): string {
 async function tryAll(
   copy: Copy,
   cwd: string,
-  { runner, command, timeout, trials }: { runner: Runner; command: string[]; timeout: number | undefined; trials: Trial[] },
+  { runner, command, timeout, budget, trials, toTry, batch }: {
+    runner: Runner;
+    command: string[];
+    timeout: number | undefined;
+    budget: number | undefined;
+    trials: Trial[];
+    /** The trials of every batch. */
+    toTry: Trial[];
+    batch: Batch;
+  },
 ): Promise<void> {
   const [name, ...args] = command as [string, ...string[]];
   const bin = findUp(cwd, "node_modules/.bin");
@@ -277,7 +311,17 @@ async function tryAll(
     variants > 0 ? `up to ${variants} change(s)` : "",
     tried.length > whole ? `${tried.length - whole} change(s)` : "",
   ].filter(Boolean).join(" and ");
-  log(`trying ${what}, about ${Math.ceil((took * (tried.length + variants)) / 1000)}s`);
+  const estimate = took * (tried.length + variants);
+  const about = `${what}, about ${Math.ceil(estimate / 1000)}s`;
+  if (budget !== undefined && took + estimate > budget) {
+    // Leaves room for runs that take longer than the first one.
+    const batches = split(toTry, runsOf, batch, Math.floor((0.8 * budget) / took) - 1);
+    const advice = batches
+      ? `run these one after another: ${batches.map((name) => `--batch ${name}`).join(", ")}`
+      : "name a command that runs only the tests for these lines, or raise it";
+    throw new ExitError(`${about}, over the budget of ${budget / 1000}s; ${advice}`);
+  }
+  log(`trying ${about}`);
 
   const known = new Map<string, Set<string>>();
   const typesIn = async (file: string) => (await typeErrors(runner, copy.dir, [file])).map((error) => JSON.stringify(error));

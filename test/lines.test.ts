@@ -284,6 +284,27 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     expect(nothing.status).toBe(2);
   });
 
+  test("stops before a run over the budget, and takes the batches it names", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "1\n2\n\n3\n4\n5\n6\n7\n8\n" });
+    const slow = ["--", "node", "-e", "setTimeout(() => {}, 1000)"];
+    const over = await repo.run(["lines", "a.txt:1-9", "--budget", "5", ...slow]);
+    expect(over.stderr).toMatch(/about \d+s, over the budget of 5s; run these one after another: --batch 1\/(\d), .*--batch \1\/\1\n/);
+    expect(over.stdout).toBe("");
+    expect(over.status).toBe(2);
+
+    const hopeless = await repo.run(["lines", "a.txt:1-9", "--budget", "1", ...slow]);
+    expect(hopeless.stderr).toContain("over the budget of 1s; name a command that runs only the tests for these lines");
+
+    const quick = ["--", "node", "--version"];
+    const batch = async (spec: string) => Object.keys(verdicts((await repo.run(["lines", "--json", "a.txt:1-9", "--batch", spec, ...quick])).stdout));
+    expect([...(await batch("1/2")), ...(await batch("2/2"))]).toEqual([1, 2, 4, 5, 6, 7, 8, 9].map((line) => `a.txt:${line}`));
+    expect(await batch("2/4")).toEqual(["a.txt:4", "a.txt:5"]);
+
+    const none = await repo.run(["lines", "a.txt:1", "--batch", "2/2", ...quick]);
+    expect(none.stderr).toContain("batch 2/2 holds no line of a.txt:1");
+    expect(none.status).toBe(2);
+  });
+
   test("names a given change that the file does not parse with", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
@@ -371,6 +392,8 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     ["two changes", ["HEAD", "HEAD~1"], "expected one commit or range"],
     ["no command after --", ["HEAD", "--"], "expected a command"],
     ["a timeout that is no number", ["--timeout", "soon"], "--timeout takes seconds"],
+    ["a budget that is no number", ["--budget", "0"], "--budget takes seconds, got 0"],
+    ["a batch that is none", ["--batch", "3/2"], "--batch takes <k>/<n>, got 3/2"],
     ["an unknown option, with its own help", ["--nope"], "usage: karaburi lines"],
     ["whole lines beside a change", ["--whole-lines", "--sub", "a"], "--whole-lines goes without --sub"],
     ["a --to alone", ["--to", "a"], "--to goes right after"],
