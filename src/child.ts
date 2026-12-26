@@ -24,6 +24,26 @@ export class Runner {
     return this.#signal;
   }
 
+  readonly #throwIfStopped = (): void => {
+    if (this.#signal) throw new Interrupted(this.#signal);
+  };
+
+  /** Start a program that stays, to exchange messages with. */
+  start(command: string, args: string[], cwd: string, env: Record<string, string>): Started {
+    const child = spawn(command, args, {
+      cwd,
+      env: { ...process.env, ...NO_INSTALL, ...env, PWD: cwd },
+      detached: true,
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    this.#children.add(child);
+    child.on("exit", () => {
+      kill(child, "SIGKILL");
+      this.#children.delete(child);
+    });
+    return new Started(child, this.#throwIfStopped);
+  }
+
   async run(
     command: string,
     args: string[],
@@ -32,7 +52,7 @@ export class Runner {
   ): Promise<Output> {
     // Lets a signal that arrived during synchronous work reach its handler.
     await new Promise((resolve) => setImmediate(resolve));
-    if (this.#signal) throw new Interrupted(this.#signal);
+    this.#throwIfStopped();
     const child = spawn(command, args, {
       cwd,
       env: { ...process.env, ...NO_INSTALL, ...options.env, PWD: cwd },
@@ -57,8 +77,72 @@ export class Runner {
       clearTimeout(timer || undefined);
       this.#children.delete(child);
     });
-    if (this.#signal) throw new Interrupted(this.#signal);
+    this.#throwIfStopped();
     return { status, output: Buffer.concat(chunks).toString(), timedOut };
+  }
+}
+
+/** All of them, once each has ended, so that nothing runs on after the first one that fails. */
+export async function settled<T extends readonly unknown[]>(promises: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const results = await Promise.allSettled(promises);
+  return results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  }) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
+
+/** A program that stays, and answers one message at a time. */
+export class Started {
+  readonly #child: ChildProcess;
+  readonly #ended: Promise<"ended">;
+  readonly #interrupted: () => void;
+
+  /** `interrupted` throws when this process is told to stop. */
+  constructor(child: ChildProcess, interrupted: () => void) {
+    this.#child = child;
+    this.#interrupted = interrupted;
+    this.#ended = new Promise((resolve) => {
+      child.on("error", () => resolve("ended"));
+      child.on("exit", () => resolve("ended"));
+    });
+  }
+
+  /** The answer, or what happens instead. It ends the program when there is no answer in time. */
+  async ask<Request extends object | string, Reply>(message: Request, timeoutMs?: number): Promise<Reply | "timeout" | "ended"> {
+    await new Promise((resolve) => setImmediate(resolve));
+    this.#interrupted();
+    const reply = await this.#exchange<Request, Reply>(message, timeoutMs);
+    this.#interrupted();
+    return reply;
+  }
+
+  /** Have it end itself after a last message, also when this process is told to stop. */
+  async end(message: object | string, timeoutMs: number): Promise<void> {
+    await this.#exchange(message, timeoutMs);
+  }
+
+  async #exchange<Request extends object | string, Reply>(message: Request, timeoutMs?: number): Promise<Reply | "timeout" | "ended"> {
+    let timer: NodeJS.Timeout | undefined;
+    let answered: ((reply: Reply) => void) | undefined;
+    const reply = await Promise.race([
+      this.#ended,
+      new Promise<Reply>((resolve) => {
+        answered = resolve;
+        this.#child.on("message", answered);
+        // It ends when the program does before it reads the message.
+        if (this.#child.connected) this.#child.send(message, () => {});
+      }),
+      new Promise<"timeout">((resolve) => {
+        if (timeoutMs !== undefined) timer = setTimeout(resolve, timeoutMs, "timeout");
+      }),
+    ]);
+    clearTimeout(timer);
+    this.#child.off("message", answered!);
+    if (reply === "timeout") {
+      kill(this.#child, "SIGKILL");
+      await this.#ended;
+    }
+    return reply;
   }
 }
 

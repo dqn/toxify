@@ -1,0 +1,165 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, test } from "vitest";
+import { verdicts } from "./lines.ts";
+import { Repo } from "./repo.ts";
+
+// Each load of the config, which is once per Vitest, adds a line to the file.
+const CONFIG = (options = "") => `import fs from "node:fs";
+fs.appendFileSync(process.env.TMPDIR + "/../starts", process.pid + "\\n");
+export default { test: { ${options} } };
+`;
+const SOURCE = `export const limits = [1, 2];
+export const total = (values: number[]) => {
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) sum += values[i]!;
+  return sum;
+};
+export const unused = 1;
+`;
+const TESTS = `import { expect, test } from "vitest";
+import { limits, total } from "./a.ts";
+test("adds", () => {
+  expect(total([1, 2])).toBe(3);
+});
+test("limits", () => {
+  expect(limits).toEqual([1, 2]);
+});
+`;
+const files = { "vitest.config.ts": CONFIG(), "src/a.ts": SOURCE, "src/a.test.ts": TESTS, "src/b.test.ts": TESTS };
+
+const LOOP = `export const limits = [1, 2];
+export const unused = 1;
+export const total = (values: number[]) => {
+  let [sum, i] = [0, 0];
+  while (i < values.length) {
+    sum += values[i]!;
+    i++;
+  }
+  return sum;
+};
+`;
+// With other limits, the test fails from then on in the same Vitest.
+const LASTING = `import fs from "node:fs";
+import { expect, test } from "vitest";
+import { limits, total } from "./a.ts";
+test("lasting", () => {
+  const mine = process.env.TMPDIR + "/../lasting-" + process.ppid;
+  if (limits?.length !== 2) fs.writeFileSync(mine, "");
+  expect(total([1, 2])).toBe(3);
+  expect(fs.existsSync(mine)).toBe(false);
+});
+`;
+
+const linesOf = (stdout: string) =>
+  (JSON.parse(stdout) as { lines: { line: number; verdict: string }[] }).lines.map(({ line, verdict }) => [line, verdict]);
+
+/** How often Vitest started since the last call. */
+function starts(repo: Repo): number {
+  const file = path.join(repo.tmp, "../starts");
+  const count = fs.readFileSync(file, "utf8").trim().split("\n").length;
+  fs.rmSync(file);
+  return count;
+}
+
+describe.concurrent("karaburi lines with a Vitest that it keeps", () => {
+  for (const [name, options] of [["isolated", ""], ["shared", "isolate: false, maxWorkers: 1"], ["threads", 'pool: "threads"'], ["vmThreads", 'pool: "vmThreads"']] as const) {
+    test(`gives what a new one for each run gives (${name})`, async ({ expect }) => {
+      using repo = new Repo({ ...files, "vitest.config.ts": CONFIG(options) });
+      const args = ["--jobs", "1", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src"];
+      const kept = await repo.run(["lines", ...args]);
+      const some = starts(repo);
+      const fresh = await repo.run(["lines", "--fresh", ...args]);
+      const { lines } = JSON.parse(kept.stdout) as { lines: { verdict: string }[] };
+      expect(JSON.parse(kept.stdout)).toEqual(JSON.parse(fresh.stdout));
+      // One to keep, and one for each that survives.
+      expect(some).toBe(1 + lines.filter(({ verdict }) => verdict === "survived").length);
+      expect(starts(repo)).toBe(1 + lines.filter(({ verdict }) => verdict !== "skipped").length);
+      expect(kept.status).toBe(1);
+    });
+  }
+
+  test("tries what passes again with a new one, which can load more", async ({ expect }) => {
+    const setup = `import fs from "node:fs";
+import { limits } from "./a.ts";
+export default () => {
+  if (limits.length !== 2) throw new Error("limits");
+};
+`;
+    using repo = new Repo({ ...files, "vitest.config.ts": CONFIG('globalSetup: "src/test-setup.ts"'), "src/test-setup.ts": setup, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, ""), "src/b.test.ts": "" });
+    const { stdout } = await repo.run(["lines", "--json", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+    const { lines } = JSON.parse(stdout) as { lines: { line: number; verdict: string }[] };
+    expect(lines.map(({ line, verdict }) => [line, verdict])).toEqual([[1, "killed"], [7, "survived"]]);
+  });
+
+  test("starts a new one for each run when the tests fail in the same one later", async ({ expect }) => {
+    const once = `import fs from "node:fs";
+import { expect, test } from "vitest";
+import { limits } from "./a.ts";
+test("once", () => {
+  const mine = process.env.TMPDIR + "/../once-" + process.ppid;
+  expect(fs.existsSync(mine)).toBe(false);
+  fs.writeFileSync(mine, "");
+  expect(limits).toEqual([1, 2]);
+});
+`;
+    using repo = new Repo({ ...files, "src/a.test.ts": once });
+    const { stdout, stderr } = await repo.run(["lines", "--jobs", "1", "--whole-lines", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src/a.test.ts"]);
+    expect(verdicts(stdout)).toMatchObject({ "src/a.ts:1": "killed", "src/a.ts:3": "survived", "src/a.ts:7": "survived" });
+    expect(stderr).toContain("starting Vitest for each run, since the tests fail in one that keeps running");
+  });
+
+  test("tries again what it noticed before a run that does not finish", async ({ expect }) => {
+    using repo = new Repo({ ...files, "src/a.ts": LOOP, "src/a.test.ts": LASTING });
+    const subs = [["[1, 2]", "[1]"], ["unused = 1", "unused = 2"], ["i++", "i += 0"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
+    const { stdout } = await repo.run(["lines", "--jobs", "1", "--timeout", "5", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
+    expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"], [7, "timeout"]]);
+  });
+
+  test("tries those again once, before the parts of the lines", async ({ expect }) => {
+    using repo = new Repo({ ...files, "src/a.ts": LOOP, "src/b.test.ts": "" });
+    const { stdout, stderr } = await repo.run(["lines", "--jobs", "1", "--timeout", "3", "--json", "src/a.ts:1-7", "--skip", "src/a.ts:2-6"]);
+    expect(stderr).not.toContain("TypeError");
+    expect(linesOf(stdout)).toEqual(expect.arrayContaining([[1, "killed"], [7, "timeout"]]));
+  });
+
+  test("keeps no Vitest in which the tests fail without a change, also without a command", async ({ expect }) => {
+    using repo = new Repo({ ...files, "src/a.ts": LOOP, "src/a.test.ts": LASTING, "src/b.test.ts": "" });
+    const { stdout, stderr } = await repo.run(["lines", "--jobs", "1", "--whole-lines", "--json", "src/a.ts:1-2"]);
+    expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"]]);
+    expect(stderr).toContain("starting Vitest for each run, since the tests fail in one that keeps running");
+  });
+
+  test("goes on after a run that does not finish", async ({ expect }) => {
+    using repo = new Repo(files);
+    const command = ["src/a.ts:4-7", "--sub-literal", "i++", "--to", "i += 0", "--sub-literal", "sum;", "--to", "sum + 1;", "--", "vitest", "run", "src/a.test.ts"];
+    const { stdout } = await repo.run(["lines", "--jobs", "1", "--timeout", "5", "--json", ...command]);
+    const { lines } = JSON.parse(stdout) as { lines: { line: number; verdict: string }[] };
+    expect(lines.map(({ line, verdict }) => [line, verdict])).toEqual([[4, "timeout"], [5, "killed"]]);
+    expect(repo.processes()).toEqual([]);
+  });
+
+  test("leaves no process when it is stopped", async ({ expect }) => {
+    using repo = new Repo({ ...files, "src/b.test.ts": TESTS.replace("() => {\n  expect(total", "async () => {\n  await new Promise((resolve) => setTimeout(resolve, 2000));\n  expect(total") });
+    const { child, result } = repo.start(["lines", "--jobs", "2", "src/a.ts:1-7", "--", "vitest", "run", "src"]);
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    child.kill("SIGTERM");
+    expect((await result).stderr).toContain("stopped by SIGTERM");
+    expect(repo.processes()).toEqual([]);
+    expect(fs.readdirSync(repo.tmp).filter((name) => name.startsWith("karaburi"))).toEqual([]);
+  });
+
+  test("closes it, which ends what the global setup starts", async ({ expect }) => {
+    const setup = `import fs from "node:fs";
+const note = (text: string) => fs.appendFileSync(process.env.TMPDIR + "/../setups", text);
+export default () => {
+  note("+");
+  return () => note("-");
+};
+`;
+    using repo = new Repo({ ...files, "vitest.config.ts": CONFIG('globalSetup: "src/test-setup.ts"'), "src/test-setup.ts": setup });
+    await repo.run(["lines", "--jobs", "1", "src/a.ts:3-5", "--", "vitest", "run", "src/a.test.ts"]);
+    const noted = fs.readFileSync(path.join(repo.tmp, "../setups"), "utf8");
+    expect(noted.replaceAll("+", "").length).toBe(noted.replaceAll("-", "").length);
+  });
+});

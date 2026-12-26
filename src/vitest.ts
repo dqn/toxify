@@ -94,11 +94,15 @@ export function reportingTo(out: string, command: string[]): string[] | undefine
 export function readFailures(out: string, root: string): Failure[] | undefined {
   if (!fs.existsSync(out)) return undefined;
   const { tests, loadErrors } = parseReport(JSON.parse(fs.readFileSync(out, "utf8")) as JsonReport, root);
-  return [
+  return inOrder([
     ...[...loadErrors].map(([file, message]) => ({ file, line: 0, name: "", message })),
     ...tests.filter(({ status }) => status === "failed").map(({ file, line, name, message }) => ({ file, line, name, message })),
-  ];
+  ]);
 }
+
+/** Test files end in any order. */
+export const inOrder = (failures: Failure[]): Failure[] =>
+  failures.toSorted((a, b) => (a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1));
 
 function parseReport(report: JsonReport, root: string, files?: Set<string>): Report {
   const tests: TestResult[] = [];

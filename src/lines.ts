@@ -60,6 +60,7 @@ options:
   --batch <k>/<n>      only try the k-th of n parts of the lines
   --jobs <n>           try this many at once, each in a copy of its own (default: 2 with Vitest, and
                        otherwise 1)
+  --fresh              start Vitest anew for each run, instead of only for what passes in one that stays
   --json               print the result as JSON
   -h, --help           print this help
 
@@ -97,6 +98,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       budget: { type: "string" },
       batch: { type: "string" },
       jobs: { type: "string" },
+      fresh: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -167,7 +169,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
       return 0;
     }
     if (toTry.length > 0) {
-      const options = { timeout, budget, jobs, everyFailure: values.only.length > 0, changed: [...scope.files.keys(), ...scope.tests], toTry, batch };
+      const options = { timeout, budget, jobs, keep: !values.fresh, everyFailure: values.only.length > 0, changed: [...scope.files.keys(), ...scope.tests], toTry, batch };
       attempts = new Attempts(runner, copy, path.relative(git.root, cwd), options);
       if (given.length > 0) await attempts.withCommand(({ dir }) => given.map((word) => inCopy(word, git.root, dir)), trials);
       else await attempts.withTests(scope.tests, trials);
@@ -192,7 +194,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
     );
     return lines.some((line) => line.verdict === "survived") ? 1 : 0;
   } finally {
-    attempts?.remove();
+    await attempts?.close();
     copy.remove();
   }
 }

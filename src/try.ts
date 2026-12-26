@@ -2,26 +2,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { type Batch, split } from "./batch.ts";
-import { buildError } from "./build.ts";
-import type { Runner } from "./child.ts";
+import { Bench, type Command, type Result, type RunOptions, type Shared, TYPED, WORTH_KEEPING } from "./bench.ts";
+import { type Runner, settled } from "./child.ts";
 import type { Copy } from "./copy.ts";
-import { short, summary } from "./describe.ts";
 import { ExitError, log } from "./errors.ts";
 import { probed } from "./probe.ts";
 import { relatedTests } from "./related.ts";
 import { imports } from "./syntax.ts";
 import { type Line, runsOf, type Trial } from "./trials.ts";
-import { typeErrors } from "./typecheck.ts";
-import { type Failure, findUp, readFailures, reportingTo, runVitest } from "./vitest.ts";
-
-/** The command to run in a copy. */
-type Command = (copy: Copy) => string[];
-type Result = Pick<Line, "verdict" | "failed">;
+import { reportingTo, runVitest } from "./vitest.ts";
 
 export type Options = {
   timeout: number | undefined;
   budget: number | undefined;
   jobs: number | undefined;
+  /** Whether Vitest may stay between the runs. */
+  keep: boolean;
   /** Whether to run the other tests after one fails. */
   everyFailure: boolean;
   /** The files to type-check with one that they import. */
@@ -31,12 +27,16 @@ export type Options = {
   batch: Batch;
 };
 
-const TYPED = /\.[cm]?tsx?$/;
-
 /** As many as Vitest starts by default. */
 const WORKERS = Math.max(1, os.availableParallelism() - 1);
 /** On 12 cores, two take about half as long as one, and four as long as two. */
 const VITEST_JOBS = Math.min(2, WORKERS);
+
+/** With fewer runs for each copy, a Vitest that stays saves less than it costs to start and check. */
+const RUNS_WORTH_KEEPING = 3;
+
+/** About how many of the runs pass, which is more often fewer. */
+const PASSING_SHARE = 1 / 3;
 
 /** What each run of Vitest costs besides the tests, in milliseconds. */
 const STARTUP = 1500;
@@ -61,30 +61,34 @@ export class Attempts {
       if (!importers.has(file)) importers.set(file, typed.filter((name) => name !== file && imports(name, copy.read(name), file)));
       return [file, ...importers.get(file)!];
     };
-    this.#benches = [new Bench(runner, copy, directory, withImporters)];
+    const shared: Shared = { runner, directory, typedWith: withImporters, keeps: options.keep };
+    this.#benches = [new Bench(copy, shared)];
   }
 
-  /** Remove the copies, apart from the one it was given. */
-  remove(): void {
+  /** End what still runs, and remove the copies, apart from the one it was given. */
+  async close(): Promise<void> {
+    await Promise.all(this.#benches.map((bench) => bench.close()));
     for (const { copy } of this.#benches.slice(1)) copy.remove();
   }
 
   /** Try them with a command of the user. */
-  async withCommand(command: Command, trials: Trial[]): Promise<void> {
+  async withCommand(words: Command["words"], trials: Trial[]): Promise<void> {
+    await this.#with({ words }, trials);
+  }
+
+  async #with(command: Command, trials: Trial[]): Promise<void> {
     const { timeout, budget, toTry, batch } = this.#options;
     const runs = trials.reduce((sum, trial) => sum + runsOf(trial), 0);
-    const forVitest = reportingTo("", command(this.#benches[0]!.copy)) !== undefined;
+    const forVitest = reportingTo("", command.words(this.#benches[0]!.copy)) !== undefined;
     let jobs = this.#open(Math.min(this.#jobs ?? (forVitest ? VITEST_JOBS : 1), runs));
 
-    let first = Date.now();
-    const before = await settled(this.#benches.slice(0, jobs).map((bench) => bench.run(command, { jobs })));
+    const keep = runs / jobs >= RUNS_WORTH_KEEPING;
+    const beforeAll = () => settled(this.#benches.slice(0, jobs).map((bench) => bench.before(command, { ...share(jobs), keep })));
+    let before = await beforeAll();
     let failure = before.find(({ status }) => status !== 0);
-    first = Date.now() - first;
     if (failure && jobs > 1) {
-      first = Date.now();
-      const alone = await this.#benches[0]!.run(command);
-      first = Date.now() - first;
-      failure = alone.status === 0 ? undefined : alone;
+      before = [await this.#benches[0]!.before(command, { keep })];
+      failure = before.find(({ status }) => status !== 0);
       jobs = this.#jobs = 1;
       if (!failure) log("the command fails in several copies at once, so one at a time");
     }
@@ -93,18 +97,19 @@ export class Attempts {
       throw new ExitError(`the command fails with every line in place:\n${end}`);
     }
 
+    const first = Math.max(...before.map(({ took }) => took));
     let took = first;
-    if (budget !== undefined && first * (1 + runs / jobs) > budget) {
+    // What passes in a Vitest that stays runs again in a new one, with the type check.
+    const perRun = () => took + (before.some(({ kept }) => kept) ? PASSING_SHARE * STARTUP : 0);
+    if (budget !== undefined && first + (perRun() * runs) / jobs > budget) {
       // The first run in a new directory can build what later ones find in a cache, as Go's does.
-      const again = Date.now();
-      await settled(this.#benches.slice(0, jobs).map((bench) => bench.run(command, { jobs })));
-      took = Math.min(first, Date.now() - again);
+      took = Math.min(first, ...(await beforeAll()).map((run) => run.took));
     }
-    const estimate = (took * runs) / jobs;
+    const estimate = (perRun() * runs) / jobs;
     const about = `${count(trials)}, about ${Math.ceil(estimate / 1000)}s`;
     if (budget !== undefined && first + estimate > budget) {
       // Leaves room for runs that take longer than the first one.
-      const batches = split(toTry, runsOf, batch, Math.floor((0.8 * budget * jobs) / took) - 1);
+      const batches = split(toTry, runsOf, batch, Math.floor((0.8 * budget * jobs) / perRun()) - 1);
       const advice = batches
         ? `run these one after another: ${batches.map((name) => `--batch ${name}`).join(", ")}`
         : "name a command that runs only the tests for these lines, or raise it";
@@ -112,7 +117,7 @@ export class Attempts {
     }
     log(`trying ${about}${jobs > 1 ? `, ${jobs} at a time` : ""}`);
 
-    const options = { jobs, timeoutMs: timeout ?? first * 2 + 10_000 };
+    const options = { ...share(jobs), keep, timeoutMs: timeout ?? first * 2 + 10_000 };
     await this.#each(trials.filter(({ line }) => line.verdict !== "skipped"), jobs, (bench, trial) => bench.judge(trial, command, options));
     // A line reported as a whole needs a test before its parts are worth trying.
     const parts = trials.flatMap((trial) => (trial.line.verdict === "survived" ? skip(trial.variants) : trial.variants));
@@ -125,7 +130,7 @@ export class Attempts {
    * file and runs the line.
    */
   async withTests(tests: string[], trials: Trial[]): Promise<void> {
-    if (tests.length > 0) await this.withCommand(this.#vitest(tests), trials);
+    if (tests.length > 0) await this.#with(this.#vitest(tests), trials);
     const each = trials.flatMap((trial) => [trial, ...trial.variants]);
     const open = each.filter(({ line }) => line.verdict !== "skipped" && (tests.length === 0 || line.verdict === "survived"));
     const files = [...new Set(open.map(({ line }) => line.file))].filter((name) => /\.[cm]?[jt]sx?$/.test(name));
@@ -157,25 +162,31 @@ export class Attempts {
     }
     if (found) log(`trying ${open.length} of them ${tests.length > 0 ? "again " : ""}with the tests that run them, about ${Math.ceil(about / 1000)}s`);
 
-    const judge = async (bench: Bench, trial: Trial, names: string[]): Promise<Result & Pick<Line, "uncovered">> => {
+    const judge = async (bench: Bench, trial: Trial, names: string[], isNew: boolean): Promise<Result & Pick<Line, "uncovered">> => {
       const uncovered = !testsOf(trial).reached && { uncovered: true as const };
-      const timeoutMs = timeout ?? (found?.cost(names, jobs) ?? 0) * 3 + 10_000;
-      const result = await bench.judge(trial, names.length > 0 ? this.#vitest(names) : undefined, { jobs, timeoutMs });
+      const cost = found?.cost(names, jobs) ?? 0;
+      // What one set of tests did not notice, the others seldom do, and what passes runs twice.
+      const options: RunOptions = { ...share(jobs), keep: isNew && cost < WORTH_KEEPING, timeoutMs: timeout ?? cost * 3 + 10_000 };
+      const result = await bench.judge(trial, names.length > 0 ? this.#vitest(names) : undefined, options);
       return result.verdict === "survived" ? { ...result, ...uncovered } : result;
     };
     const lines = open.filter((trial) => trials.includes(trial));
-    await this.#each(lines, jobs, (bench, trial) => judge(bench, trial, others(trial)));
+    await this.#each(lines, jobs, (bench, trial) => judge(bench, trial, others(trial), tests.length === 0));
     const parts = trials.flatMap((trial) => {
       if (trial.line.verdict === "survived") return skip(trial.variants);
       const untried = tests.length === 0 || lines.includes(trial);
-      return trial.variants.filter((part) => untried || part.line.verdict === "survived").map((part) => ({ part, names: untried ? testsOf(part).tests : others(part) }));
+      return trial.variants.filter((part) => untried || part.line.verdict === "survived").map((part) => ({ part, untried }));
     });
-    await this.#each(parts.map(({ part }) => part), jobs, (bench, part) => judge(bench, part, parts.find((one) => one.part === part)!.names));
+    await this.#each(parts.map(({ part }) => part), jobs, (bench, trial) => {
+      const { untried } = parts.find(({ part }) => part === trial)!;
+      return judge(bench, trial, untried ? testsOf(trial).tests : others(trial), untried);
+    });
   }
 
   /** Find which of the tests reach each trial, in a run that notes it. */
   async #reached(files: string[], trials: Trial[], related: string[]) {
-    const { copy, cwd } = this.#benches[0]!;
+    const bench = this.#benches[0]!;
+    const { copy, cwd } = bench;
     const out = path.join(copy.dir, ".git/karaburi-reached");
     const reached = new Map<Trial, Set<string> | undefined>();
     const texts = new Map(files.map((name) => [name, copy.read(name)]));
@@ -186,7 +197,7 @@ export class Attempts {
     log(`running the ${related.length} test file(s) that import ${files.join(", ")}`);
     const { budget } = this.#options;
     try {
-      for (const { name, probe } of probes) if (probe) copy.write(name, probe.text);
+      for (const { name, probe } of probes) if (probe) bench.write(name, probe.text);
       const timeoutMs = budget === undefined ? undefined : Math.max(1, budget - this.#elapsed());
       const started = Date.now();
       const report = await runVitest(this.#runner, { root: copy.dir, cwd, files: related, args: [], ...(timeoutMs && { timeoutMs }) });
@@ -218,14 +229,14 @@ export class Attempts {
         cost: (names: string[], jobs: number) => byReport(names, jobs) * scale,
       };
     } finally {
-      for (const [name, text] of texts) copy.write(name, text);
+      for (const [name, text] of texts) bench.write(name, text);
       fs.rmSync(out, { force: true });
     }
   }
 
   #vitest(tests: string[]): Command {
     const bail = this.#options.everyFailure ? [] : ["--bail=1"];
-    return (copy) => ["vitest", "run", ...bail, ...tests.map((name) => path.join(copy.dir, name))];
+    return { words: () => ["vitest", "run", ...bail], tests };
   }
 
   #elapsed = () => Date.now() - this.#started;
@@ -236,19 +247,21 @@ export class Attempts {
     return jobs;
   }
 
-  async #each(trials: Trial[], jobs: number, judge: (bench: Bench, trial: Trial) => Promise<Result & { broken?: string }>): Promise<void> {
+  async #each(trials: Trial[], jobs: number, judge: (bench: Bench, trial: Trial) => Promise<Result>): Promise<void> {
     const queue = [...trials];
+    const attempt = async (bench: Bench, trial: Trial) => {
+      const { broken, ...result } = await judge(bench, trial);
+      delete trial.line.failed;
+      Object.assign(trial.line, result);
+      if (broken) this.#broken.push(broken);
+    };
     await settled(this.#benches.slice(0, jobs).map(async (bench) => {
-      for (let trial = queue.shift(); trial; trial = queue.shift()) {
-        try {
-          const { broken, ...result } = await judge(bench, trial);
-          delete trial.line.failed;
-          Object.assign(trial.line, result);
-          if (broken) this.#broken.push(broken);
-        } catch (error) {
-          queue.length = 0;
-          throw error;
-        }
+      try {
+        for (let trial = queue.shift(); trial; trial = queue.shift()) await attempt(bench, trial);
+        for (const trial of await bench.doubtful()) await attempt(bench, trial);
+      } catch (error) {
+        queue.length = 0;
+        throw error;
       }
     }));
   }
@@ -256,20 +269,13 @@ export class Attempts {
 
 const cannotTell = (files: string) => new ExitError(`cannot tell which tests run ${files}; name a command after --`);
 
+const share = (jobs: number) => (jobs > 1 ? { workers: workersFor(jobs) } : {});
+
 const workersFor = (jobs: number) => Math.max(1, Math.floor(WORKERS / jobs));
 
 function skip(trials: Trial[]): never[] {
   for (const { line } of trials) line.verdict = "skipped";
   return [];
-}
-
-/** All of them, once each has ended, so that nothing runs on after the first one that fails. */
-async function settled<T>(promises: Promise<T>[]): Promise<T[]> {
-  const results = await Promise.allSettled(promises);
-  return results.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
 }
 
 function count(trials: Trial[]): string {
@@ -281,79 +287,4 @@ function count(trials: Trial[]): string {
     variants > 0 ? `up to ${variants} change(s)` : "",
     tried.length > lines ? `${tried.length - lines} change(s)` : "",
   ].filter(Boolean).join(" and ");
-}
-
-type RunOptions = { timeoutMs?: number; jobs?: number };
-type Run = { status: number | null; output: string; timedOut: boolean; failed: Failure[] | undefined };
-
-/** A copy to try things in, one at a time. */
-class Bench {
-  readonly copy: Copy;
-  readonly cwd: string;
-  readonly #runner: Runner;
-  readonly #directory: string;
-  /** The file and those to type-check with it. */
-  readonly #typedWith: (file: string) => string[];
-  readonly #env: Record<string, string>;
-  /** The type errors of each file as it is. */
-  readonly #known = new Map<string, Set<string>>();
-
-  constructor(runner: Runner, copy: Copy, directory: string, typedWith: (file: string) => string[]) {
-    this.copy = copy;
-    this.cwd = path.join(copy.dir, directory);
-    this.#runner = runner;
-    this.#directory = directory;
-    this.#typedWith = typedWith;
-    const bin = findUp(this.cwd, "node_modules/.bin");
-    this.#env = bin ? { PATH: `${bin}${path.delimiter}${process.env.PATH}` } : {};
-  }
-
-  another(): Bench {
-    return new Bench(this.#runner, this.copy.another(), this.#directory, this.#typedWith);
-  }
-
-  /** Run the command, with a share of the workers when Vitest runs in several copies. */
-  async run(command: Command, { timeoutMs, jobs = 1 }: RunOptions = {}): Promise<Run> {
-    const report = path.join(this.copy.dir, ".git/karaburi-report.json");
-    fs.rmSync(report, { force: true });
-    const words = command(this.copy);
-    const reporting = reportingTo(report, words);
-    const share = reporting && jobs > 1 && !words.some((word) => word.startsWith("--maxWorkers")) ? [`--maxWorkers=${workersFor(jobs)}`] : [];
-    const [name, ...args] = [...(reporting ?? words), ...share] as [string, ...string[]];
-    const result = await this.#runner.run(name, args, this.cwd, { env: this.#env, ...(timeoutMs && { timeoutMs }) });
-    return { ...result, failed: reporting && readFailures(report, this.copy.dir) };
-  }
-
-  /** What happens with the trial. Without a command, only the type check can tell. */
-  async judge({ line: { file, line, change }, mutated }: Trial, command: Command | undefined, options: RunOptions): Promise<Result & { broken?: string }> {
-    const text = this.copy.read(file);
-    this.copy.write(file, mutated);
-    try {
-      let result = command && await this.run(command, options);
-      // A test under load can run out of time once.
-      if (command && result?.failed?.length && result.failed.every(({ message }) => /timed out in \d+ms/.test(message))) {
-        result = await this.run(command, options);
-      }
-      if (result?.timedOut) return { verdict: "timeout" };
-      if (result && result.status !== 0) {
-        const error = buildError(result.output);
-        if (error) return { verdict: "skipped", broken: `${file}:${line}${change ? ` ${summary(change)}` : ""} (${short(error)})` };
-        return { verdict: "killed", ...(result.failed && { failed: result.failed }) };
-      }
-      if (!TYPED.test(file)) return { verdict: "survived" };
-      const errors = await this.#types(file);
-      if (errors.length > 0 && !this.#known.has(file)) {
-        this.copy.write(file, text);
-        this.#known.set(file, new Set(await this.#types(file)));
-      }
-      return { verdict: errors.some((error) => !this.#known.get(file)?.has(error)) ? "types" : "survived" };
-    } finally {
-      this.copy.write(file, text);
-    }
-  }
-
-  async #types(file: string): Promise<string[]> {
-    const errors = await typeErrors(this.#runner, this.copy.dir, this.#typedWith(file));
-    return errors.map((error) => JSON.stringify(error));
-  }
 }
