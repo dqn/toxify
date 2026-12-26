@@ -100,5 +100,6 @@ In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `acti
   rebuilt.
 - `*.test-d.ts` files are not run.
 - A test that writes to an ignored directory, such as `dist`, writes to the one in your checkout.
-- The installed packages are the checkout's, whatever the commit's lockfile says.
+- The installed packages are the checkout's, whatever the commit's lockfile says. pnpm does not
+  reinstall them when a test or command runs a script.
 - Not tried on Windows.

@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { Git } from "./git.ts";
 
-/** Entries of node_modules that tools write to while they run. */
-const CACHE = /^\.(vite|vitest|cache|experimental)/;
+/** Entries of node_modules that tools and package managers write to while they run. */
+const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-lock\.json|yarn-)/;
 
 /**
  * A temporary checkout of one commit, in a repository of its own that borrows the original's
@@ -73,10 +73,10 @@ export class Copy {
   #linkModules(from: string, to: string): void {
     fs.mkdirSync(to);
     for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-      if (CACHE.test(entry.name)) continue;
+      if (WRITTEN.test(entry.name)) continue;
       const source = path.join(from, entry.name);
       const target = path.join(to, entry.name);
-      if (entry.name.startsWith("@") && entry.isDirectory()) this.#linkModules(source, target);
+      if (/^(@.*|\.bin)$/.test(entry.name) && entry.isDirectory()) this.#linkModules(source, target);
       else if (fs.existsSync(source)) fs.symlinkSync(this.#inWorkspace(source) ?? source, target);
     }
   }

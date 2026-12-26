@@ -2,6 +2,9 @@ import { type ChildProcess, spawn } from "node:child_process";
 
 export type Output = { status: number | null; output: string };
 
+// pnpm installs before it runs a script when it finds node_modules changed, as it is in the copy.
+const NO_INSTALL = { npm_config_verify_deps_before_run: "false", pnpm_config_verify_deps_before_run: "false" };
+
 /** Runs commands one at a time, and stops the running one when this process is told to stop. */
 export class Runner {
   #child: ChildProcess | undefined;
@@ -26,7 +29,7 @@ export class Runner {
     if (this.#signal) throw new Interrupted(this.#signal);
     const child = spawn(command, args, {
       cwd,
-      env: { ...process.env, PWD: cwd },
+      env: { ...process.env, ...NO_INSTALL, PWD: cwd },
       stdio: ["ignore", "pipe", "pipe"],
     });
     this.#child = child;

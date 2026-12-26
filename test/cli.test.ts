@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "vitest";
@@ -392,5 +393,27 @@ describe.concurrent("prove-red", () => {
     const unwritable = await repo.run(["--log", path.join(repo.dir, "package.json/log"), "HEAD"]);
     expect(unwritable.stderr).toContain("could not write the log");
     expect(unwritable.status).toBe(0);
+  });
+
+  test("leaves the installed packages alone when a test runs pnpm", { timeout: 60_000 }, async ({ expect }) => {
+    using repo = new Repo({
+      ...base,
+      "package.json": '{"type":"module","scripts":{"hello":"node -v"},"devDependencies":{"vitest":"5.1.2"}}\n',
+    });
+    fs.rmSync(path.join(repo.dir, "node_modules"));
+    execFileSync("pnpm", ["install", "--prefer-offline"], { cwd: repo.dir, stdio: "ignore" });
+    const runsPnpm = `import { execSync } from "node:child_process";\n${IMPORTS}test("clamps", () => {\n  const output = execSync("pnpm run hello 2>&1", { encoding: "utf8" });\n  expect(output).toContain(process.version);\n  expect(output).not.toContain("Done in");\n  execSync("pnpm install --offline");\n  expect(add(-1, 0)).toBe(0);\n}, 30_000);\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": runsPnpm });
+    const installed = () =>
+      fs
+        .readdirSync(path.join(repo.dir, "node_modules"), { recursive: true, encoding: "utf8" })
+        .filter((name) => !/(^|\/)\.vite/.test(name))
+        .map((name) => `${name} ${fs.lstatSync(path.join(repo.dir, "node_modules", name)).mtimeMs}`);
+    const before = installed();
+
+    const { stdout, status } = await repo.run(["HEAD"]);
+    expect(stdout).toContain("expected -1 to be");
+    expect(status).toBe(0);
+    expect(installed()).toEqual(before);
   });
 });
