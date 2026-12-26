@@ -1,0 +1,344 @@
+import fs from "node:fs";
+import path from "node:path";
+import { describe, test } from "vitest";
+import { Repo } from "./repo.ts";
+
+const IMPORTS = `import { expect, expectTypeOf, test } from "vitest";\nimport { add } from "./add.ts";\n`;
+const OLD_TEST = `test("adds", () => {\n  expect(add(1, 2)).toBe(3);\n});\n`;
+const base = {
+  "src/add.ts": "export const add = (a: number, b: number) => a + b;\n",
+  "src/add.test.ts": IMPORTS + OLD_TEST,
+};
+const CLAMPED = "export const add = (a: number, b: number) => Math.max(0, a + b);\n";
+const PROVES = `test("clamps", () => {\n  expect(add(-1, 0)).toBe(0);\n});\n`;
+const VACUOUS = `test("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n`;
+
+type Json = { tests: { file: string; line: number; name: string; verdict: string; reason: string }[] };
+const verdicts = (stdout: string) =>
+  Object.fromEntries((JSON.parse(stdout) as Json).tests.map((t) => [t.name, t.verdict]));
+
+describe.concurrent("prove-red", () => {
+  test("passes when each added test fails without the change, and never touches the checkout", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    const file = path.join(repo.dir, "src/add.ts");
+    const before = fs.statSync(file).mtimeMs;
+
+    const { child, result } = repo.start(["HEAD"]);
+    const seen = new Set<string>();
+    while (child.exitCode === null) {
+      seen.add(repo.read("src/add.ts"));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const { status, stdout, stderr } = await result;
+    expect([...seen]).toEqual([CLAMPED]);
+    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+
+    expect(stderr).toContain("src/add.ts");
+    expect(stdout).toContain("src/add.test.ts:6 clamps");
+    expect(stdout).toContain("expected -1 to be");
+    expect(stdout).not.toContain(" adds");
+    expect(status).toBe(0);
+    expect(repo.git("status", "--porcelain")).toBe("");
+    expect(fs.statSync(file).mtimeMs).toBe(before);
+  });
+
+  test("fails and names an added test that passes without the change", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
+
+    const text = await repo.run(["HEAD"]);
+    expect(text.stdout).toContain("src/add.test.ts:9 adds zero");
+    expect(text.status).toBe(1);
+
+    const json = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(json.stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
+    expect(json.status).toBe(1);
+  });
+
+  test("is inconclusive when the test file does not load without the change", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({
+      "src/sub.ts": "export const sub = (a: number, b: number) => a - b;\n",
+      "src/sub.test.ts": `import { expect, test } from "vitest";\nimport { sub } from "./sub.ts";\ntest("subtracts", () => {\n  expect(sub(2, 1)).toBe(1);\n});\n`,
+    });
+    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ subtracts: "inconclusive" });
+    expect(stdout).toContain("./sub.ts");
+    expect(status).toBe(0);
+    expect(repo.git("status", "--porcelain")).toBe("");
+  });
+
+  test("does not count a test that fails with the change too", async ({ expect }) => {
+    using repo = new Repo(base);
+    const broken = `test("needs a server", () => {\n  expect(add(-1, 0)).toBe(7);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + broken });
+    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "needs a server": "broken" });
+    expect(status).toBe(2);
+  });
+
+  test("counts a type assertion as proof, and sets apart a test with any other type error", async ({ expect }) => {
+    using repo = new Repo({
+      ...base,
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          target: "es2023", module: "nodenext", strict: true, skipLibCheck: true, noEmit: true,
+          allowImportingTsExtensions: true, types: [],
+        },
+        include: ["src"],
+      }),
+    });
+    repo.commit({
+      "src/add.ts": "export const add = (a: number, b: number, _c?: string) => a + b;\n",
+      "src/add.test.ts":
+        IMPORTS + OLD_TEST +
+        `test("takes a label", () => {\n  expectTypeOf(add).parameter(2).toEqualTypeOf<string | undefined>();\n});\n` +
+        `test("ignores the label", () => {\n  expect(add(1, 2, "x")).toBe(3);\n});\n`,
+    });
+    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "takes a label": "proved", "ignores the label": "type-only" });
+    expect(status).toBe(0);
+    expect(repo.git("status", "--porcelain")).toBe("");
+  });
+
+  test("reverts files the change deletes, adds, and renames", async ({ expect }) => {
+    using repo = new Repo({ ...base, "src/old.ts": "export const old = 1;\n", "src/name.ts": "export const name = 'a';\n" });
+    repo.commit({
+      "src/old.ts": null,
+      "src/name.ts": null,
+      "src/renamed.ts": "export const name = 'a';\n",
+      "src/files.test.ts": `import fs from "node:fs";\nimport { expect, test } from "vitest";\ntest("lists", () => {\n  expect(["old", "name", "renamed"].map((name) => fs.existsSync("src/" + name + ".ts"))).toEqual([false, false, true]);\n});\n`,
+    });
+    const { status, stdout } = await repo.run(["HEAD"]);
+    expect(stdout).toContain("expected [ true, true, false ] to deeply equal");
+    expect(status).toBe(0);
+    expect(repo.git("status", "--porcelain")).toBe("");
+    expect(fs.readdirSync(path.join(repo.dir, "src")).sort()).toEqual([
+      "add.test.ts", "add.ts", "files.test.ts", "renamed.ts",
+    ]);
+  });
+
+  test("judges what is committed, whatever the checkout holds", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    const draft = { "src/add.ts": "export const add = ;\n", "src/add.test.ts": "// moved\n", "src/new.ts": "" };
+    repo.write(draft);
+    const { status, stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(stderr).toContain("uncommitted changes are left out: src/add.test.ts, src/add.ts");
+    expect(status).toBe(0);
+    for (const [name, text] of Object.entries(draft)) expect(repo.read(name)).toBe(text);
+  });
+
+  test("stops at once and removes its copy when it is terminated", async ({ expect }) => {
+    using repo = new Repo(base);
+    const started = path.join(repo.dir, ".git/started");
+    const slow = `import { writeFileSync } from "node:fs";\ntest("waits", async () => {\n  if (add(-1, 0) === 0) return;\n  writeFileSync(${JSON.stringify(started)}, "");\n  await new Promise((r) => setTimeout(r, 40_000));\n}, 50_000);\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + slow });
+    const { child, result } = repo.start(["HEAD"]);
+    while (!fs.existsSync(started)) {
+      expect(child.exitCode).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const stopped = Date.now();
+    child.kill("SIGTERM");
+    expect((await result).status).toBe(143);
+    expect(Date.now() - stopped).toBeLessThan(20_000);
+    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+  });
+
+  test("compares a branch with its merge base by default", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.git("checkout", "-q", "-b", "feature");
+    repo.commit({ "src/add.ts": CLAMPED });
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    repo.git("checkout", "-q", "main");
+    repo.commit({ "src/other.ts": "export const other = 1;\n" });
+    repo.git("checkout", "-q", "feature");
+    const { status, stdout, stderr } = await repo.run(["--json"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(stderr).not.toContain("other.ts");
+    expect(status).toBe(0);
+  });
+
+  test("passes when there is nothing to judge", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS });
+    const testsOnly = await repo.run(["HEAD"]);
+    expect(testsOnly.stdout).toContain("no source file");
+    expect(testsOnly.status).toBe(0);
+
+    repo.commit({ "src/add.ts": CLAMPED });
+    const sourceOnly = await repo.run(["HEAD"]);
+    expect(sourceOnly.stdout).toContain("no added test");
+    expect(sourceOnly.status).toBe(0);
+  });
+
+  test("reverts what --source names and keeps what --keep names", async ({ expect }) => {
+    using repo = new Repo({
+      ...base,
+      "src/test-helpers/limit.ts": "export const limit = -Infinity;\n",
+    });
+    const helper = `import { limit } from "./test-helpers/limit.ts";\n`;
+    const usesHelper = `test("limits", () => {\n  expect(limit).toBe(0);\n});\n`;
+    repo.commit({
+      "src/add.ts": CLAMPED,
+      "src/test-helpers/limit.ts": "export const limit = 0;\n",
+      "src/add.test.ts": helper + IMPORTS + OLD_TEST + PROVES + usesHelper,
+    });
+    const plain = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(plain.stdout)).toEqual({ clamps: "proved", limits: "unproved" });
+    const options = ["--json", "--source", "src/test-helpers", "--keep", "src/add.ts", "HEAD"];
+    const swapped = await repo.run(options);
+    expect(verdicts(swapped.stdout)).toEqual({ clamps: "unproved", limits: "proved" });
+  });
+
+  test("judges an older commit as it was", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    repo.commit({ "src/add.ts": null, "src/add.test.ts": `// moved\n${IMPORTS}${OLD_TEST}${PROVES}` });
+    const { status, stdout } = await repo.run(["--json", "HEAD^"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(status).toBe(0);
+  });
+
+  test("says which added tests lie outside the current directory", async ({ expect }) => {
+    using repo = new Repo({ ...base, "b/index.ts": "export const b = 1;\n" });
+    repo.commit({
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
+      "b/b.test.ts": `import { expect, test } from "vitest";\nimport { add } from "../src/add.ts";\ntest("b", () => {\n  expect(add(-1, 0)).toBe(0);\n});\n`,
+    });
+    const { status, stdout, stderr } = await repo.run(["--json", "HEAD"], "b");
+    expect(verdicts(stdout)).toEqual({ b: "proved" });
+    expect(stderr).toContain("src/add.test.ts");
+    expect(status).toBe(0);
+  });
+
+  test("ignores the user's diff settings, and takes any file name", async ({ expect }) => {
+    using repo = new Repo({ "src/足し算 [1].ts": base["src/add.ts"], "src/add.test.ts": "" });
+    repo.git("config", "diff.noprefix", "true");
+    repo.git("config", "diff.interHunkContext", "20");
+    const imports = `import { expect, test } from "vitest";\nimport { add } from "./足し算 [1].ts";\n`;
+    repo.commit({ "src/add.test.ts": imports + VACUOUS + "\n" });
+    repo.commit({ "src/足し算 [1].ts": CLAMPED, "src/add.test.ts": `// top\n${imports}${VACUOUS}\n${PROVES}` });
+    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(status).toBe(0);
+    expect(repo.git("status", "--porcelain")).toBe("");
+  });
+
+  test("judges a test once across Vitest projects, and passes arguments on", async ({ expect }) => {
+    const project = (name: string) => `{ test: { name: "${name}", env: { SIDE: "${name}" } } }`;
+    using repo = new Repo({
+      ...base,
+      "vitest.config.ts": `export default { test: { projects: [${project("a")}, ${project("b")}] } };\n`,
+    });
+    const onlyA = `test("clamps in a", () => {\n  if (process.env.SIDE === "a") expect(add(-1, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + onlyA });
+    const both = await repo.run(["--json", "HEAD"]);
+    expect((JSON.parse(both.stdout) as Json).tests).toHaveLength(1);
+    expect(verdicts(both.stdout)).toEqual({ "clamps in a": "proved" });
+    const b = await repo.run(["--json", "HEAD", "--", "--project", "b"]);
+    expect(verdicts(b.stdout)).toEqual({ "clamps in a": "unproved" });
+  });
+
+  test("explains wrong arguments", async ({ expect }) => {
+    using repo = new Repo(base);
+    for (const args of [["--nope"], ["HEAD", "main"], ["no-such-ref"], ["HEAD"]]) {
+      const { status, stderr } = await repo.run(args);
+      expect(stderr).toMatch(/^prove-red: /);
+      expect(status).toBe(2);
+    }
+  });
+
+  test("runs tests in an e2e directory only with --e2e", async ({ expect }) => {
+    using repo = new Repo(base);
+    const deployed = path.join(repo.dir, ".git/deployed");
+    const e2e = `import { writeFileSync } from "node:fs";\nimport { expect, test } from "vitest";\nimport { add } from "../src/add.ts";\ntest("deploys", () => {\n  writeFileSync(${JSON.stringify(deployed)}, "");\n  expect(add(-1, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES, "e2e/deploy.test.ts": e2e });
+
+    const plain = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(plain.stdout)).toEqual({ clamps: "proved" });
+    expect(plain.stderr).toContain("e2e/deploy.test.ts");
+    expect(fs.existsSync(deployed)).toBe(false);
+
+    const all = await repo.run(["--json", "--e2e", "HEAD"]);
+    expect(verdicts(all.stdout)).toEqual({ clamps: "proved", deploys: "proved" });
+    expect(fs.existsSync(deployed)).toBe(true);
+  });
+
+  test("stops when one of the test files does not load with the change", async ({ expect }) => {
+    using repo = new Repo(base);
+    const unloadable = `import { expect, test } from "vitest";\nimport { gone } from "not-installed";\ntest("lost", () => {\n  expect(gone).toBe(1);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES, "src/lost.test.ts": unloadable });
+    const { status, stderr } = await repo.run(["HEAD"]);
+    expect(stderr).toMatch(/src\/lost\.test\.ts does not load with the change: .*not-installed/);
+    expect(status).toBe(2);
+  });
+
+  test("uses ignored files and leaves them in place", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\ndist\n.env\n" });
+    repo.write({ "dist/built.js": "export const built = 1;\n", ".env": "A=1\n" });
+    const usesBuild = `import { readFileSync } from "node:fs";\nimport { built } from "../dist/built.js";\ntest("uses the build", () => {\n  expect([built, readFileSync(".env", "utf8"), add(-1, 0)]).toEqual([1, "A=1\\n", 0]);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + usesBuild });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "uses the build": "proved" });
+    expect(repo.read("dist/built.js")).toBe("export const built = 1;\n");
+    expect(repo.read(".env")).toBe("A=1\n");
+    expect(fs.existsSync(path.join(repo.dir, "node_modules/vitest/package.json"))).toBe(true);
+  });
+
+  test("reverts a workspace package that node_modules links to", async ({ expect }) => {
+    using repo = new Repo({
+      "packages/math/package.json": '{"name":"@x/math","type":"module","exports":"./add.ts"}\n',
+      "packages/math/add.ts": base["src/add.ts"],
+      "packages/app/package.json": '{"name":"app","type":"module"}\n',
+    });
+    const modules = path.join(repo.dir, "packages/app/node_modules");
+    fs.mkdirSync(path.join(modules, "@x"), { recursive: true });
+    fs.symlinkSync("../../../math", path.join(modules, "@x/math"));
+    const imports = `import { expect, test } from "vitest";\nimport { add } from "@x/math";\n`;
+    repo.commit({ "packages/math/add.ts": CLAMPED, "packages/app/add.test.ts": imports + PROVES });
+    const { status, stdout } = await repo.run(["--json", "HEAD"], "packages/app");
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(status).toBe(0);
+    expect(fs.readlinkSync(path.join(modules, "@x/math"))).toBe("../../../math");
+  });
+
+  test("ignores the repository Git names to a hook", async ({ expect }) => {
+    using repo = new Repo(base);
+    const git = path.join(repo.dir, ".git");
+    const usesGit = `import { execFileSync } from "node:child_process";\ntest("asks Git", () => {\n  const dir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).trim();\n  expect([dir === ${JSON.stringify(git)}, add(-1, 0)]).toEqual([false, 0]);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + usesGit });
+    const env = { GIT_DIR: git, GIT_WORK_TREE: repo.dir, GIT_INDEX_FILE: path.join(git, "index") };
+    const { status, stdout } = await repo.run(["--json", "HEAD"], ".", env);
+    expect(verdicts(stdout)).toEqual({ "asks Git": "proved" });
+    expect(status).toBe(0);
+    expect(repo.git("symbolic-ref", "HEAD")).toBe("refs/heads/main");
+    expect(repo.git("status", "--porcelain")).toBe("");
+  });
+
+  test("lets a comment with a reason allow a test that passes without the change", async ({ expect }) => {
+    using repo = new Repo(base);
+    const table = `test.each([\n  [1, 1, 2],\n  [-1, 0, 0],\n])("adds %i and %i", (a, b, sum) => {\n  expect(add(a, b)).toBe(sum);\n});\n`;
+    const change = (comment: string) => ({
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": IMPORTS + OLD_TEST + comment + VACUOUS + comment + table,
+    });
+    repo.commit(change("// Zero stays zero.\n// prove-red-ignore: clamping must keep sums that are not negative\n"));
+    const allowed = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(allowed.stdout)).toEqual({ "adds zero": "ignored", "adds 1 and 1": "ignored", "adds -1 and 0": "proved" });
+    expect(allowed.stdout).toContain('"reason": "clamping must keep sums that are not negative"');
+    expect(allowed.status).toBe(0);
+
+    repo.git("reset", "-q", "--hard", "HEAD^");
+    repo.commit(change("// prove-red-ignore\n"));
+    const bare = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(bare.stdout)).toEqual({ "adds zero": "unproved", "adds 1 and 1": "unproved", "adds -1 and 0": "proved" });
+    expect(bare.stdout).toContain("prove-red-ignore needs a reason");
+    expect(bare.stderr).toContain("// prove-red-ignore: <reason>");
+    expect(bare.status).toBe(1);
+  });
+});

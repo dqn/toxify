@@ -1,0 +1,81 @@
+import { ExitError } from "./errors.ts";
+import { fileKind } from "./files.ts";
+import type { Git } from "./git.ts";
+
+export type Change = {
+  label: string;
+  /** Commit IDs. */
+  base: string;
+  head: string;
+  /** Files to revert, relative to the repository root. */
+  reverted: string[];
+  /** Changed files left as they are, other than tests. */
+  kept: string[];
+  /** Line numbers each changed test file gains. */
+  addedLines: Map<string, Set<number>>;
+};
+
+function defaultBase(git: Git): string {
+  const remoteHead = git.try(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])?.trim();
+  const candidates = [remoteHead, "origin/main", "origin/master", "main", "master"];
+  const found = candidates.find((ref) => ref && git.try(["rev-parse", "--verify", "-q", `${ref}^{commit}`]));
+  if (!found) throw new ExitError("no default branch found; name a commit or a <base>..<head> range");
+  return found;
+}
+
+function endpoints(git: Git, spec: string): [base: string, head: string] {
+  const range = /^(.*?)\.\.\.?(.*)$/.exec(spec);
+  if (range) {
+    const head = git.run(["rev-parse", "--verify", `${range[2] || "HEAD"}^{commit}`]).trim();
+    return [git.run(["merge-base", range[1] || "HEAD", head]).trim(), head];
+  }
+  const [commit, parent] = git.run(["rev-list", "--parents", "-n", "1", spec, "--"]).trim().split(" ");
+  if (!commit || !parent) {
+    throw new ExitError(`${spec} has no parent here; in a shallow clone, fetch more history`);
+  }
+  return [parent, commit];
+}
+
+function addedLines(git: Git, base: string, head: string, file: string): Set<number> {
+  const lines = new Set<number>();
+  const diff = git.run([
+    "--literal-pathspecs", "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-ext-diff", "--no-color",
+    base, head, "--", file,
+  ]);
+  for (const [, start, count] of diff.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
+    for (let i = 0; i < Number(count ?? 1); i++) lines.add(Number(start) + i);
+  }
+  return lines;
+}
+
+export function readChange(
+  git: Git,
+  spec: string | undefined,
+  options: { source: string[]; keep: string[] },
+): Change {
+  const label = spec ?? `${defaultBase(git)}...HEAD`;
+  const [base, head] = endpoints(git, label);
+  const changed = (...args: string[]) => git.names(["diff", "--no-renames", "--name-only", "-z", base, head, ...args]);
+  const matching = (pathspecs: string[]) => new Set(pathspecs.length > 0 ? changed("--", ...pathspecs) : []);
+  const all = changed();
+  const forced = matching(options.source);
+  const keep = matching(options.keep);
+  const isReverted = (name: string) =>
+    !keep.has(name) && fileKind(name) !== "test" && (forced.has(name) || fileKind(name) === "source");
+
+  const tests = changed("--diff-filter=d").filter((name) => fileKind(name) === "test");
+  return {
+    label,
+    base,
+    head,
+    reverted: all.filter(isReverted),
+    kept: all.filter((name) => fileKind(name) !== "test" && !isReverted(name)),
+    addedLines: new Map(tests.map((name) => [name, addedLines(git, base, head, name)])),
+  };
+}
+
+/** The files among `names` that the checkout holds otherwise than HEAD. */
+export function uncommitted(git: Git, names: string[]): string[] {
+  if (names.length === 0) return [];
+  return git.names(["--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z", "HEAD", "--", ...names]);
+}

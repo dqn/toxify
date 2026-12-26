@@ -1,0 +1,26 @@
+{
+  "name": "prove-red",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Find the tests a change adds that pass without the change",
+  "type": "module",
+  "bin": {
+    "prove-red": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}
