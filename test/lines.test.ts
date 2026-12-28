@@ -413,19 +413,23 @@ export const other = () => {
     const text = await repo.run(["lines", "--around", "HEAD"]);
     expect(withoutIds(text.stdout)).toBe(
       [
-        ' ✗ src/add.ts:2 (unchanged) if (a > 1e15) throw new Error("too large");',
-        " ✗ src/add.ts:4 (unchanged) b > 1e15",
-        "     with `b > 1e15` replaced by `false`",
-        "     with `>` replaced by `>=`",
-        "     with `1e15` replaced by `1000000000000001`",
-        ' ✗ src/add.ts:5 (unchanged) ) throw new Error("too large");',
-        '     with `throw new Error("too large");` replaced by `;`',
+        " ✗ 3 line(s) that the change leaves as they are, which --json has in full: src/add.ts:2,4-5",
         "",
         "2 line(s) tried: 1 needed, 1 not needed for the command to pass",
         "6 change(s) inside a line: 2 noticed, 4 not noticed",
         "",
       ].join("\n"),
     );
+  });
+
+  test("tries mocks that have tests of their own, and names the helpers it leaves out", async ({ expect }) => {
+    const clock = (now: number) => `export const now = () => ${now};\n`;
+    const clockTest = `import { expect, test } from "vitest";\nimport { now } from "./clock.ts";\ntest("ticks", () => {\n  expect(now()).toBe(2);\n});\n`;
+    using repo = new Repo({ ...base, "src/mocks/clock.ts": clock(1) });
+    repo.commit({ "src/mocks/clock.ts": clock(2), "src/mocks/clock.test.ts": clockTest, "test-helpers/limit.ts": "export const limit = 1;\n" });
+    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "src/mocks/clock.ts:1": "killed" });
+    expect(stderr).toContain("taken for test helpers: test-helpers/limit.ts; --source <pathspec> tries them");
   });
 
   test("names a given change that the file does not parse with", async ({ expect }) => {

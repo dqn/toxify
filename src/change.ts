@@ -1,5 +1,6 @@
+import path from "node:path";
 import { ExitError } from "./errors.ts";
-import { fileKind } from "./files.ts";
+import { type FileKind, fileKind, mocksDir } from "./files.ts";
 import type { Git } from "./git.ts";
 
 export type Range = {
@@ -14,6 +15,8 @@ export type Change = Range & {
   reverted: string[];
   /** Changed files left as they are, other than tests. */
   kept: string[];
+  /** Those of them that no option keeps, but that look like helpers of tests. */
+  helpers: string[];
   /** Line numbers each changed test file gains. */
   addedLines: Map<string, Set<number>>;
 };
@@ -94,6 +97,20 @@ export function movedLines(git: Git, base: string, head: string): Map<string, Se
   return moved;
 }
 
+/**
+ * What each of the files is. Mocks with tests of their own in the directory are what a package
+ * offers, not helpers, so that directory does not count.
+ */
+function kinds(git: Git, commit: string, names: string[]): (name: string) => FileKind {
+  const dirs = [...new Set(names.flatMap((name) => mocksDir(name) ?? []))];
+  const inDirs = dirs.length > 0 ? git.names(["ls-tree", "-r", "--full-tree", "--name-only", "-z", commit, "--", ...dirs]) : [];
+  const tested = new Set(inDirs.filter((name) => fileKind(name) === "test").map(mocksDir));
+  return (name) => {
+    const dir = mocksDir(name);
+    return fileKind(dir && tested.has(dir) ? path.join(path.dirname(dir), name.slice(dir.length)) : name);
+  };
+}
+
 export function readChange(
   git: Git,
   { label, base, head }: Range,
@@ -104,16 +121,17 @@ export function readChange(
   const all = changed();
   const forced = matching(options.source);
   const keep = matching(options.keep);
-  const isReverted = (name: string) =>
-    !keep.has(name) && fileKind(name) !== "test" && (forced.has(name) || fileKind(name) === "source");
+  const kind = kinds(git, head, all);
+  const isReverted = (name: string) => !keep.has(name) && kind(name) !== "test" && (forced.has(name) || kind(name) === "source");
 
-  const tests = changed("--diff-filter=d").filter((name) => fileKind(name) === "test");
+  const tests = changed("--diff-filter=d").filter((name) => kind(name) === "test");
   return {
     label,
     base,
     head,
     reverted: all.filter(isReverted),
-    kept: all.filter((name) => fileKind(name) !== "test" && !isReverted(name)),
+    kept: all.filter((name) => kind(name) !== "test" && !isReverted(name)),
+    helpers: all.filter((name) => kind(name) === "support" && !keep.has(name) && !forced.has(name)),
     addedLines: new Map(tests.map((name) => [name, addedLines(git, base, head, name)])),
   };
 }

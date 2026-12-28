@@ -4,7 +4,8 @@ import type { Line, Trial, Verdict } from "./trials.ts";
 export function describe(lines: Line[], chosen: boolean, what: { whole: string; changed: string }): string {
   const tried = lines.filter((line) => line.verdict !== "skipped");
   if (tried.length === 0) return "";
-  const listed = chosen ? tried.flatMap(result) : grouped(tried.filter((line) => line.verdict === "survived"), "✗");
+  const survived = tried.filter((line) => line.verdict === "survived");
+  const listed = chosen ? tried.flatMap(result) : [...grouped(survived.filter((line) => !line.unchanged), "✗"), ...around(survived)];
   const sum = (of: Line[], what: string, noticed: string, not: string) => {
     if (of.length === 0) return [];
     const count = (verdict: Verdict) => of.filter((line) => line.verdict === verdict).length;
@@ -37,6 +38,29 @@ function grouped(lines: Line[], mark: string): string[] {
       ...found.flatMap(({ change, id, uncovered }) => (change ? [`     ${summary(change)} [${id}]${uncovered ? NO_TEST : ""}`] : [])),
     ];
   });
+}
+
+/** Where the lines are that the change leaves as they are. */
+function around(survived: Line[]): string[] {
+  const places = [...Map.groupBy(survived.filter((line) => line.unchanged), (line) => line.file)].map(([file, lines]) => ({
+    file,
+    lines: [...new Set(lines.map(({ line }) => line))].sort((a, b) => a - b),
+  }));
+  if (places.length === 0) return [];
+  const count = places.reduce((sum, { lines }) => sum + lines.length, 0);
+  const named = places.map(({ file, lines }) => `${file}:${ranges(lines)}`).join(" ");
+  return [` ✗ ${count} line(s) that the change leaves as they are, which --json has in full: ${named}`];
+}
+
+/** Sorted numbers the way <file>:<lines> takes them. */
+function ranges(numbers: number[]): string {
+  const found: [start: number, end: number][] = [];
+  for (const n of numbers) {
+    const last = found.at(-1);
+    if (last && last[1] === n - 1) last[1] = n;
+    else found.push([n, n]);
+  }
+  return found.map(([start, end]) => (start === end ? start : `${start}-${end}`)).join(",");
 }
 
 const HOW: Partial<Record<Verdict, string>> = { types: "only the type check fails", timeout: "the command does not finish" };

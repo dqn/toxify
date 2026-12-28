@@ -195,6 +195,31 @@ describe.concurrent("karaburi", () => {
     expect(verdicts(swapped.stdout)).toEqual({ clamps: "unproved", limits: "proved" });
   });
 
+  test("reverts mocks that have tests of their own, and not the ones that others use", async ({ expect }) => {
+    const clock = (now: number) => `export const now = () => ${now};\n`;
+    const clockTest = `import { expect, test } from "vitest";\nimport { now } from "./clock.ts";\n`;
+    const user = `import { expect, test } from "vitest";\nimport { now } from "./mocks/clock.ts";\n`;
+    using repo = new Repo({ ...base, "src/mocks/clock.ts": clock(1), "src/mocks/clock.test.ts": clockTest, "lib/mocks/clock.ts": clock(1) });
+    repo.commit({
+      "src/mocks/clock.ts": clock(2),
+      "src/mocks/clock.test.ts": `${clockTest}test("ticks", () => {\n  expect(now()).toBe(2);\n});\n`,
+      "lib/mocks/clock.ts": clock(2),
+      "lib/a.test.ts": `${user}test("uses it", () => {\n  expect(now()).toBe(2);\n});\n`,
+    });
+    const { stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ ticks: "proved", "uses it": "unproved" });
+    expect(stderr).toContain("left as they are: lib/mocks/clock.ts");
+  });
+
+  test("names the helpers when a change has nothing else", async ({ expect }) => {
+    using repo = new Repo({ ...base, "src/test-helpers/limit.ts": "export const limit = 1;\n" });
+    repo.commit({ "src/test-helpers/limit.ts": "export const limit = 2;\n" });
+    const { stdout, stderr, status } = await repo.run(["HEAD"]);
+    expect(stdout).toContain("changes no source file");
+    expect(stderr).toContain("taken for test helpers: src/test-helpers/limit.ts; --source <pathspec> reverts them");
+    expect(status).toBe(0);
+  });
+
   test("judges an older commit as it was", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });

@@ -14,6 +14,9 @@ const OTHER = [
   /\.config\.[cm]?[jt]s$/,
 ];
 
+/** The innermost directory of mocks that holds the file, up to its slash. */
+export const mocksDir = (name: string): string | undefined => /^(?:.*\/)?_*mocks?_*\//.exec(name)?.[0];
+
 /** Whether a test may act on real services, going by its directory. */
 export const isE2e = (name: string) => /(^|\/)e2e\//.test(name);
 

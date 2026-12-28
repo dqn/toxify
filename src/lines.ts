@@ -244,6 +244,8 @@ function changedLines(
   const inCwd = (name: string) => !path.relative(cwd, path.join(git.root, name)).startsWith("..");
   const outside = change.reverted.filter((name) => !inCwd(name));
   if (outside.length > 0) log(`not tried, outside the current directory: ${outside.join(", ")}`);
+  const helpers = change.helpers.filter(inCwd);
+  if (helpers.length > 0) log(`not tried, taken for test helpers: ${helpers.join(", ")}; --source <pathspec> tries them`);
   const tests = [...change.addedLines.keys()].filter((name) => inCwd(name) && !isE2e(name));
   const files = copy.filesAmong(change.reverted.filter(inCwd));
   return {

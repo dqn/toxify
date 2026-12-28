@@ -120,6 +120,7 @@ async function main(): Promise<number> {
   if (outside.length > 0) log(`not run, outside the current directory: ${outside.join(", ")}`);
   if (e2e.length > 0) log(`not run without --e2e: ${e2e.join(", ")}`);
   if (change.reverted.length === 0) {
+    if (change.helpers.length > 0) log(`taken for test helpers: ${change.helpers.join(", ")}; --source <pathspec> reverts them`);
     finish(`${change.label} changes no source file, so there is nothing to revert`);
     return 0;
   }

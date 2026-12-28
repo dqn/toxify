@@ -132,7 +132,8 @@ Text for people to read is left alone: the message of a thrown error, and a stri
 English phrase. So are strings that name something, such as the module of an `import`.
 
 A change can also stop a test from checking a line it leaves as it is. `--around` tries the other
-lines of the functions the change adds to as well.
+lines of the functions the change adds to as well. The result only counts those and says where they
+are; `--json` has them in full.
 
 After you change a test, try again only what it is for. `--list` shows what there is to try without
 running anything, and `--only` takes an ID from the list or from a result, which stays the same when
@@ -194,8 +195,9 @@ mutation testing tool for your language.
 ## What gets reverted
 
 Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles, package manifests,
-lockfiles, and `tsconfig` and `*.config.*` files. Each run prints both lists to stderr. Correct them
-with `--source <pathspec>` and `--keep <pathspec>`.
+lockfiles, and `tsconfig` and `*.config.*` files. A `mocks` directory with tests of its own is not a
+helper. Each run prints both lists to stderr. Correct them with `--source <pathspec>` and
+`--keep <pathspec>`.
 
 ## Where it runs
 
