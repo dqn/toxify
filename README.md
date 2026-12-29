@@ -37,12 +37,14 @@ karaburi <commit> -- --project unit   # pass arguments to Vitest
 | ✗ | `unproved` | passes without the change |
 | ~ | `type-only` | passes without the change, but has a type error then |
 | = | `ignored` | passes without the change, and a comment says why |
-| ? | `inconclusive` | did not run without the change, such as when the file imports a module the change adds |
+| ? | `inconclusive` | not judged: it did not run without the change, such as when the file imports a module the change adds |
 | ! | `broken` | fails with the change too |
 | - | `skipped` | is skipped with the change |
 
-A `✗` is a question, not always a defect: a test can pin behavior that the change is meant to keep.
-Say so in a comment above the test, and it no longer fails the run. The reason is required.
+A `✗` is a question, not always a defect: a test can pin behavior that the change is meant to keep, and
+in a change with thorough tests most of them do. Only its author can tell the two apart: a test that
+is meant to show the change has to fail without it. Where a `✗` fails a run that has to pass, say why
+in a comment above the test. The reason is required.
 
 ```ts
 // karaburi-ignore: clamping must keep sums that are not negative
@@ -54,6 +56,8 @@ test("adds zero", () => {
 A test that passes at runtime still counts as `✓` when it uses `expectTypeOf`, `assertType`, or
 `@ts-expect-error` and has a type error only without the change. With no such assertion it is `~`:
 the type error can be what the test checks, or only come from calling what the change adds.
+
+A `?` says nothing about the test. Take `karaburi lines` for the files the change adds.
 
 Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services, and
 `karaburi` runs each test twice.
@@ -173,6 +177,7 @@ Each match is one change. `--sub` can be repeated, and `--to` belongs to the one
 is taken as it is, so write a line break as a line break, not as `\n`.
 
 Each line and each change is a run of the command, so name one that runs only the tests that matter.
+One that runs no test at all, such as for a mistake in `-t`, is an error when it is Vitest.
 Vitest runs in two copies at once, or three for a long run of a few test files, and any other command
 in one; `--jobs <n>` changes that.
 
@@ -205,7 +210,8 @@ helper. Each run prints both lists to stderr. Correct them with `--source <paths
 It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
 given a commit. The copy links to the installed packages and to everything else Git ignores, such as
 build output. A link to a package of the same repository points to the copy, so a change to that
-package is reverted too.
+package is reverted too. Files have the times they have in your checkout, so a test or a tool that
+compares them with those of build output finds what it finds there.
 
 ## In a pre-push hook
 
@@ -219,7 +225,13 @@ pre-push:
       run: karaburi
 ```
 
-It does not suit pre-commit, since it judges commits and runs the tests twice.
+It does not suit pre-commit, since it judges commits and runs the tests twice. Tests that pin what a
+change keeps stop a push as well, so where they are common, run it before a review instead, or only
+record what it finds, behind the push:
+
+```yaml
+      run: nohup karaburi --log ~/karaburi.jsonl </dev/null >/dev/null 2>&1 &
+```
 
 To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts,
 the reasons given in comments, and the time it took, and leaves out the messages of failed tests.

@@ -9,7 +9,7 @@ import { KeptVitest, vitestArguments } from "./kept-vitest.ts";
 import { probed } from "./probe.ts";
 import type { Line, Trial } from "./trials.ts";
 import type { Reply, RunRequest } from "./vitest-process.ts";
-import { type Failure, findUp, readFailures, reportingTo, runVitest } from "./vitest.ts";
+import { type Failure, findUp, readRun, reportingTo, runVitest } from "./vitest.ts";
 
 /** The words of a command in a copy, and test files to run with it, relative to the root. */
 export type Command = { words: (copy: Copy) => string[]; tests?: string[] };
@@ -24,7 +24,8 @@ export type RunOptions = {
   isLikelyToPass?: boolean;
   everyFailure?: boolean;
 };
-type Run = { status: number | null; output: string; timedOut: boolean; failed: Failure[] | undefined };
+/** What failed, and how many tests ran, are undefined where the command does not tell. */
+type Run = { status: number | null; output: string; timedOut: boolean; failed: Failure[] | undefined; ran: number | undefined };
 type Report = Reply & { ms: number };
 export type Before = Run & { took: number; kept: boolean };
 /** Which test files reach each trial, or undefined where that cannot be told. */
@@ -35,6 +36,7 @@ export type Shared = {
   runner: Runner;
   /** Where to run, relative to the root of the copy. */
   directory: string;
+  isVitest: boolean;
   /** Whether a Vitest that stays gives the same results as a new one, as far as is known. */
   keeps: boolean;
   /** The files whose changes a Vitest that stays has shown to see, and which nothing but the tests loads. */
@@ -75,7 +77,7 @@ export class Bench {
   }
 
   #write(name: string, text: string): void {
-    this.copy.write(name, text);
+    this.copy.write(name, text, { keepTime: this.#shared.isVitest });
     this.#written.add(name);
   }
 
@@ -95,7 +97,7 @@ export class Bench {
     const kept = await this.#runKept(command, options);
     if (kept && kept !== "timeout" && kept.passed) {
       for (const name in kept.took) this.#shared.passing.add(name);
-      return { status: 0, output: "", timedOut: false, failed: [], took: kept.ms, kept: true };
+      return { status: 0, output: "", timedOut: false, failed: [], ran: kept.ran, took: kept.ms, kept: true };
     }
     const started = Date.now();
     const run = await this.#run(command, options);
@@ -242,8 +244,8 @@ export class Bench {
     const args = workers === undefined ? [] : [`--maxWorkers=${workers}`];
     const report = await runVitest(this.#shared.runner, { root: this.copy.dir, cwd: this.cwd, files: tests, args, ...(timeoutMs && { timeoutMs }) });
     if (!report) return "timeout";
-    const { failed, took } = report;
-    return { passed: failed.size === 0, took: Object.fromEntries(took), failing: [...failed], failed: [], repeats: false, ms: Date.now() - started };
+    const { failed, took, tests: { length: ran } } = report;
+    return { passed: failed.size === 0, took: Object.fromEntries(took), failing: [...failed], failed: [], ran, repeats: false, ms: Date.now() - started };
   }
 
   async #runKept(command: Command, options: RunOptions): Promise<Report | "timeout" | undefined> {
@@ -285,6 +287,7 @@ export class Bench {
     const reporting = reportingTo(report, words);
     const [name, ...args] = (reporting ?? words) as [string, ...string[]];
     const result = await this.#shared.runner.run(name, args, this.cwd, { env: this.#env, ...(timeoutMs && { timeoutMs }) });
-    return { ...result, failed: reporting && readFailures(report, this.copy.dir) };
+    const read = reporting && readRun(report, this.copy.dir);
+    return { ...result, failed: read?.failed, ran: read?.ran };
   }
 }

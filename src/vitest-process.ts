@@ -17,6 +17,8 @@ export type Reply = {
   took: Record<string, number>;
   failing: string[];
   failed: Failure[];
+  /** How many tests were not skipped. */
+  ran: number;
   /** Whether nothing but the test files can have loaded the changed files, which a new Vitest does again. */
   repeats: boolean;
 };
@@ -129,6 +131,7 @@ async function run({ vitest, tests, bail, early }: Started, request: RunRequest)
     took: Object.fromEntries([...ended].map((module) => [module.moduleId, tookOf(module)])),
     failing: failing.map((module) => module.moduleId),
     failed: failuresOf(failing),
+    ran: [...ended].flatMap((module) => [...module.children.allTests()]).filter((test) => /^(passed|failed)$/.test(test.result().state)).length,
     repeats: !hasSetup && !request.changed.some((file) => early.has(file)),
   };
 }

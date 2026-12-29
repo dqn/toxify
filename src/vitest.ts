@@ -27,6 +27,7 @@ type JsonReport = {
     endTime: number;
     assertionResults: {
       fullName: string;
+      ancestorTitles?: string[];
       status: string;
       failureMessages?: string[] | null;
       location?: { line: number } | null;
@@ -41,6 +42,9 @@ export function findUp(from: string, relative: string): string | undefined {
     if (dir === path.dirname(dir)) return undefined;
   }
 }
+
+/** `karaburi` checks the types itself, and only where that matters. */
+export const NO_TYPE_CHECK = "--typecheck.enabled=false";
 
 type Run = { root: string; cwd: string; files: string[]; args: string[] };
 
@@ -59,6 +63,8 @@ export async function runVitest(
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-report-"));
   try {
     const out = path.join(dir, "report.json");
+    // Each test counts, also after a failure where the config would stop.
+    const defaults = ["--bail=0", NO_TYPE_CHECK].filter((flag) => !args.some((arg) => arg.startsWith(/^--\w+/.exec(flag)![0])));
     const { output, timedOut } = await runner.run(
       bin,
       [
@@ -67,6 +73,7 @@ export async function runVitest(
         "--reporter=json",
         `--outputFile=${out}`,
         "--includeTaskLocation",
+        ...defaults,
         ...args,
       ],
       cwd,
@@ -90,19 +97,25 @@ export function reportingTo(out: string, command: string[]): string[] | undefine
   return [...command, ...shown, "--reporter=json", `--outputFile.json=${out}`, "--includeTaskLocation"];
 }
 
-/** What failed in the run that wrote the report. */
-export function readFailures(out: string, root: string): Failure[] | undefined {
+/** What failed in the run that wrote the report, and how many tests ran. */
+export function readRun(out: string, root: string): { failed: Failure[]; ran: number } | undefined {
   if (!fs.existsSync(out)) return undefined;
   const { tests, loadErrors } = parseReport(JSON.parse(fs.readFileSync(out, "utf8")) as JsonReport, root);
-  return inOrder([
+  const failed = inOrder([
     ...[...loadErrors].map(([file, message]) => ({ file, line: 0, name: "", message })),
     ...tests.filter(({ status }) => status === "failed").map(({ file, line, name, message }) => ({ file, line, name, message })),
   ]);
+  return { failed, ran: tests.filter(({ status }) => status === "passed" || status === "failed").length };
 }
 
 /** Test files end in any order. */
 export const inOrder = (failures: Failure[]): Failure[] =>
   failures.toSorted((a, b) => (a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1));
+
+/** Vitest reports its type check of a test file as a suite that is named after the file. */
+const isTypeCheck = ({ name, assertionResults }: JsonReport["testResults"][number]) =>
+  assertionResults.length > 0 &&
+  assertionResults.every(({ ancestorTitles: [title] = [] }) => title && name.split(path.sep).join("/").endsWith(`/${title}`));
 
 function parseReport(report: JsonReport, root: string, files?: Set<string>): Report {
   const tests: TestResult[] = [];
@@ -111,7 +124,9 @@ function parseReport(report: JsonReport, root: string, files?: Set<string>): Rep
   const took = new Map<string, number>();
   const firstLine = (text: string | null | undefined) =>
     ((text ?? "").trim().split("\n")[0] ?? "").replaceAll(root + path.sep, "");
+  const run = new Set(report.testResults.filter((result) => !isTypeCheck(result)).map(({ name }) => name));
   for (const result of report.testResults) {
+    if (isTypeCheck(result) && run.has(result.name)) continue;
     const file = path.relative(root, result.name).split(path.sep).join("/");
     if (files && !files.has(file)) continue;
     took.set(file, result.endTime - result.startTime);

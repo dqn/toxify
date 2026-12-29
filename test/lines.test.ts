@@ -110,6 +110,32 @@ describe.concurrent("karaburi lines", () => {
     expect(verdicts(stdout)).toEqual({ "x.txt:1": "survived" });
   });
 
+  test("cannot tell when the command runs no test", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+    for (const option of [[], ["--fresh"]]) {
+      const none = await repo.run(["lines", ...option, "HEAD", "--", "vitest", "run", "src/add.test.ts", "-t", "subtracts"]);
+      expect(none.stderr).toContain("runs no test");
+      expect(none.status).toBe(2);
+      const one = await repo.run(["lines", ...option, "--whole-lines", "HEAD", "--", "vitest", "run", "src/add.test.ts", "-t", "adds more"]);
+      expect(one.stdout).toContain("2 added line(s) tried: 1 needed");
+    }
+  });
+
+  test("keeps the times of the files for Vitest, and renews them for a command that can go by them", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\ndist\n" });
+    const isNew = `import fs from "node:fs";\ntest("is built", () => {\n  expect(fs.statSync("src/add.ts").mtimeMs, "build first").toBeLessThanOrEqual(fs.statSync("dist/add.js").mtimeMs);\n});\n`;
+    const build = `import fs from "node:fs";\nimport path from "node:path";\nconst [from, to] = ["src/add.ts", path.join(process.env.TMPDIR, "../built.ts")];\nif (!fs.existsSync(to) || fs.statSync(from).mtimeMs > fs.statSync(to).mtimeMs) fs.copyFileSync(from, to);\nprocess.exit((await import(to)).add(1, 2) === 3 ? 0 : 1);\n`;
+    repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS + isNew, "build.mjs": build });
+    repo.write({ "dist/add.js": "built" });
+    const args = ["lines", "--json", "--whole-lines", "--keep", "build.mjs"];
+    const expected = { "src/add.ts:3": "survived", "src/add.ts:5": "killed" };
+    const each = await Promise.all([[], ["--fresh"]].map((option) => repo.run([...args, ...option, "HEAD"])));
+    for (const { stdout } of each) expect(verdicts(stdout)).toMatchObject(expected);
+    const { stdout } = await repo.run([...args, "HEAD", "--", "node", "build.mjs"]);
+    expect(verdicts(stdout)).toMatchObject(expected);
+  });
+
   test("cannot tell when the command fails with every line in place", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED });

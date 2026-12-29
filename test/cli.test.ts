@@ -70,6 +70,59 @@ describe.concurrent("karaburi", () => {
     expect(repo.git("status", "--porcelain")).toBe("");
   });
 
+  test("says once for a file how many of its tests it could not judge", async ({ expect }) => {
+    using repo = new Repo(base);
+    const sub = `import { expect, test } from "vitest";\nimport { sub } from "./sub.ts";\ntest.each([1, 2, 3])("subtracts %i", (n) => {\n  expect(sub(n, n)).toBe(0);\n});\n`;
+    repo.commit({
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
+      "src/sub.ts": "export const sub = (a: number, b: number) => a - b;\n",
+      "src/sub.test.ts": sub,
+    });
+    const { stdout, status } = await repo.run(["HEAD"]);
+    expect(stdout.match(/src\/sub\.test\.ts.*/)?.[0]).toBe("src/sub.test.ts 3 test(s)");
+    expect(stdout.match(/Cannot find module/g)).toHaveLength(1);
+    expect(stdout).toContain("4 added: 1 fail without the change, 0 pass, 3 not judged");
+    expect(stdout).toContain("karaburi lines");
+    expect(status).toBe(0);
+  });
+
+  test("judges each test when the config stops at the first failure", async ({ expect }) => {
+    using repo = new Repo({ ...base, "vitest.config.ts": "export default { test: { bail: 1 } };\n" });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
+    const { stdout, status } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
+    expect(status).toBe(1);
+
+    const chosen = await repo.run(["--json", "HEAD", "--", "--bail=1"]);
+    expect(verdicts(chosen.stdout)).toEqual({ clamps: "proved", "adds zero": "inconclusive" });
+  });
+
+  test("does not take a type check of a test file by Vitest for its tests", async ({ expect }) => {
+    const typecheck = `typecheck: { enabled: true, include: ["src/**/*.test.ts"] }`;
+    const project = `projects: [{ test: { name: "unit", include: ["src/**/*.test.ts"] } }]`;
+    using repo = new Repo({
+      ...base,
+      "tsconfig.json": `{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"skipLibCheck":true}}\n`,
+      "vitest.config.ts": `export default { test: { ${project}, ${typecheck} } };\n`,
+    });
+    const named = `import { describe } from "vitest";\ndescribe("src/add.test.ts", () => {\n${PROVES}});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + named });
+    const { stdout, status } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", "src/add.test.ts clamps": "proved" });
+    expect(status).toBe(0);
+  });
+
+  test("keeps the times of the files, by which a test tells whether build output is new", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\ndist\n" });
+    const checks = `import fs from "node:fs";\n${IMPORTS}test("clamps", () => {\n  expect(fs.statSync("src/add.ts").mtimeMs, "build first").toBeLessThanOrEqual(fs.statSync("dist/add.js").mtimeMs);\n  expect(add(-1, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": checks });
+    repo.write({ "dist/add.js": "built" });
+    const { stdout, status } = await repo.run(["--json", "HEAD"]);
+    expect((JSON.parse(stdout) as Json).tests).toMatchObject([{ verdict: "proved", reason: expect.stringContaining("expected -1 to be") }]);
+    expect(status).toBe(0);
+  });
+
   test("does not count a test that fails with the change too", async ({ expect }) => {
     using repo = new Repo(base);
     const broken = `test("needs a server", () => {\n  expect(add(-1, 0)).toBe(7);\n});\n`;

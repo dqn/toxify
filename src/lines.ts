@@ -11,7 +11,7 @@ import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
 import { readReplacements } from "./replace.ts";
 import { chosen, eachOf, type Line, replacementsIn, runsOf, type Trial, trialsIn } from "./trials.ts";
-import { Attempts, copiesFor } from "./try.ts";
+import { Attempts, copiesFor, runsVitest } from "./try.ts";
 import { linesAround } from "./variants.ts";
 
 export const HELP = `usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
@@ -138,7 +138,7 @@ export async function judgeLines(argv: string[]): Promise<number> {
 
   const runner = new Runner();
   const copies = Copy.several(git, commits?.head, values.list ? 1 : copiesFor(given, jobs));
-  const options = { timeout, budget, jobs, keep: !values.fresh, everyFailure: values.only.length > 0 };
+  const options = { timeout, budget, jobs, isVitest: runsVitest(given), keep: !values.fresh, everyFailure: values.only.length > 0 };
   const attempts = new Attempts(runner, copies, path.relative(git.root, cwd), options);
   try {
     const words = given.length > 0 ? ({ dir }: Copy) => given.map((word) => inCopy(word, git.root, dir)) : undefined;

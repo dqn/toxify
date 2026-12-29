@@ -214,15 +214,21 @@ function applyComments(copy: Copy, judged: Judged[]): void {
 }
 
 function describe(judged: Judged[]): string {
-  const lines = judged.map((test) => {
+  const cause = ({ file, reason }: Judged) => JSON.stringify([file, reason]);
+  const notJudged = Map.groupBy(judged.filter((test) => test.verdict === "inconclusive"), cause);
+  const lines = judged.flatMap((test) => {
+    const alike = test.verdict === "inconclusive" ? notJudged.get(cause(test))! : [test];
+    if (alike[0] !== test) return [];
+    const what = alike.length > 1 ? `${test.file} ${alike.length} test(s)` : `${test.file}:${test.line} ${test.name}`;
     const detail = [EXPLANATIONS[test.verdict], test.reason].filter(Boolean).join(": ");
-    return ` ${MARKS[test.verdict]} ${test.file}:${test.line} ${test.name}${detail && `\n     ${detail}`}`;
+    return [` ${MARKS[test.verdict]} ${what}${detail && `\n     ${detail}`}`];
   });
   const count = (verdict: Verdict) => judged.filter((test) => test.verdict === verdict).length;
   const rest = (["type-only", "ignored", "inconclusive", "broken", "skipped"] as const)
     .filter((verdict) => count(verdict) > 0)
-    .map((verdict) => `, ${count(verdict)} ${verdict}`);
+    .map((verdict) => `, ${count(verdict)} ${verdict === "inconclusive" ? "not judged" : verdict}`);
   lines.push("", `${judged.length} added: ${count("proved")} fail without the change, ${count("unproved")} pass${rest.join("")}`);
+  if (count("inconclusive") > 0) lines.push("Not judged says nothing about a test; karaburi lines tells what it notices.");
   return lines.join("\n");
 }
 

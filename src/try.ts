@@ -8,12 +8,13 @@ import { Queue } from "./queue.ts";
 import { relatedTests, withoutE2e } from "./related.ts";
 import { eachOf, type Line, runsOf, type Trial } from "./trials.ts";
 import { Types } from "./types.ts";
-import { reportingTo } from "./vitest.ts";
+import { NO_TYPE_CHECK, reportingTo } from "./vitest.ts";
 
 export type Options = {
   timeout: number | undefined;
   budget: number | undefined;
   jobs: number | undefined;
+  isVitest: boolean;
   /** Whether Vitest may stay between the runs. */
   keep: boolean;
   /** Whether to run the other tests after one fails. */
@@ -44,9 +45,11 @@ const PASSING_SHARE = 1 / 3;
 /** What each run of Vitest costs besides the tests, in milliseconds. */
 const STARTUP = 1500;
 
+/** Whether a command runs Vitest, as it does when there is none. */
+export const runsVitest = (command: string[]): boolean => command.length === 0 || reportingTo("", command) !== undefined;
+
 /** How many copies the runs of a command, or of the tests it finds without one, are to have. */
-export const copiesFor = (command: string[], jobs: number | undefined): number =>
-  jobs ?? (command.length === 0 || reportingTo("", command) ? VITEST_JOBS : 1);
+export const copiesFor = (command: string[], jobs: number | undefined): number => jobs ?? (runsVitest(command) ? VITEST_JOBS : 1);
 
 /** Tries lines and changes in copies of the checkout, and notes in each trial what happens. */
 export class Attempts {
@@ -65,7 +68,7 @@ export class Attempts {
     this.#runner = runner;
     this.#options = options;
     this.#jobs = copies.length;
-    this.#shared = { runner, directory, keeps: options.keep, sure: new Set(), passing: new Set(), afresh: new Set() };
+    this.#shared = { runner, directory, isVitest: options.isVitest, keeps: options.keep, sure: new Set(), passing: new Set(), afresh: new Set() };
     this.#benches = copies.map(async (copy) => new Bench(await copy, this.#shared));
     for (const bench of this.#benches) bench.catch(() => {});
   }
@@ -119,6 +122,11 @@ export class Attempts {
     if (failure) {
       const end = failure.output.trim().split("\n").slice(-20).join("\n");
       throw new ExitError(`the command fails with every line in place:\n${end}`);
+    }
+    if (!command.tests && before.some(({ ran }) => ran === 0)) {
+      const words = command.words(benches[0]!.copy);
+      const isByName = words.some((word) => /^(-t|--testNamePattern)/.test(word));
+      throw new ExitError(`the command runs no test${isByName ? '; -t takes the names of a test with " > " between them since Vitest 5' : ""}`);
     }
 
     const isKept = before.some(({ kept }) => kept);
@@ -265,7 +273,7 @@ export class Attempts {
 
   #vitest(tests?: string[]): Command {
     const bail = this.#options.everyFailure ? [] : ["--bail=1"];
-    return { words: () => ["vitest", "run", ...bail], ...(tests && { tests }) };
+    return { words: () => ["vitest", "run", NO_TYPE_CHECK, ...bail], ...(tests && { tests }) };
   }
 
   #elapsed = () => Date.now() - this.#started;

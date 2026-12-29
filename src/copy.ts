@@ -9,13 +9,15 @@ const CHECKOUT_WORKERS = Math.min(4, os.availableParallelism());
 /** Entries of node_modules that tools and package managers write to while they run. */
 const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-lock\.json|yarn-)/;
 
+type Times = Map<string, number>;
+
 /** What a script that pnpm writes to node_modules/.bin starts, from the directory of the script. */
 const STARTED = /\$basedir\w*"?\/'?([^"'\n]+)/g;
 
 /**
  * A temporary checkout of one commit, or of the original's files as they are, in a repository of its
  * own that borrows the original's objects. What Git ignores in the original, such as build output, is
- * linked to.
+ * linked to, and files keep their times, so that they are not newer than what was built from them.
  */
 export class Copy {
   readonly dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-")));
@@ -26,6 +28,9 @@ export class Copy {
   /** What Git ignores in the original, and the scripts of pnpm there that were read so far. */
   readonly #ignored: Promise<string[]>;
   readonly #scripts: Map<string, string>;
+  /** When the files that are the same in the original were written there, in seconds. */
+  readonly #timesThere: Promise<Times>;
+  #times: Times = new Map();
 
   static create(original: Git, commit?: string): Promise<Copy> {
     return new Copy(original, commit).#fill();
@@ -54,6 +59,8 @@ export class Copy {
       this.#ignored = known ? known.#ignored : original.wait(ignored).then((names) => names.split("\0").filter(Boolean));
       this.#ignored.catch(() => {});
       this.#scripts = known ? known.#scripts : new Map();
+      this.#timesThere = known ? known.#timesThere : this.#readTimes(commit);
+      this.#timesThere.catch(() => {});
     } catch (error) {
       fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 });
       throw error;
@@ -63,6 +70,8 @@ export class Copy {
   async #fill(): Promise<this> {
     try {
       await this.git.wait(["checkout", "-q", "--detach", this.commit]);
+      this.#times = await this.#timesThere;
+      this.#keepTimes(this.#times.keys());
       this.#linkIgnored(await this.#ignored);
       return this;
     } catch (error) {
@@ -89,6 +98,7 @@ export class Copy {
     for (const name of files) {
       if (!inCommit.has(name)) fs.rmSync(path.join(this.dir, name), { force: true });
     }
+    this.#keepTimes(present);
   }
 
   /** Whether the commit has a regular file of this name. Writing to a link would change its target. */
@@ -108,12 +118,36 @@ export class Copy {
     return fs.readFileSync(path.join(this.dir, name), "utf8");
   }
 
-  write(name: string, text: string): void {
+  /** With `keepTime`, a tool that only builds what is newer than its output does not see the change. */
+  write(name: string, text: string, { keepTime = false } = {}): void {
     fs.writeFileSync(path.join(this.dir, name), text);
+    if (keepTime) this.#keepTimes([name]);
   }
 
   async remove(): Promise<void> {
     await fs.promises.rm(this.dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+
+  /** `commit` is undefined for the original's files as they are. */
+  async #readTimes(commit: string | undefined): Promise<Times> {
+    const differing = commit ? await this.#original.wait(["diff", "--no-renames", "--name-only", "-z", commit]) : "";
+    const others = new Set(differing.split("\0"));
+    const entries = (await this.git.wait(["ls-tree", "-r", "-z", "--full-tree", this.commit])).split("\0");
+    const times: Times = new Map();
+    for (const entry of entries) {
+      const name = entry.slice(entry.indexOf("\t") + 1);
+      if (!entry.startsWith("100") || others.has(name)) continue;
+      const stat = fs.lstatSync(path.join(this.#original.root, name), { throwIfNoEntry: false });
+      if (stat?.isFile()) times.set(name, stat.mtimeMs / 1000);
+    }
+    return times;
+  }
+
+  #keepTimes(names: Iterable<string>): void {
+    for (const name of names) {
+      const time = this.#times.get(name);
+      if (time !== undefined) fs.utimesSync(path.join(this.dir, name), time, time);
+    }
   }
 
   /** Commit the original's files, other than ignored ones, to this repository alone. */
