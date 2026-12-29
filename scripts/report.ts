@@ -2,14 +2,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import type { LogRecord } from "../src/log.ts";
 
-type Followed = { repository: string; branch: string | null; file: string; name: string; reason?: string };
+type Followed = { repository: string; branch: string | null; file: string; name: string };
 type Summary = {
   judged: number;
   /** Passed without the change once, and fails without it now. */
   fixed: Followed[];
   /** Passed without the change once, and is no longer added. */
   dropped: Followed[];
-  ignored: Followed[];
   /** Passed without the change in the last run that judged it. */
   open: (Followed & { pushed: boolean })[];
   time: { runs: number; medianMs: number; maxMs: number; totalMs: number; blocked: number; stopped: number; unclear: number };
@@ -30,13 +29,12 @@ export function report(records: LogRecord[], isPushed: (repository: string, head
     }
   }
 
-  const summary: Omit<Summary, "time"> = { judged: histories.size, fixed: [], dropped: [], ignored: [], open: [] };
+  const summary: Omit<Summary, "time"> = { judged: histories.size, fixed: [], dropped: [], open: [] };
   for (const history of histories.values()) {
     const { record, test } = history.at(-1)!;
     const { repository, branch, directory, head } = record;
     const followed = { repository, branch, file: test.file, name: test.name };
-    if (test.verdict === "ignored") summary.ignored.push({ ...followed, reason: test.reason ?? "" });
-    else if (!history.some((run) => run.test.verdict === "unproved")) continue;
+    if (!history.some((run) => run.test.verdict === "unproved")) continue;
     else if (test.verdict === "proved" || test.verdict === "type-only") summary.fixed.push(followed);
     else if (lastFinished.get(key(repository, branch, directory)) !== record) summary.dropped.push(followed);
     else summary.open.push({ ...followed, pushed: isPushed(repository, head) });
@@ -63,7 +61,7 @@ function isPushed(repository: string, head: string): boolean {
   return Boolean(stdout?.trim());
 }
 
-function describe({ judged, fixed, dropped, ignored, open, time }: Summary): string {
+function describe({ judged, fixed, dropped, open, time }: Summary): string {
   const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
   const list = (title: string, tests: Followed[], note = (_: number) => "") => [
     `${title}: ${tests.length}`,
@@ -72,7 +70,6 @@ function describe({ judged, fixed, dropped, ignored, open, time }: Summary): str
   return [
     `${judged} added test(s) judged`,
     "",
-    ...list("Allowed with karaburi-ignore", ignored, (i) => `\n    ${ignored[i]!.reason}`),
     ...list("Passed without the change, then changed to fail without it", fixed),
     ...list("Passed without the change, then removed or renamed", dropped),
     ...list("Still pass without the change", open, (i) => (open[i]!.pushed ? "  (pushed anyway)" : "")),

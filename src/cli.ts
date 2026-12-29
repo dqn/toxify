@@ -9,7 +9,6 @@ import { Copy } from "./copy.ts";
 import { ExitError, log } from "./errors.ts";
 import { isE2e } from "./files.ts";
 import { forgetHookRepository, Git } from "./git.ts";
-import { ignoreReason } from "./ignore.ts";
 import { appendLog, loggedTests, type LogRecord } from "./log.ts";
 import { type TypeError, typeErrors } from "./typecheck.ts";
 import { type Judged, judge, type Verdict } from "./verdict.ts";
@@ -23,9 +22,6 @@ the ones that pass both times. Without a commit or a range, the change is what H
 merge base with the default branch. Run it in the package that has the tests. It works on a
 temporary copy of the commit, so it neither edits the checkout nor sees uncommitted changes.
 
-A test that is meant to pass without the change can say why in a comment above it:
-  // karaburi-ignore: <reason>
-
 options:
   --source <pathspec>  also revert the changed files it matches (repeatable)
   --keep <pathspec>    do not revert the changed files it matches (repeatable)
@@ -35,7 +31,7 @@ options:
   -h, --help           print this help
 
 exit status:
-  0  no added test passes without the change, other than the ignored ones
+  0  no added test passes without the change
   1  an added test passes without the change
   2  cannot tell: wrong usage, or an added test that fails with the change`;
 
@@ -44,7 +40,6 @@ const MARKS: Record<Verdict, string> = {
   proved: "✓",
   unproved: "✗",
   "type-only": "~",
-  ignored: "=",
   inconclusive: "?",
   broken: "!",
   skipped: "-",
@@ -53,7 +48,6 @@ const EXPLANATIONS: Record<Verdict, string> = {
   proved: "",
   unproved: "passes without the change",
   "type-only": "passes without the change, with a type error",
-  ignored: "ignored",
   inconclusive: "did not run without the change",
   broken: "fails with the change too",
   skipped: "is skipped",
@@ -142,7 +136,7 @@ async function main(): Promise<number> {
     }
     finish(describe(judged), judged);
     if (judged.some((test) => test.verdict === "unproved")) {
-      log("if a test is meant to pass without the change, say why above it: // karaburi-ignore: <reason>");
+      log("a test that is meant to show the change has to fail without it; one that pins what the change keeps can stay as it is");
       return 1;
     }
     return judged.some((test) => test.verdict === "broken") ? 2 : 0;
@@ -178,7 +172,6 @@ async function judgeIn(
     const already = new Set((await typeErrors(runner, copy.dir, passing)).map((error) => JSON.stringify(error)));
     judgeTypes(copy, judged, withChange, typesWithout.filter((error) => !already.has(JSON.stringify(error))));
   }
-  applyComments(copy, judged);
   return judged;
 }
 
@@ -200,19 +193,6 @@ function judgeTypes(copy: Copy, judged: Judged[], report: Report, errors: TypeEr
   }
 }
 
-function applyComments(copy: Copy, judged: Judged[]): void {
-  for (const test of judged) {
-    if (test.verdict !== "unproved" && test.verdict !== "type-only") continue;
-    const reason = ignoreReason(copy.read(test.file), test.line);
-    if (reason) {
-      test.verdict = "ignored";
-      test.reason = reason;
-    } else if (reason === "") {
-      test.reason = "karaburi-ignore needs a reason";
-    }
-  }
-}
-
 function describe(judged: Judged[]): string {
   const cause = ({ file, reason }: Judged) => JSON.stringify([file, reason]);
   const notJudged = Map.groupBy(judged.filter((test) => test.verdict === "inconclusive"), cause);
@@ -224,7 +204,7 @@ function describe(judged: Judged[]): string {
     return [` ${MARKS[test.verdict]} ${what}${detail && `\n     ${detail}`}`];
   });
   const count = (verdict: Verdict) => judged.filter((test) => test.verdict === verdict).length;
-  const rest = (["type-only", "ignored", "inconclusive", "broken", "skipped"] as const)
+  const rest = (["type-only", "inconclusive", "broken", "skipped"] as const)
     .filter((verdict) => count(verdict) > 0)
     .map((verdict) => `, ${count(verdict)} ${verdict === "inconclusive" ? "not judged" : verdict}`);
   lines.push("", `${judged.length} added: ${count("proved")} fail without the change, ${count("unproved")} pass${rest.join("")}`);

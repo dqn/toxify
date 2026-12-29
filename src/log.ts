@@ -14,17 +14,12 @@ export type LogRecord = {
   head: string;
   exit: number;
   ms: number;
-  tests: { file: string; name: string; verdict: Verdict; reason?: string }[];
+  tests: { file: string; name: string; verdict: Verdict }[];
 };
 
 /** Leaves out why a test fails, since the message can hold any value the test uses. */
 export function loggedTests(judged: Judged[]): LogRecord["tests"] {
-  return judged.map(({ file, name, verdict, reason }) => ({
-    file,
-    name,
-    verdict,
-    ...(verdict === "ignored" ? { reason } : {}),
-  }));
+  return judged.map(({ file, name, verdict }) => ({ file, name, verdict }));
 }
 
 export function appendLog(file: string, record: LogRecord): void {

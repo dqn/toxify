@@ -36,22 +36,14 @@ karaburi <commit> -- --project unit   # pass arguments to Vitest
 | ✓ | `proved` | fails without the change |
 | ✗ | `unproved` | passes without the change |
 | ~ | `type-only` | passes without the change, but has a type error then |
-| = | `ignored` | passes without the change, and a comment says why |
 | ? | `inconclusive` | not judged: it did not run without the change, such as when the file imports a module the change adds |
 | ! | `broken` | fails with the change too |
 | - | `skipped` | is skipped with the change |
 
 A `✗` is a question, not always a defect: a test can pin behavior that the change is meant to keep, and
 in a change with thorough tests most of them do. Only its author can tell the two apart: a test that
-is meant to show the change has to fail without it. Where a `✗` fails a run that has to pass, say why
-in a comment above the test. The reason is required.
-
-```ts
-// karaburi-ignore: clamping must keep sums that are not negative
-test("adds zero", () => {
-  expect(add(0, 0)).toBe(0);
-});
-```
+is meant to show the change has to fail without it, and one that pins what the change keeps can stay as
+it is. There is no comment to allow a test, so do not make a run that has to pass out of this.
 
 A test that passes at runtime still counts as `✓` when it uses `expectTypeOf`, `assertType`, or
 `@ts-expect-error` and has a type error only without the change. With no such assertion it is `~`:
@@ -233,10 +225,10 @@ record what it finds, behind the push:
       run: nohup karaburi --log ~/karaburi.jsonl </dev/null >/dev/null 2>&1 &
 ```
 
-To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts,
-the reasons given in comments, and the time it took, and leaves out the messages of failed tests.
-From a checkout of this repository, `node scripts/report.ts <file>` then lists the tests that turned
-out to need a change, the ones allowed by a comment, and the time spent waiting.
+To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts and
+the time it took, and leaves out the messages of failed tests. From a checkout of this repository,
+`node scripts/report.ts <file>` then lists the tests that turned out to need a change, the ones that
+still pass without it, and the time the runs took.
 
 In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `actions/checkout`).
 

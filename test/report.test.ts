@@ -16,8 +16,7 @@ function run(branch: string, tests: Record<string, string>, more: Partial<LogRec
     tests: Object.entries(tests).map(([name, verdict]) => ({
       file: "a.test.ts",
       name,
-      verdict: verdict.split(":")[0] as LogRecord["tests"][number]["verdict"],
-      ...(verdict.includes(":") ? { reason: verdict.split(":")[1] } : {}),
+      verdict: verdict as LogRecord["tests"][number]["verdict"],
     })),
     ...more,
   };
@@ -28,9 +27,9 @@ const never = () => false;
 test("follows each test through the runs of its branch", () => {
   const result = report(
     [
-      run("a", { fixed: "unproved", allowed: "unproved", dropped: "unproved", fine: "proved" }),
-      run("a", { fixed: "proved", allowed: "ignored:keeps order", fine: "proved" }),
-      run("a", { fixed: "proved", allowed: "ignored:keeps order", fine: "proved" }),
+      run("a", { fixed: "unproved", kept: "unproved", dropped: "unproved", fine: "proved" }),
+      run("a", { fixed: "proved", kept: "unproved", fine: "proved" }),
+      run("a", { fixed: "proved", kept: "unproved", fine: "proved" }),
       run("b", { fixed: "unproved" }),
     ],
     never,
@@ -39,9 +38,7 @@ test("follows each test through the runs of its branch", () => {
   expect(result.judged).toBe(5);
   expect(names(result.fixed)).toEqual(["a fixed"]);
   expect(names(result.dropped)).toEqual(["a dropped"]);
-  expect(names(result.ignored)).toEqual(["a allowed"]);
-  expect(result.ignored[0]?.reason).toBe("keeps order");
-  expect(names(result.open)).toEqual(["b fixed"]);
+  expect(names(result.open)).toEqual(["a kept", "b fixed"]);
 });
 
 test("does not call a test dropped for a run elsewhere, or for one that judged nothing", () => {

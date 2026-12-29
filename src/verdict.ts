@@ -4,12 +4,11 @@ import type { Report, TestResult } from "./vitest.ts";
  * - `proved`: fails without the change
  * - `unproved`: passes without the change
  * - `type-only`: passes without the change, but has a type error then
- * - `ignored`: one of the last two, with a comment that says why
  * - `inconclusive`: did not run without the change
  * - `broken`: does not pass with the change either
  * - `skipped`: does not run with the change
  */
-export type Verdict = "proved" | "unproved" | "type-only" | "ignored" | "inconclusive" | "broken" | "skipped";
+export type Verdict = "proved" | "unproved" | "type-only" | "inconclusive" | "broken" | "skipped";
 export type Judged = { file: string; line: number; name: string; verdict: Verdict; reason: string };
 
 const key = (test: TestResult) => JSON.stringify([test.file, test.line, test.name]);

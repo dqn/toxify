@@ -439,37 +439,16 @@ describe.concurrent("karaburi", () => {
     expect(repo.git("status", "--porcelain")).toBe("");
   });
 
-  test("lets a comment with a reason allow a test that passes without the change", async ({ expect }) => {
-    using repo = new Repo(base);
-    const table = `test.each([\n  [1, 1, 2],\n  [-1, 0, 0],\n])("adds %i and %i", (a, b, sum) => {\n  expect(add(a, b)).toBe(sum);\n});\n`;
-    const change = (comment: string) => ({
-      "src/add.ts": CLAMPED,
-      "src/add.test.ts": IMPORTS + OLD_TEST + comment + VACUOUS + comment + table,
-    });
-    repo.commit(change("// Zero stays zero.\n// karaburi-ignore: clamping must keep sums that are not negative\n"));
-    const allowed = await repo.run(["--json", "HEAD"]);
-    expect(verdicts(allowed.stdout)).toEqual({ "adds zero": "ignored", "adds 1 and 1": "ignored", "adds -1 and 0": "proved" });
-    expect(allowed.stdout).toContain('"reason": "clamping must keep sums that are not negative"');
-    expect(allowed.status).toBe(0);
-
-    repo.git("reset", "-q", "--hard", "HEAD^");
-    repo.commit(change("// karaburi-ignore\n"));
-    const bare = await repo.run(["--json", "HEAD"]);
-    expect(verdicts(bare.stdout)).toEqual({ "adds zero": "unproved", "adds 1 and 1": "unproved", "adds -1 and 0": "proved" });
-    expect(bare.stdout).toContain("karaburi-ignore needs a reason");
-    expect(bare.stderr).toContain("// karaburi-ignore: <reason>");
-    expect(bare.status).toBe(1);
-  });
-
   test("appends each run to the log it is given", async ({ expect }) => {
     using repo = new Repo(base);
     const log = path.join(repo.dir, ".git/new/karaburi.jsonl");
     const records = () => fs.readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
     repo.git("checkout", "-q", "-b", "fix");
-    const ignored = `// karaburi-ignore: zero stays zero\n${VACUOUS}`;
-    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + ignored });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
 
-    expect((await repo.run(["--log", log, "HEAD"], "src")).status).toBe(0);
+    const { status, stderr } = await repo.run(["--log", log, "HEAD"], "src");
+    expect(stderr).toContain("one that pins what the change keeps can stay as it is");
+    expect(status).toBe(1);
     expect(records()).toEqual([
       {
         at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
@@ -477,18 +456,18 @@ describe.concurrent("karaburi", () => {
         branch: "fix",
         directory: "src",
         head: repo.git("rev-parse", "HEAD"),
-        exit: 0,
+        exit: 1,
         ms: expect.any(Number),
         tests: [
           { file: "src/add.test.ts", name: "clamps", verdict: "proved" },
-          { file: "src/add.test.ts", name: "adds zero", verdict: "ignored", reason: "zero stays zero" },
+          { file: "src/add.test.ts", name: "adds zero", verdict: "unproved" },
         ],
       },
     ]);
 
     repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": `${IMPORTS}test("lost", () => {\n  expect(add(1, 1)).toBe(3);\n});\n` });
     expect((await repo.run(["--log", log, "HEAD"])).status).toBe(2);
-    expect(records().map((record) => [record.exit, record.directory, record.tests.length])).toEqual([[0, "src", 2], [2, "", 1]]);
+    expect(records().map((record) => [record.exit, record.directory, record.tests.length])).toEqual([[1, "src", 2], [2, "", 1]]);
   });
 
   test("logs a run that is stopped, and keeps its result when the log cannot be written", async ({ expect }) => {
