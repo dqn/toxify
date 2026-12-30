@@ -70,6 +70,8 @@ export class Bench {
 
   constructor(copy: Copy, shared: Shared) {
     this.copy = copy;
+    // Another command can need what it built before to be fast.
+    if (shared.isVitest) copy.record();
     this.cwd = path.join(copy.dir, shared.directory);
     this.#shared = shared;
     const bin = findUp(this.cwd, "node_modules/.bin");
@@ -79,6 +81,11 @@ export class Bench {
   #write(name: string, text: string): void {
     this.copy.write(name, text, { keepTime: this.#shared.isVitest });
     this.#written.add(name);
+  }
+
+  /** Undo what the tests did to the files, so that each run starts with the same ones. */
+  async #restore(): Promise<void> {
+    for (const name of await this.copy.restore()) this.#written.add(name);
   }
 
   async close(): Promise<void> {
@@ -243,9 +250,11 @@ export class Bench {
     const started = Date.now();
     const args = workers === undefined ? [] : [`--maxWorkers=${workers}`];
     const report = await runVitest(this.#shared.runner, { root: this.copy.dir, cwd: this.cwd, files: tests, args, ...(timeoutMs && { timeoutMs }) });
+    const ms = Date.now() - started;
+    await this.#restore();
     if (!report) return "timeout";
     const { failed, took, tests: { length: ran } } = report;
-    return { passed: failed.size === 0, took: Object.fromEntries(took), failing: [...failed], failed: [], ran, repeats: false, ms: Date.now() - started };
+    return { passed: failed.size === 0, took: Object.fromEntries(took), failing: [...failed], failed: [], ran, repeats: false, ms };
   }
 
   async #runKept(command: Command, options: RunOptions): Promise<Report | "timeout" | undefined> {
@@ -255,6 +264,8 @@ export class Bench {
     this.#written.clear();
     const started = Date.now();
     const result = await vitest.run(request, { timeoutMs: options.timeoutMs, cpuMs: this.#cpuLimit(command, options) });
+    const ms = Date.now() - started;
+    await this.#restore();
     if (typeof result === "string") {
       this.#kept = undefined;
       this.#doubtNoticed();
@@ -264,7 +275,7 @@ export class Bench {
     if (result.passed) {
       this.#noticed = this.#noticed.filter(({ tests }) => !tests.every((name) => name in result.took));
     }
-    return { ...result, ms: Date.now() - started };
+    return { ...result, ms };
   }
 
   /** What is far over what the test files compute without a change, which a loop without an end soon is. */
@@ -287,6 +298,7 @@ export class Bench {
     const reporting = reportingTo(report, words);
     const [name, ...args] = (reporting ?? words) as [string, ...string[]];
     const result = await this.#shared.runner.run(name, args, this.cwd, { env: this.#env, ...(timeoutMs && { timeoutMs }) });
+    await this.#restore();
     const read = reporting && readRun(report, this.copy.dir);
     return { ...result, failed: read?.failed, ran: read?.ran };
   }

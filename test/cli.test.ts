@@ -382,6 +382,15 @@ describe.concurrent("karaburi", () => {
     expect([repo.read("out/deep/kept.txt"), repo.read(".env")]).toEqual(["kept", "A=1"]);
   });
 
+  test("runs the tests without the change with the files they had with it", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\nout\n" });
+    repo.write({ "out/kept.txt": "kept" });
+    const once = `import fs from "node:fs";\ntest("runs once", () => {\n  expect(fs.readdirSync("out")).toEqual(["kept.txt"]);\n  fs.writeFileSync("out/new.txt", "");\n  expect(add(0, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + once });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "runs once": "unproved" });
+  });
+
   test("reverts a source file that an ignored directory links to", async ({ expect }) => {
     using repo = new Repo({ ...base, ".gitignore": "node_modules\nout\n" });
     fs.mkdirSync(path.join(repo.dir, "out"));

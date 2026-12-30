@@ -14,6 +14,11 @@ const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-l
 const MOST_ENTRIES = 2000;
 const MOST_BYTES = 200_000_000;
 
+/** What is Git's own, or installed, where tools write what they keep between runs. */
+const LEFT_ALONE = new Set([".git", "node_modules"]);
+
+const DIRECTORY = "directory";
+
 type Times = Map<string, number>;
 
 /** What Git ignores, with what to copy, parents first, unless it is to be linked to. */
@@ -39,6 +44,9 @@ export class Copy {
   /** When the files that are the same in the original were written there, in seconds. */
   readonly #timesThere: Promise<Times>;
   #times: Times = new Map();
+  /** What tells whether a file or a directory has changed since `record`, parents first. */
+  #recorded: Map<string, string> | undefined;
+  readonly #texts = new Map<string, { text: string; keepTime: boolean }>();
 
   static create(original: Git, commit?: string): Promise<Copy> {
     return new Copy(original, commit).#fill();
@@ -94,6 +102,14 @@ export class Copy {
 
   /** Make `files` what they are in `commit`, deleting the ones it does not have. */
   setFiles(commit: string, files: string[]): void {
+    const present = new Set(this.#checkOut(commit, files));
+    for (const name of files) {
+      if (!present.has(name)) fs.rmSync(path.join(this.dir, name), { force: true });
+    }
+  }
+
+  /** Returns those that the commit has. */
+  #checkOut(commit: string, files: string[]): string[] {
     const inCommit = new Set(this.git.names(["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit]));
     const present = files.filter((name) => inCommit.has(name));
     if (present.length > 0) {
@@ -102,10 +118,58 @@ export class Copy {
         present.join("\0"),
       );
     }
-    for (const name of files) {
-      if (!inCommit.has(name)) fs.rmSync(path.join(this.dir, name), { force: true });
-    }
     this.#keepTimes(present);
+    return present;
+  }
+
+  /** Remember the files as they are now, for `restore`. */
+  record(): void {
+    this.#recorded = this.#scan();
+  }
+
+  /**
+   * Undo what others than this did to the files since `record`, which has to be before `setFiles`.
+   * Returns the names of the files and directories.
+   */
+  async restore(): Promise<string[]> {
+    const recorded = this.#recorded;
+    if (!recorded) return [];
+    const found = this.#scan();
+    const changed = [...new Set([...recorded.keys(), ...found.keys()])].filter((name) => recorded.get(name) !== found.get(name));
+    if (changed.length === 0) return [];
+    for (const name of changed) fs.rmSync(path.join(this.dir, name), { recursive: true, force: true, maxRetries: 3 });
+    const lost = new Set(changed.filter((name) => recorded.has(name)));
+    for (const name of lost) if (recorded.get(name) === DIRECTORY && !LEFT_ALONE.has(path.basename(name))) fs.mkdirSync(path.join(this.dir, name));
+    for (const one of await this.#ignored) {
+      if (one.entries) await this.#addEntries(one.entries.filter(({ name }) => lost.has(name)));
+      else if (lost.has(one.name)) await this.#addIgnored([one]);
+    }
+    this.#checkOut(this.commit, [...lost].filter((name) => recorded.get(name) !== DIRECTORY));
+    for (const name of lost) {
+      const own = this.#texts.get(name);
+      if (own) this.write(name, own.text, own);
+      else recorded.set(name, this.#stateOf(name));
+    }
+    return changed;
+  }
+
+  #scan(): Map<string, string> {
+    const found = new Map<string, string>();
+    const directories = [""];
+    for (const directory of directories) {
+      for (const entry of fs.readdirSync(path.join(this.dir, directory), { withFileTypes: true })) {
+        const name = directory ? `${directory}/${entry.name}` : entry.name;
+        found.set(name, entry.isDirectory() ? DIRECTORY : this.#stateOf(name));
+        if (entry.isDirectory() && !LEFT_ALONE.has(entry.name)) directories.push(name);
+      }
+    }
+    return found;
+  }
+
+  #stateOf(name: string): string {
+    const stat = fs.lstatSync(path.join(this.dir, name), { throwIfNoEntry: false });
+    if (stat?.isDirectory()) return DIRECTORY;
+    return stat ? `${stat.ino} ${stat.size} ${stat.ctimeMs}` : "";
   }
 
   /** Whether the commit has a regular file of this name. Writing to a link would change its target. */
@@ -129,6 +193,8 @@ export class Copy {
   write(name: string, text: string, { keepTime = false } = {}): void {
     fs.writeFileSync(path.join(this.dir, name), text);
     if (keepTime) this.#keepTimes([name]);
+    this.#texts.set(name, { text, keepTime });
+    this.#recorded?.set(name, this.#stateOf(name));
   }
 
   async remove(): Promise<void> {
@@ -192,7 +258,7 @@ export class Copy {
 
   async #addEntries(entries: NonNullable<Ignored["entries"]>): Promise<void> {
     const directories = entries.filter(({ stat }) => stat.isDirectory());
-    for (const { name } of directories) fs.mkdirSync(path.join(this.dir, name));
+    for (const { name } of directories) fs.mkdirSync(path.join(this.dir, name), { recursive: true });
     await Promise.all(entries.map(async ({ name, stat }) => {
       const from = path.join(this.#original.root, name);
       const to = path.join(this.dir, name);

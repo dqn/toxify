@@ -136,6 +136,35 @@ describe.concurrent("karaburi lines", () => {
     expect(verdicts(stdout)).toMatchObject(expected);
   });
 
+  test("tries each change with the same files, whatever the tests did to them before", async ({ expect }) => {
+    using repo = new Repo({ ".gitignore": "node_modules\nout\n", "src/target.ts": "", "fixture/a.txt": "a", "fixture/b.txt": "b" });
+    repo.write({ "out/kept.txt": "kept" });
+    const source = `export const target = () => {\n  let name = "bad";\n  name = "ok";\n  return name;\n};\nexport const unused = 1;\n`;
+    const spoils = `import fs from "node:fs";
+import { expect, test } from "vitest";
+import { target } from "./target.ts";
+test("starts with the same files", () => {
+  const names = ["out", "fixture"].flatMap((dir) => fs.readdirSync(dir).map((name) => dir + "/" + name));
+  expect(names.map((name) => [name, fs.readFileSync(name, "utf8")])).toEqual([["out/kept.txt", "kept"], ["fixture/a.txt", "a"], ["fixture/b.txt", "b"]]);
+  expect(fs.existsSync("new")).toBe(false);
+});
+test("is ok", () => {
+  if (target() !== "ok") {
+    fs.mkdirSync("new/deep", { recursive: true });
+    fs.rmSync("out", { recursive: true });
+    fs.writeFileSync("fixture/a.txt", "A");
+    fs.rmSync("fixture/b.txt");
+    fs.writeFileSync("fixture/c.txt", "c");
+  }
+  expect(target()).toBe("ok");
+});
+`;
+    repo.commit({ "src/target.ts": source, "src/target.test.ts": spoils });
+    const args = ["lines", "--json", "--whole-lines", "--jobs", "1", "HEAD", "--", "vitest", "run", "src"];
+    const each = await Promise.all([args, args.toSpliced(1, 0, "--fresh")].map((one) => repo.run(one)));
+    for (const { stdout } of each) expect(verdicts(stdout)).toMatchObject({ "src/target.ts:3": "killed", "src/target.ts:6": "survived" });
+  });
+
   test("cannot tell when the command fails with every line in place", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED });

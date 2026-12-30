@@ -153,6 +153,7 @@ async function judgeIn(
   const vitest = () => runVitest(runner, { root: copy.dir, cwd, files, args });
 
   log(`running ${files.length} test file(s) with ${change.label}`);
+  copy.record();
   const withChange = await vitest();
   if (withChange.loadErrors.size > 0) {
     const lines = [...withChange.loadErrors].map(([file, message]) => `${file} does not load with the change: ${message}`);
@@ -162,6 +163,7 @@ async function judgeIn(
 
   log(`running them without the change to ${change.reverted.join(", ")}`);
   if (change.kept.length > 0) log(`left as they are: ${change.kept.join(", ")}`);
+  await copy.restore();
   copy.setFiles(change.base, change.reverted);
   const judged = judge(change.addedLines, withChange, await vitest());
 

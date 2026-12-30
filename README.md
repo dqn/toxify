@@ -207,6 +207,11 @@ to something of the same repository, such as one of its packages, points to the 
 that is reverted too. Files have the times they have in your checkout, so a test or a tool that
 compares them with those of build output finds what it finds there.
 
+After each run of Vitest, the copy gets back the files it had before: what the tests created is
+deleted, and what they changed or deleted is restored, apart from `node_modules`. So what one run
+leaves does not decide the next. `karaburi lines` does not do this for another command, which can need
+what it built before to be fast, such as `cargo test`: have such a command clean up after its tests.
+
 ## In a pre-push hook
 
 Other jobs can run at the same time. With [Lefthook](https://lefthook.dev):
