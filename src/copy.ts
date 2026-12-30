@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { log } from "./errors.ts";
 import { Git } from "./git.ts";
 
 /** Four take half as long as one, and more do not help. */
@@ -9,15 +10,22 @@ const CHECKOUT_WORKERS = Math.min(4, os.availableParallelism());
 /** Entries of node_modules that tools and package managers write to while they run. */
 const WRITTEN = /^\.(vite|vitest|cache|experimental|pnpm|modules\.yaml|package-lock\.json|yarn-)/;
 
+/** An ignored directory with more than either is linked to: it can hold whole checkouts, or a cache. */
+const MOST_ENTRIES = 2000;
+const MOST_BYTES = 200_000_000;
+
 type Times = Map<string, number>;
+
+/** What Git ignores, with what to copy, parents first, unless it is to be linked to. */
+type Ignored = { name: string; entries?: { name: string; stat: fs.Stats }[] | undefined };
 
 /** What a script that pnpm writes to node_modules/.bin starts, from the directory of the script. */
 const STARTED = /\$basedir\w*"?\/'?([^"'\n]+)/g;
 
 /**
  * A temporary checkout of one commit, or of the original's files as they are, in a repository of its
- * own that borrows the original's objects. What Git ignores in the original, such as build output, is
- * linked to, and files keep their times, so that they are not newer than what was built from them.
+ * own that borrows the original's objects. It has what Git ignores in the original too, such as build
+ * output, and files keep their times, so that they are not newer than what was built from them.
  */
 export class Copy {
   readonly dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-")));
@@ -26,7 +34,7 @@ export class Copy {
   readonly commit: string;
   readonly #original: Git;
   /** What Git ignores in the original, and the scripts of pnpm there that were read so far. */
-  readonly #ignored: Promise<string[]>;
+  readonly #ignored: Promise<Ignored[]>;
   readonly #scripts: Map<string, string>;
   /** When the files that are the same in the original were written there, in seconds. */
   readonly #timesThere: Promise<Times>;
@@ -55,8 +63,7 @@ export class Copy {
       fs.writeFileSync(path.join(gitDir, "objects/info/alternates"), `${alternates.join("\n")}\n`);
       fs.appendFileSync(path.join(gitDir, "config"), `[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n[checkout]\n\tworkers = ${CHECKOUT_WORKERS}\n`);
       this.commit = commit ?? this.#commitOriginal();
-      const ignored = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"];
-      this.#ignored = known ? known.#ignored : original.wait(ignored).then((names) => names.split("\0").filter(Boolean));
+      this.#ignored = known ? known.#ignored : listIgnored(original);
       this.#ignored.catch(() => {});
       this.#scripts = known ? known.#scripts : new Map();
       this.#timesThere = known ? known.#timesThere : this.#readTimes(commit);
@@ -72,7 +79,7 @@ export class Copy {
       await this.git.wait(["checkout", "-q", "--detach", this.commit]);
       this.#times = await this.#timesThere;
       this.#keepTimes(this.#times.keys());
-      this.#linkIgnored(await this.#ignored);
+      await this.#addIgnored(await this.#ignored);
       return this;
     } catch (error) {
       await this.remove();
@@ -172,16 +179,40 @@ export class Copy {
     return this.git.run([...author, "commit-tree", tree, "-p", head, "-m", "The files as they are"]).trim();
   }
 
-  #linkIgnored(ignored: string[]): void {
-    const { root } = this.#original;
-    for (const entry of ignored) {
-      const name = entry.replace(/\/$/, "");
-      const from = path.join(root, name);
+  async #addIgnored(ignored: Ignored[]): Promise<void> {
+    for (const { name, entries } of ignored) {
+      const from = path.join(this.#original.root, name);
       const to = path.join(this.dir, name);
       if (fs.existsSync(to) || !fs.existsSync(path.dirname(to))) continue;
-      if (path.basename(name) === "node_modules" && fs.lstatSync(from).isDirectory()) this.#linkModules(from, to);
+      if (entries) await this.#addEntries(entries);
+      else if (isModules(from)) this.#linkModules(from, to);
       else fs.symlinkSync(from, to);
     }
+  }
+
+  async #addEntries(entries: NonNullable<Ignored["entries"]>): Promise<void> {
+    const directories = entries.filter(({ stat }) => stat.isDirectory());
+    for (const { name } of directories) fs.mkdirSync(path.join(this.dir, name));
+    await Promise.all(entries.map(async ({ name, stat }) => {
+      const from = path.join(this.#original.root, name);
+      const to = path.join(this.dir, name);
+      if (stat.isSymbolicLink()) this.#link(from, to);
+      if (!stat.isFile()) return;
+      try {
+        await fs.promises.copyFile(from, to, fs.constants.COPYFILE_FICLONE);
+        fs.utimesSync(to, stat.mtimeMs / 1000, stat.mtimeMs / 1000);
+      } catch {
+        // It can be gone by now, or not be readable.
+        fs.rmSync(to, { force: true });
+        this.#link(from, to);
+      }
+    }));
+    for (const { name, stat } of directories) fs.utimesSync(path.join(this.dir, name), stat.mtimeMs / 1000, stat.mtimeMs / 1000);
+  }
+
+  /** Link to what `source` is, or to the copy's own when it is in the workspace. */
+  #link(source: string, target: string): void {
+    if (fs.existsSync(source)) fs.symlinkSync(this.#inWorkspace(source) ?? source, target);
   }
 
   /** Link to each package, or to the copy's own when it is a package of the workspace. */
@@ -193,7 +224,7 @@ export class Copy {
       const target = path.join(to, entry.name);
       if (/^(@.*|\.bin)$/.test(entry.name) && entry.isDirectory()) this.#linkModules(source, target);
       else if (path.basename(from) === ".bin" && entry.isFile() && this.#writeScript(source, target)) continue;
-      else if (fs.existsSync(source)) fs.symlinkSync(this.#inWorkspace(source) ?? source, target);
+      else this.#link(source, target);
     }
   }
 
@@ -219,4 +250,43 @@ export class Copy {
     if (segments[0] === ".." || path.isAbsolute(relative) || segments.includes("node_modules")) return undefined;
     return path.join(this.dir, relative);
   }
+}
+
+const isModules = (dir: string) => path.basename(dir) === "node_modules" && fs.lstatSync(dir).isDirectory();
+
+async function listIgnored(original: Git): Promise<Ignored[]> {
+  const names = await original.wait(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]);
+  const ignored: Ignored[] = [];
+  let within: string | undefined;
+  for (const listed of names.split("\0").filter(Boolean)) {
+    if (within && listed.startsWith(within)) continue;
+    if (listed.endsWith("/")) within = listed;
+    const name = listed.replace(/\/$/, "");
+    ignored.push({ name, entries: path.basename(name) === "node_modules" ? undefined : entriesOf(original.root, name) });
+  }
+  const linked = ignored.filter(({ name, entries }) => !entries && path.basename(name) !== "node_modules");
+  if (linked.length > 0) {
+    log(`linked to, not copied, so what a test writes there stays in the checkout: ${linked.map(({ name }) => name).join(", ")}`);
+  }
+  return ignored;
+}
+
+/** Undefined when it is too large to copy, or cannot be read. */
+function entriesOf(root: string, top: string): Ignored["entries"] {
+  const entries: NonNullable<Ignored["entries"]> = [];
+  const names = [top];
+  let bytes = 0;
+  try {
+    for (const name of names) {
+      const stat = fs.lstatSync(path.join(root, name), { throwIfNoEntry: false });
+      if (!stat) continue;
+      entries.push({ name, stat });
+      bytes += stat.size;
+      if (entries.length > MOST_ENTRIES || bytes > MOST_BYTES) return undefined;
+      if (stat.isDirectory()) for (const child of fs.readdirSync(path.join(root, name))) names.push(`${name}/${child}`);
+    }
+  } catch {
+    return undefined;
+  }
+  return entries;
 }

@@ -200,9 +200,11 @@ helper. Each run prints both lists to stderr. Correct them with `--source <paths
 
 `karaburi` checks the commit out into a temporary directory, runs both times there, and deletes it.
 It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
-given a commit. The copy links to the installed packages and to everything else Git ignores, such as
-build output. A link to a package of the same repository points to the copy, so a change to that
-package is reverted too. Files have the times they have in your checkout, so a test or a tool that
+given a commit. The copy links to the installed packages, and has copies of everything else Git
+ignores, such as build output, so what a test writes there is gone with it. An ignored file or
+directory of more than 200 MB or 2,000 entries is linked to instead, and each run names those. A link
+to something of the same repository, such as one of its packages, points to the copy, so a change to
+that is reverted too. Files have the times they have in your checkout, so a test or a tool that
 compares them with those of build output finds what it finds there.
 
 ## In a pre-push hook
@@ -241,7 +243,8 @@ In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `acti
 - `*.test-d.ts` files are not run.
 - Without the change, a test can leave a process running that the change would have stopped.
   `karaburi` stops what a command leaves, except a process started in a group of its own.
-- A test that writes to an ignored directory, such as `dist`, writes to the one in your checkout.
+- A test that writes to `node_modules`, or to an ignored directory that is too large to copy, can
+  write to the one in your checkout.
 - The installed packages are the checkout's, whatever the commit's lockfile says. pnpm does not
   reinstall them when a test or command runs a script.
 - Not tried on Windows.

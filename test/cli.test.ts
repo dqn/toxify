@@ -369,6 +369,41 @@ describe.concurrent("karaburi", () => {
     expect(fs.existsSync(path.join(repo.dir, "node_modules/vitest/package.json"))).toBe(true);
   });
 
+  test("keeps what a test writes to ignored files out of the checkout", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\nout\n.env\n" });
+    repo.write({ "out/deep/kept.txt": "kept", ".env": "A=1" });
+    const writes = `import fs from "node:fs";\ntest("writes", () => {\n  for (const name of ["out/deep/kept.txt", "out/deep/new.txt", ".env"]) fs.writeFileSync(name, "written");\n  expect(add(-1, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + writes });
+    const added = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(added.stdout)).toEqual({ writes: "proved" });
+    const lines = await repo.run(["lines", "HEAD"]);
+    expect(lines.stdout).toContain("1 added line(s) tried: 1 needed");
+    expect(fs.readdirSync(path.join(repo.dir, "out/deep"))).toEqual(["kept.txt"]);
+    expect([repo.read("out/deep/kept.txt"), repo.read(".env")]).toEqual(["kept", "A=1"]);
+  });
+
+  test("reverts a source file that an ignored directory links to", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\nout\n" });
+    fs.mkdirSync(path.join(repo.dir, "out"));
+    fs.symlinkSync("../src/add.ts", path.join(repo.dir, "out/add.ts"));
+    fs.symlinkSync("gone.ts", path.join(repo.dir, "out/broken.ts"));
+    const imports = `import { expect, test } from "vitest";\nimport { add } from "../out/add.ts";\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/out.test.ts": imports + PROVES });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+  });
+
+  test("links to an ignored directory that is too large to copy, and says so", async ({ expect }) => {
+    using repo = new Repo({ ...base, ".gitignore": "node_modules\ncache\nout\n" });
+    repo.write({ "out/a.txt": "a", ...Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`cache/${i}`, ""])) });
+    const writes = `import fs from "node:fs";\ntest("writes", () => {\n  fs.writeFileSync("cache/0", "written");\n  expect(add(-1, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + writes });
+    const { stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ writes: "proved" });
+    expect(stderr).toContain("linked to, not copied, so what a test writes there stays in the checkout: cache\n");
+    expect(repo.read("cache/0")).toBe("written");
+  });
+
   test("reverts a workspace package that node_modules links to", async ({ expect }) => {
     using repo = new Repo({
       "packages/math/package.json": '{"name":"@x/math","type":"module","exports":"./add.ts"}\n',
