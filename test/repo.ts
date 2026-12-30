@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const project = path.resolve(import.meta.dirname, "..");
-const cli = path.join(project, "src/cli.ts");
+const cli = path.join(project, "target/release/karaburi");
 
 export type Result = { status: number | null; stdout: string; stderr: string };
 
@@ -52,7 +52,7 @@ export class Repo {
   }
 
   start(args: string[], cwd = ".", env: Record<string, string> = {}): { child: ChildProcess; result: Promise<Result> } {
-    const child = spawn(process.execPath, [cli, ...args], {
+    const child = spawn(cli, args, {
       cwd: path.join(this.dir, cwd),
       env: { ...process.env, TMPDIR: this.tmp, ...env },
       stdio: ["ignore", "pipe", "pipe"],

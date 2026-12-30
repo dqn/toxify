@@ -1,10 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "vitest";
-import { Runner } from "../src/child.ts";
-import { Copy } from "../src/copy.ts";
-import { Git } from "../src/git.ts";
-import { Types } from "../src/types.ts";
 import { verdicts } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
@@ -31,21 +27,6 @@ export const free = 1;
   "src/c.ts": 'import { free, shape } from "./a.ts";\nexport const area = shape.kind === "square" ? shape.side : 0;\nexport const one: number = free;\n',
 };
 
-const TEXT = FILES["src/a.ts"];
-const CHANGES: [string, string, boolean][] = [
-  ["export const free = 1;", "export const free = 2;", false],
-  ["export const free = 1;", 'export const free = "1";', true],
-  ["  private readonly mark = 1;\n", "\n", true],
-  ["new Box()", "1", true],
-  ["export const wrong: string = 1;", "export const wrong: string = 2;", false],
-  ["export const wrong: string = 1;", "\n", false],
-  ["process.pid", "globalThis.karaburi", false],
-  ["process.pid", '"4"', true],
-  ["side: number", "length: number", true],
-  ["export const free = 1;", "export const free = (1;", true],
-  ["export const free = 1;", "export const free = 3;", false],
-];
-
 /** Has the repository use TypeScript 6, whose tsc adds a line to a file each time it runs. */
 function useTypeScript6(repo: Repo): () => number {
   const log = path.join(repo.tmp, "../tsc-runs");
@@ -59,26 +40,6 @@ function useTypeScript6(repo: Repo): () => number {
 }
 
 describe.concurrent("the type check of changes", () => {
-  for (const [name, isOld] of [["TypeScript 6, which stays", true], ["TypeScript 7, which starts for each", false]] as const) {
-    test(`finds what a change makes wrong (${name})`, async ({ expect }) => {
-      using repo = new Repo(FILES);
-      const ran = isOld ? useTypeScript6(repo) : () => 0;
-      const runner = new Runner();
-      const copy = await Copy.create(new Git(repo.dir));
-      const types = new Types(runner, copy, ["src/a.ts", "src/c.ts"]);
-      try {
-        // What the copy has on the disk does not matter, as a test can run there at the same time.
-        copy.write("src/a.ts", "export {};\n");
-        const found = await Promise.all(CHANGES.map(([from, to]) => types.worsens("src/a.ts", TEXT.replace(from, to))));
-        expect(found).toEqual(CHANGES.map(([, , worse]) => worse));
-        expect(ran()).toBe(0);
-      } finally {
-        await types.close();
-        await copy.remove();
-      }
-    });
-  }
-
   test("runs tsc for each change when the one that stays ends", async ({ expect }) => {
     using repo = new Repo(FILES);
     const ran = useTypeScript6(repo);

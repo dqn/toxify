@@ -1,0 +1,92 @@
+use crate::text::pattern;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FileKind {
+    Source,
+    Test,
+    Support,
+    Other,
+}
+
+pattern! {
+    TEST = r"\.(test|spec)\.[cm]?[jt]sx?$";
+    TYPE_TEST = r"\.(test|spec)-d\.[cm]?tsx?$";
+    SUPPORT_DIR = r"(^|/)_*(tests?|specs?|mocks?|fixtures?|snapshots?|testdata|e2e|tests?[-_](helpers?|utils?|fixtures?|support))_*/";
+    SUPPORT_FILE = r"(^|/)tests?[-_](helpers?|utils?|fixtures?|support)\.[cm]?[jt]sx?$";
+    // Tests in other languages, which Vitest does not run.
+    OTHER_TEST = r"_test\.(go|py|rb)$|_spec\.rb$|(^|/)(test_[^/]*|conftest)\.py$|Tests?\.(java|kt|cs|swift)$";
+    OTHER = r"(?x)
+        (^|/)\.
+        | \.mdx?$
+        | (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?)$
+        | (^|/)tsconfig[^/]*\.json$
+        | \.config\.[cm]?[jt]s$";
+    MOCKS = r"^(?:.*/)?_*mocks?_*/";
+    E2E = r"(^|/)e2e/";
+}
+
+/// The innermost directory of mocks that holds the file, up to its slash.
+pub fn mocks_dir(name: &str) -> Option<&str> {
+    MOCKS.find(name).map(|found| found.as_str())
+}
+
+/// Whether a test may act on real services, going by its directory.
+pub fn is_e2e(name: &str) -> bool {
+    E2E.is_match(name)
+}
+
+/// What a changed file is: only `source` files are reverted, unless an option says otherwise.
+pub fn file_kind(name: &str) -> FileKind {
+    if OTHER.is_match(name) {
+        FileKind::Other
+    } else if TEST.is_match(name) {
+        FileKind::Test
+    } else if [&TYPE_TEST, &OTHER_TEST, &SUPPORT_DIR, &SUPPORT_FILE].iter().any(|pattern| pattern.is_match(name)) {
+        FileKind::Support
+    } else {
+        FileKind::Source
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileKind::{Other, Source, Support, Test};
+    use super::*;
+
+    #[test]
+    fn tells_what_a_changed_file_is() {
+        for (name, kind) in [
+            ("src/a.ts", Source),
+            ("packages/x/src/schema.json", Source),
+            ("src/commands/test.ts", Source),
+            ("src/latest/fixture-loader.ts", Source),
+            ("src/a.test.ts", Test),
+            ("src/a.spec.tsx", Test),
+            ("test/a.test.mjs", Test),
+            ("src/a.test-d.ts", Support),
+            ("test/repo.ts", Support),
+            ("src/test-helpers.ts", Support),
+            ("src/test-helpers/client.ts", Support),
+            ("src/__test_fixtures__/a.ts", Support),
+            ("src/__mocks__/fs.ts", Support),
+            ("src/__snapshots__/a.test.ts.snap", Support),
+            ("pkg/a_test.go", Support),
+            ("pkg/testdata/a.json", Support),
+            ("app/test_a.py", Support),
+            ("app/a_test.py", Support),
+            ("app/conftest.py", Support),
+            ("app/a_spec.rb", Support),
+            ("app/ATest.java", Support),
+            ("app/latest.py", Source),
+            ("app/Latest.java", Source),
+            ("package.json", Other),
+            ("pnpm-lock.yaml", Other),
+            ("vitest.config.ts", Other),
+            ("tsconfig.build.json", Other),
+            ("docs/guide.md", Other),
+            (".github/workflows/ci.yml", Other),
+        ] {
+            assert_eq!(file_kind(name), kind, "{name}");
+        }
+    }
+}

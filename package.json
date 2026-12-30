@@ -1,18 +1,11 @@
 {
-  "name": "karaburi",
+  "name": "karaburi-test",
   "version": "0.0.0",
   "private": true,
-  "description": "Find the tests a change adds that pass without the change",
+  "description": "Tests of karaburi in Vitest, and what they run",
   "type": "module",
-  "bin": {
-    "karaburi": "dist/cli.js"
-  },
-  "files": [
-    "dist"
-  ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "test": "vitest run",
+    "test": "cargo test && vitest run",
     "typecheck": "tsc"
   },
   "devDependencies": {
@@ -20,11 +13,5 @@
     "typescript": "7.1.2",
     "typescript6": "npm:typescript@6.0.3",
     "vitest": "5.1.2"
-  },
-  "engines": {
-    "node": ">=22.18"
-  },
-  "dependencies": {
-    "oxc-parser": "0.163.0"
   }
 }

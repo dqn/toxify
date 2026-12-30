@@ -1,0 +1,69 @@
+mod args;
+mod attempts;
+mod batch;
+mod bench;
+mod build_error;
+mod change;
+mod child;
+mod copy;
+mod describe;
+mod edit;
+mod errors;
+mod files;
+mod git;
+mod kept_vitest;
+mod lines;
+mod log;
+mod paths;
+mod probe;
+mod queue;
+mod regex_cut;
+mod related;
+mod replace;
+mod report;
+mod syntax;
+mod task;
+mod tests_added;
+mod text;
+mod trials;
+mod typecheck;
+mod types;
+mod variants;
+mod verdict;
+mod vitest;
+
+use std::env;
+use std::process::exit;
+
+use signal_hook::low_level::signal_name;
+
+use crate::errors::{Error, Result, log};
+
+fn main() {
+    let given: Vec<String> = env::args_os().skip(1).map(|word| word.to_string_lossy().into_owned()).collect();
+    let (help, status) = match given.first().map(String::as_str) {
+        Some("lines") => (lines::HELP, lines::judge_lines(&given[1..])),
+        Some("report") => (tests_added::HELP, report::print_report(&given[1..])),
+        _ => (tests_added::HELP, tests_added::judge_and_log(&given, |result| status_of(result, tests_added::HELP))),
+    };
+    exit(status_of(&status, help));
+}
+
+/// The exit status of a run, after telling what went wrong.
+fn status_of(result: &Result<i32>, help: &str) -> i32 {
+    match result {
+        Ok(status) => *status,
+        Err(Error::Exit(message)) => {
+            log(message);
+            2
+        }
+        Err(Error::Usage(message)) => {
+            log(format!("{message}\n\n{help}"));
+            2
+        }
+        Err(Error::Interrupted(signal)) => {
+            log(format!("stopped by {}", signal_name(*signal).unwrap_or("a signal")));
+            128 + signal
+        }
+    }
+}

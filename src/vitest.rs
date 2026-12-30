@@ -1,0 +1,195 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
+
+use crate::child::Runner;
+use crate::errors::{Error, Result};
+use crate::paths::{find_up, name_in, text};
+use crate::text::{first_line, pattern, tail};
+
+pub struct TestResult {
+    pub file: String,
+    pub line: usize,
+    pub name: String,
+    pub status: String,
+    pub message: String,
+}
+
+pub struct Report {
+    pub tests: Vec<TestResult>,
+    /// Why each test file that ran no test did not load.
+    pub load_errors: IndexMap<String, String>,
+    /// The test files in which anything failed.
+    pub failed: IndexSet<String>,
+    /// How long each test file took, in milliseconds.
+    pub took: HashMap<String, f64>,
+}
+
+/// A test that failed, or a test file that did not load, which has no line and no name.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Failure {
+    pub file: String,
+    pub line: usize,
+    pub name: String,
+    pub message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonReport {
+    test_results: Vec<JsonFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonFile {
+    name: String,
+    status: String,
+    message: Option<String>,
+    start_time: f64,
+    end_time: f64,
+    assertion_results: Vec<JsonTest>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonTest {
+    full_name: String,
+    #[serde(default)]
+    ancestor_titles: Vec<String>,
+    status: String,
+    failure_messages: Option<Vec<Option<String>>>,
+    location: Option<JsonLocation>,
+}
+
+#[derive(Deserialize)]
+struct JsonLocation {
+    line: usize,
+}
+
+impl JsonFile {
+    /// Vitest reports its type check of a test file as a suite that is named after the file.
+    fn is_type_check(&self) -> bool {
+        let is_named = |test: &JsonTest| {
+            test.ancestor_titles.first().is_some_and(|title| !title.is_empty() && self.name.ends_with(&format!("/{title}")))
+        };
+        !self.assertion_results.is_empty() && self.assertion_results.iter().all(is_named)
+    }
+}
+
+/// `karaburi` checks the types itself, and only where that matters.
+pub const NO_TYPE_CHECK: &str = "--typecheck.enabled=false";
+
+pattern! {
+    VITEST = r"^vitest(\.mjs)?$";
+}
+
+/// Whether a word of a command names Vitest.
+pub fn is_vitest(word: &str) -> bool {
+    word.rsplit('/').next().is_some_and(|name| VITEST.is_match(name))
+}
+
+/// Run test files, given and reported relative to `root`, which is a copy, with the Vitest nearest
+/// `cwd`. None when it runs out of the time it is given.
+pub fn run_vitest(
+    runner: &Runner,
+    root: &Path,
+    cwd: &Path,
+    files: &[String],
+    args: &[String],
+    timeout: Option<Duration>,
+) -> Result<Option<Report>> {
+    let bin = find_up(cwd, "node_modules/.bin/vitest")
+        .ok_or_else(|| Error::exit(format!("no node_modules/.bin/vitest in {} or above it", cwd.display())))?;
+    let out = root.join(".git/karaburi-vitest.json");
+    let _ = fs::remove_file(&out);
+    let mut words = vec!["run".to_owned()];
+    words.extend(files.iter().map(|name| text(&root.join(name))));
+    words.extend(["--reporter=json".to_owned(), format!("--outputFile={}", out.display()), "--includeTaskLocation".to_owned()]);
+    // Each test counts, also after a failure where the config would stop.
+    let defaults = [("--bail", "--bail=0"), ("--typecheck", NO_TYPE_CHECK)];
+    words.extend(defaults.iter().filter(|(option, _)| !args.iter().any(|arg| arg.starts_with(option))).map(|(_, flag)| (*flag).to_owned()));
+    words.extend_from_slice(args);
+    let run = runner.run(bin.as_os_str(), &words, cwd, &Vec::new(), timeout)?;
+    if run.timed_out {
+        return Ok(None);
+    }
+    let Ok(report) = fs::read(&out) else { return Err(Error::exit(format!("Vitest wrote no report:\n{}", tail(&run.output)))) };
+    let files: HashSet<&str> = files.iter().map(String::as_str).collect();
+    parse_report(&report, root, Some(&files)).map(Some)
+}
+
+/// A command that runs Vitest, made to write its report to a file as well, or None for another.
+pub fn reporting_to(out: &str, command: &[String]) -> Option<Vec<String>> {
+    if !command.iter().take(4).any(|word| is_vitest(word)) || command.iter().any(|word| word.starts_with("--outputFile")) {
+        return None;
+    }
+    let shown = (!command.iter().any(|word| word.starts_with("--reporter"))).then(|| "--reporter=default".to_owned());
+    let own = ["--reporter=json".to_owned(), format!("--outputFile.json={out}"), "--includeTaskLocation".to_owned()];
+    Some(command.iter().cloned().chain(shown).chain(own).collect())
+}
+
+/// What failed in the run that wrote the report, and how many tests ran.
+pub fn read_run(out: &Path, root: &Path) -> Result<Option<(Vec<Failure>, usize)>> {
+    let Ok(report) = fs::read(out) else { return Ok(None) };
+    let Report { tests, load_errors, .. } = parse_report(&report, root, None)?;
+    let ran = tests.iter().filter(|test| test.status == "passed" || test.status == "failed").count();
+    let unloaded = load_errors.into_iter().map(|(file, message)| Failure { file, line: 0, name: String::new(), message });
+    let failed = tests.into_iter().filter(|test| test.status == "failed").map(|TestResult { file, line, name, message, .. }| Failure {
+        file,
+        line,
+        name,
+        message,
+    });
+    Ok(Some((in_order(unloaded.chain(failed).collect()), ran)))
+}
+
+/// Test files end in any order.
+pub fn in_order(mut failures: Vec<Failure>) -> Vec<Failure> {
+    failures.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    failures
+}
+
+fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>) -> Result<Report> {
+    let report: JsonReport =
+        serde_json::from_slice(report).map_err(|error| Error::exit(format!("cannot read the report of Vitest: {error}")))?;
+    let mut found = Report { tests: Vec::new(), load_errors: IndexMap::new(), failed: IndexSet::new(), took: HashMap::new() };
+    let root_name = text(root);
+    let run: HashSet<&str> =
+        report.test_results.iter().filter(|result| !result.is_type_check()).map(|result| result.name.as_str()).collect();
+    for result in &report.test_results {
+        if result.is_type_check() && run.contains(result.name.as_str()) {
+            continue;
+        }
+        let file = name_in(root, &result.name);
+        if files.is_some_and(|files| !files.contains(file.as_str())) {
+            continue;
+        }
+        found.took.insert(file.clone(), result.end_time - result.start_time);
+        if result.status == "failed" {
+            found.failed.insert(file.clone());
+            if result.assertion_results.is_empty() {
+                found.load_errors.insert(file.clone(), first_line(result.message.as_deref().unwrap_or_default(), &root_name));
+            }
+        }
+        found.tests.extend(result.assertion_results.iter().map(|test| {
+            let message = test.failure_messages.as_ref().and_then(|messages| messages.first()?.as_deref()).unwrap_or_default();
+            TestResult {
+                file: file.clone(),
+                line: test.location.as_ref().map_or(0, |location| location.line),
+                name: test.full_name.clone(),
+                status: test.status.clone(),
+                message: first_line(message, &root_name),
+            }
+        }));
+    }
+    Ok(found)
+}
+
+/// How many workers Vitest starts by default.
+pub static WORKERS: LazyLock<usize> = LazyLock::new(|| std::thread::available_parallelism().map_or(1, |cores| cores.get() - 1).max(1));

@@ -1,0 +1,162 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::thread::available_parallelism;
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::Program;
+use oxc_parser::{ParseOptions, Parser, ParserReturn};
+use oxc_span::SourceType;
+
+use crate::edit::Edit;
+use crate::paths::{normalize, text as path_text};
+use crate::task::spread;
+use crate::text::{pattern, trim};
+
+/// Numbers of lines, counted from 1.
+pub type Lines = BTreeSet<usize>;
+
+pattern! {
+    HASH = r"\.(sh|bash|zsh|ya?ml|toml|py|rb|tf)$|(^|/)(Dockerfile|Makefile)$";
+    SLASH = r"\.([cm]?[jt]sx?|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs)$";
+    PARSED = r"\.[cm]?[jt]sx?$";
+    EXTENSION = r"\.[cm]?[jt]sx?$";
+    PACKAGE_ROOT = r"^[#@~]/";
+}
+
+/// The numbers of the lines that hold nothing but blanks or a comment.
+pub fn empty_lines(file: &str, lines: &[&str]) -> Lines {
+    let (hash, slash) = (HASH.is_match(file), SLASH.is_match(file));
+    let mut empty = Lines::new();
+    let mut in_block = false;
+    for (index, raw) in lines.iter().enumerate() {
+        let line = trim(raw);
+        let is_empty = if line.is_empty() || (hash && line.starts_with('#') && !line.starts_with("#!")) {
+            true
+        } else if !slash {
+            false
+        } else if !in_block && line.starts_with("//") {
+            true
+        } else if in_block || line.starts_with("/*") {
+            let from = if in_block { 0 } else { 2 };
+            let end = line[from..].find("*/").map(|at| from + at + 2);
+            in_block = end.is_none();
+            end.is_none_or(|end| end == line.len())
+        } else {
+            false
+        };
+        if is_empty {
+            empty.insert(index + 1);
+        }
+    }
+    empty
+}
+
+/// The offset each line starts at.
+pub fn line_starts(text: &str) -> Vec<usize> {
+    [0].into_iter().chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect()
+}
+
+/// The number of the line an offset is on.
+pub fn line_at(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|start| *start <= offset)
+}
+
+fn read<'a>(allocator: &'a Allocator, file: &str, text: &'a str) -> ParserReturn<'a> {
+    let name = Path::new(file).file_name().unwrap_or_default();
+    let options = ParseOptions { enable_ident_hashes: false, ..ParseOptions::default() };
+    Parser::new(allocator, text, SourceType::from_path(name).unwrap_or_default()).with_options(options).parse()
+}
+
+/// The syntax tree of a JavaScript or TypeScript file, or None when it does not parse.
+pub fn parse<'a>(allocator: &'a Allocator, file: &str, text: &'a str) -> Option<Program<'a>> {
+    let read = read(allocator, file, text);
+    read.diagnostics.is_empty().then_some(read.program)
+}
+
+pub fn is_parsed(file: &str) -> bool {
+    PARSED.is_match(file)
+}
+
+/// Whether the file parses, or None for a language there is no parser for.
+pub fn parses(file: &str, text: &str) -> Option<bool> {
+    is_parsed(file).then(|| parse(&Allocator::default(), file, text).is_some())
+}
+
+/// How much text is worth another thread to parse it.
+const WORTH_A_THREAD: usize = 200_000;
+
+/// Whether the file, which has a parser, still parses with each edit by itself.
+pub fn parses_with(file: &str, text: &str, edits: &[&Edit]) -> Vec<bool> {
+    let workers = (edits.len() * text.len() / WORTH_A_THREAD).clamp(1, available_parallelism().map_or(1, |cores| cores.get()));
+    spread(edits, workers, Allocator::default, |allocator, edit| {
+        allocator.reset();
+        parse(allocator, file, &edit.apply(text)).is_some()
+    })
+}
+
+/// Whether a JavaScript or TypeScript file imports another, going by the names it imports from.
+pub fn imports(from: &str, text: &str, file: &str) -> bool {
+    if !is_parsed(from) {
+        return false;
+    }
+    let bare = |name: &str| {
+        let name = EXTENSION.replace(name, "");
+        name.strip_suffix("/index").unwrap_or(&name).to_owned()
+    };
+    let directory = Path::new(from).parent().unwrap_or(Path::new(""));
+    let allocator = Allocator::default();
+    read(&allocator, from, text).module_record.requested_modules.keys().any(|name| {
+        let name = name.as_str();
+        if name.starts_with('.') {
+            bare(&path_text(&normalize(&directory.join(name)))) == bare(file)
+        } else {
+            PACKAGE_ROOT.is_match(name) && bare(file).ends_with(&bare(&name[1..]))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty(file: &str, text: &str) -> Vec<usize> {
+        empty_lines(file, &text.split('\n').collect::<Vec<_>>()).into_iter().collect()
+    }
+
+    #[test]
+    fn finds_the_lines_that_hold_only_a_comment_or_blanks() {
+        let code = "a(); // one\n// two\n/* three */\n/* four */ b();\n/**\n * six\n */\n  * nine;\n";
+        assert_eq!(empty("a.ts", code), [2, 3, 5, 6, 7, 9]);
+        assert_eq!(empty("a.sh", "#!/bin/sh\n# two\necho '#'\n"), [2, 4]);
+        assert_eq!(empty("a.txt", "# one\n// two\n"), [3]);
+    }
+
+    #[test]
+    fn tells_broken_syntax_from_syntax_it_does_not_know() {
+        for (file, text, expected) in [
+            ("a.ts", "const a: number = 1;", Some(true)),
+            ("a.ts", "enum A { B }", Some(true)),
+            ("a.ts", "const a = {", Some(false)),
+            ("a.tsx", "const a = <p>{b}</p>;", Some(true)),
+            ("a.tsx", "const a = {", Some(false)),
+            ("a.yml", "a: [", None),
+        ] {
+            assert_eq!(parses(file, text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn tells_which_file_an_import_names() {
+        for (code, file, expected) in [
+            ("import { a } from \"./b.ts\";", "src/b.ts", true),
+            ("import type { A } from \"../src/b\";", "src/b.ts", true),
+            ("export * from \"./b/index.js\";", "src/b/index.ts", true),
+            ("import a from \"@/b\";", "src/b.ts", true),
+            ("import a from \"b\";", "src/b.ts", false),
+            ("const a = import(\"./b.ts\");", "src/b.ts", false),
+        ] {
+            assert_eq!(imports("src/a.ts", code, file), expected, "{code}");
+        }
+        assert!(!imports("src/a.py", "import \"./b.ts\";", "src/b.ts"));
+    }
+}

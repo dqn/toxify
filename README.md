@@ -8,11 +8,12 @@ A test written along with a fix can pass for the wrong reason: it never reaches 
 asserts something that was already true. `karaburi` runs the added tests twice, with the change and
 with its source files reverted, and lists the ones that pass both times.
 
-This is a prototype. It supports Vitest only and is not published to npm.
+This is a prototype. It supports Vitest only and is not published. From a checkout of this repository,
+`cargo install --path .` installs it.
 
 ## Usage
 
-Run it in the package that has the tests, with the change committed. It needs Git and the
+Run it in the package that has the tests, with the change committed. It needs Git, Node, and the
 Vitest installed there.
 
 ```sh
@@ -154,8 +155,8 @@ karaburi lines --json src/add.ts:1-9 > before.json
 karaburi lines --again before.json src/add.ts:1-9
 ```
 
-To try changes of your own instead, in any language, give a regular expression, and what to put in
-place of its matches:
+To try changes of your own instead, in any language, give a regular expression, as JavaScript has them,
+and what to put in place of its matches:
 
 ```sh
 karaburi lines ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
@@ -233,9 +234,9 @@ record what it finds, behind the push:
 ```
 
 To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts and
-the time it took, and leaves out the messages of failed tests. From a checkout of this repository,
-`node scripts/report.ts <file>` then lists the tests that turned out to need a change, the ones that
-still pass without it, and the time the runs took.
+the time it took, and leaves out the messages of failed tests. `karaburi report <file>` then lists the
+tests that turned out to need a change, the ones that still pass without it, and the time the runs
+took.
 
 In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `actions/checkout`).
 
@@ -253,3 +254,9 @@ In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `acti
 - The installed packages are the checkout's, whatever the commit's lockfile says. pnpm does not
   reinstall them when a test or command runs a script.
 - Not tried on Windows.
+
+## Development
+
+`cargo test` runs the unit tests, and `pnpm test` those and the ones in `test`, which run the program on
+small repositories. The two `.mjs` files in `src` are part of the program: it has Node run them, to keep
+Vitest and TypeScript running.

@@ -1,0 +1,83 @@
+use std::env;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use crate::child::spawn;
+use crate::errors::{Error, Result};
+
+#[derive(Clone)]
+pub struct Git {
+    /// Where its commands run: the root of a work tree.
+    pub root: PathBuf,
+    env: Vec<(&'static str, String)>,
+}
+
+impl Git {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self::with_env(root, Vec::new())
+    }
+
+    pub fn with_env(root: impl Into<PathBuf>, env: Vec<(&'static str, String)>) -> Self {
+        Self { root: root.into(), env }
+    }
+
+    pub fn containing(directory: &Path) -> Result<Self> {
+        Ok(Self::new(Self::new(directory).run(&["rev-parse", "--show-toplevel"])?.trim_end_matches('\n')))
+    }
+
+    fn output(&self, args: &[&str], input: Option<&str>) -> Result<Output> {
+        let mut command = Command::new("git");
+        command.args(args).current_dir(&self.root).envs(self.env.iter().map(|(name, value)| (name, value)));
+        command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn(&mut command).map_err(|error| Error::exit(format!("git {} failed: {error}", args[0])))?;
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            // One that fails closes its input, and tells why by its status.
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        Ok(child.wait_with_output()?)
+    }
+
+    pub fn attempt(&self, args: &[&str]) -> Option<String> {
+        let output = self.output(args, None).ok()?;
+        output.status.success().then(|| text(&output.stdout))
+    }
+
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_on(args, None)
+    }
+
+    pub fn run_on(&self, args: &[&str], input: Option<&str>) -> Result<String> {
+        let output = self.output(args, input)?;
+        if !output.status.success() {
+            return Err(Error::exit(format!("git {} failed: {}", args[0], text(&output.stderr).trim())));
+        }
+        Ok(text(&output.stdout))
+    }
+
+    /// The names a command prints with `-z`.
+    pub fn names(&self, args: &[&str]) -> Result<Vec<String>> {
+        Ok(names(&self.run(args)?))
+    }
+}
+
+pub fn names(output: &str) -> Vec<String> {
+    output.split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Forget the repository Git names to the hooks it runs, which every Git command would act on. It has
+/// to be called while this process has one thread.
+pub fn forget_hook_repository() {
+    if !env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("GIT_")) {
+        return;
+    }
+    let output = Command::new("git").args(["rev-parse", "--local-env-vars"]).output();
+    for name in output.map(|output| text(&output.stdout)).unwrap_or_default().lines() {
+        // SAFETY: no other thread reads the environment.
+        unsafe { env::remove_var(name) };
+    }
+}
