@@ -181,10 +181,15 @@ async function list({ vitest }, request) {
   return { names: tests.map((test) => ({ file: test.module.moduleId, name: test.fullName })) };
 }
 
-async function related({ vitest }, files) {
-  vitest.config.related = files;
+/** Those of a part of the test files that import any of the files. */
+async function related({ vitest }, { related, part: [index, count] }) {
+  // Another process can find the test files in another order.
+  const all = count > 1 ? [...new Set((await vitest.globTestSpecifications()).map((test) => test.moduleId))].sort() : [];
+  const own = all.filter((_, at) => at % count === index);
+  if (own.length === 0 && count > 1) return [];
+  vitest.config.related = related;
   try {
-    return (await vitest.getRelevantTestSpecifications()).map((test) => test.moduleId);
+    return (await vitest.getRelevantTestSpecifications(own)).map((test) => test.moduleId);
   } finally {
     vitest.config.related = undefined;
   }
@@ -201,7 +206,7 @@ async function answer(request) {
   const vitest = await started;
   if (request === "close") await vitest?.vitest.close();
   if (request === "close" || !vitest) return undefined;
-  if ("related" in request) return related(vitest, request.related);
+  if ("related" in request) return related(vitest, request);
   return "list" in request ? list(vitest, request) : run(vitest, request);
 }
 

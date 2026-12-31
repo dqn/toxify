@@ -26,10 +26,12 @@ pub struct RunRequest {
     pub every_failure: bool,
 }
 
-/// Asks for the test files that import any of the files.
+/// Asks for the test files that import any of the files, among one part of all test files.
 #[derive(Serialize)]
 struct RelatedRequest {
     related: Vec<String>,
+    /// Which part, and how many there are.
+    part: (usize, usize),
 }
 
 /// Asks for the names of the tests in the files.
@@ -150,9 +152,10 @@ impl KeptVitest {
         }))
     }
 
-    /// The test files that import any of the files, themselves or through others.
-    pub fn related(&self, files: &[String]) -> Result<Option<Vec<String>>> {
-        let request = RelatedRequest { related: self.absolute(files) };
+    /// The test files that import any of the files, themselves or through others, among those of a part,
+    /// which is given by its index and how many parts there are.
+    pub fn related(&self, files: &[String], part: (usize, usize)) -> Result<Option<Vec<String>>> {
+        let request = RelatedRequest { related: self.absolute(files), part };
         Ok(match self.process.ask::<Vec<String>>(&request, Limits::default())? {
             Answer::Reply(names) => Some(self.relative(&names)),
             _ => None,

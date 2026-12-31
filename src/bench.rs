@@ -271,10 +271,10 @@ impl Bench {
         Ok(None)
     }
 
-    /// The test files that import any of the files, or None when this Vitest cannot tell.
-    pub fn related(&self, command: &Command, files: &[String], options: &RunOptions) -> Result<Option<Vec<String>>> {
+    /// The test files of a part that import any of the files, or None when this Vitest cannot tell.
+    pub fn related(&self, command: &Command, files: &[String], part: (usize, usize), options: &RunOptions) -> Result<Option<Vec<String>>> {
         let mut state = self.state.lock().unwrap();
-        self.open(&mut state, command, options)?.map_or(Ok(None), |vitest| vitest.related(files))
+        self.open(&mut state, command, options)?.map_or(Ok(None), |vitest| vitest.related(files, part))
     }
 
     /// Run the command without a change, apart from calls in the files of the trials that note which

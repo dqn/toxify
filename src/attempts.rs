@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -360,11 +360,13 @@ impl Attempts {
 
     /// The test files that import any of the files, or None when this Vitest cannot tell.
     fn importing(&self, files: &[String]) -> Result<Option<Vec<String>>> {
-        let first = self.first()?;
-        match first.related(&self.vitest(None), files, &self.share())? {
-            Some(known) => Ok(Some(known)),
-            None => related_tests(&self.shared.runner, &first.copy, &first.cwd, files),
-        }
+        let benches = self.open(self.jobs())?;
+        let parts: Vec<_> = benches.iter().enumerate().collect();
+        let found = at_once(&parts, |(index, bench)| bench.related(&self.vitest(None), files, (*index, benches.len()), &self.share()))?;
+        let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() else {
+            return related_tests(&self.shared.runner, &benches[0].copy, &benches[0].cwd, files);
+        };
+        Ok(Some(found.concat().into_iter().collect::<BTreeSet<_>>().into_iter().collect()))
     }
 
     /// Find which of the tests reach each trial, in a run that notes it.

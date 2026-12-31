@@ -51,6 +51,15 @@ describe.concurrent("karaburi lines without a command", () => {
     expect(text.stdout).toMatch(/^ ✗ src\/half\.ts:5 .*\n     with `1` replaced by `2` \[\w+\] \(no test runs it\)\n/);
   });
 
+  test("finds each test that imports the file, whichever copy looks for it", async ({ expect }) => {
+    const all = Array.from({ length: 16 }, (_, at) => at + 1);
+    const testOfOne = (at: number) => [`src/${"abcd"[at % 4]}/${at}/one.test.ts`, `import { expect, test } from "vitest";\nimport { n${at} } from "../../many.ts";\ntest("is", () => {\n  expect(n${at}).toBe(${at});\n});\n`];
+    const many = all.map((at) => `export const n${at} = ${at};\n`).join("");
+    using repo = new Repo({ "src/many.ts": many, ...Object.fromEntries(all.map(testOfOne)) });
+    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "--jobs", "2", "src/many.ts:1-16"]);
+    expect(verdicts(stdout)).toEqual(Object.fromEntries(all.map((at) => [`src/many.ts:${at}`, "killed"])));
+  });
+
   test("says so when it cannot pick the tests", async ({ expect }) => {
     using repo = new Repo({ "a.go": "package a\n\nvar x = 1\n" });
     const { stderr, status } = await repo.run(["lines", "a.go:3"]);
