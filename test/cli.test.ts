@@ -14,7 +14,13 @@ const CLAMPED = "export const add = (a: number, b: number) => Math.max(0, a + b)
 const PROVES = `test("clamps", () => {\n  expect(add(-1, 0)).toBe(0);\n});\n`;
 const VACUOUS = `test("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n`;
 
-type Json = { tests: { file: string; line: number; name: string; verdict: string; reason: string }[] };
+/** A test for each row of a table that no test declares. */
+const looped = (rows: string) =>
+  `const rows = [\n  [1, 2, 3],\n${rows}];\nfor (const [a, b, sum] of rows) {\n  test(\`\${a} and \${b}\`, () => {\n    expect(add(a, b)).toBe(sum);\n  });\n}\n`;
+const each = (rows: string) =>
+  `test.each([\n  [1, 2, 3],\n${rows}])("%i and %i", (a, b, sum) => {\n  expect(add(a, b)).toBe(sum);\n});\n`;
+
+type Json = { tests: { file: string; line: number; name: string; added: boolean; verdict: string; reason: string }[] };
 const verdicts = (stdout: string) =>
   Object.fromEntries((JSON.parse(stdout) as Json).tests.map((t) => [t.name, t.verdict]));
 
@@ -55,6 +61,58 @@ describe.concurrent("karaburi", () => {
     const json = await repo.run(["--json", "HEAD"]);
     expect(verdicts(json.stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
     expect(json.status).toBe(1);
+  });
+
+  test("judges each row that the change adds to a table", async ({ expect }) => {
+    for (const table of [looped, each]) {
+      using repo = new Repo({ ...base, "src/add.test.ts": IMPORTS + table("") });
+      repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + table("  [-1, 0, 0],\n  [0, 0, 0],\n") });
+      const json = await repo.run(["--json", "HEAD"]);
+      expect(verdicts(json.stdout)).toEqual({ "-1 and 0": "proved", "0 and 0": "unproved" });
+      expect(json.status).toBe(1);
+      const text = await repo.run(["HEAD"]);
+      expect(text.stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
+    }
+  });
+
+  test("judges a test that the change edits, and passes when it proves nothing", async ({ expect }) => {
+    using repo = new Repo(base);
+    const edited = (more: string) => IMPORTS + OLD_TEST.replace("});", `  ${more}\n});`) + VACUOUS.replace("adds zero", "is old");
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS.replace("adds zero", "is old") });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": edited("expect(add(-1, 0)).toBe(0);") });
+    const proved = await repo.run(["--json", "HEAD"]);
+    expect((JSON.parse(proved.stdout) as Json).tests).toMatchObject([{ name: "adds", added: false, verdict: "proved" }]);
+    expect(proved.status).toBe(0);
+
+    repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": edited("expect(add(0, 0)).toBe(0);") });
+    const unproved = await repo.run(["HEAD"]);
+    expect(unproved.stdout).toBe(" ✗ src/add.test.ts:3 adds (edited)\n     passes without the change\n\n1 edited: 0 fail without the change, 1 pass\n");
+    expect(unproved.status).toBe(0);
+  });
+
+  test("counts a test that fails without the change for what it reads from its file", async ({ expect }) => {
+    const reads = (rows: string) => `${IMPORTS}const rows = [[1, 2, 3]${rows}];\ntest("adds each", () => {\n  for (const [a, b, sum] of rows) expect(add(a, b)).toBe(sum);\n});\n`;
+    using repo = new Repo({ ...base, "src/add.test.ts": reads("") });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": reads(", [-1, 0, 0]") });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect((JSON.parse(stdout) as Json).tests).toMatchObject([{ name: "adds each", added: false, verdict: "proved" }]);
+
+    repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": reads(", [0, 0, 0]") });
+    const none = await repo.run(["HEAD"]);
+    expect(none.stdout).toBe("HEAD has no added test here, and no test of src/add.test.ts fails without the change\n");
+    expect(none.status).toBe(0);
+  });
+
+  test("is inconclusive when a test fails only sometimes without the change", async ({ expect }) => {
+    using repo = new Repo(base);
+    const runs = JSON.stringify(path.join(repo.dir, ".git/runs"));
+    const second = `import fs from "node:fs";\ntest("fails in the second run", () => {\n  fs.appendFileSync(${runs}, "x");\n  expect(fs.statSync(${runs}).size).not.toBe(2);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + second });
+    const { stdout, status } = await repo.run(["HEAD"]);
+    expect(stdout).toContain(" ✓ src/add.test.ts:6 clamps\n");
+    expect(stdout).toContain(" ? src/add.test.ts:10 fails in the second run\n     fails only sometimes without the change\n");
+    expect(stdout).toContain("2 added: 1 fail without the change, 0 pass, 1 not judged\n");
+    expect(status).toBe(0);
   });
 
   test("is inconclusive when the test file does not load without the change", async ({ expect }) => {
@@ -133,8 +191,11 @@ describe.concurrent("karaburi", () => {
   });
 
   test("counts a type assertion as proof, and sets apart a test with any other type error", async ({ expect }) => {
+    // Which rows are new is found out before the types are checked.
+    const table = looped("  [2, 2, 4],\n");
     using repo = new Repo({
       ...base,
+      "src/add.test.ts": IMPORTS + OLD_TEST + table,
       "tsconfig.json": JSON.stringify({
         compilerOptions: {
           target: "es2023", module: "nodenext", strict: true, skipLibCheck: true, noEmit: true,
@@ -146,7 +207,7 @@ describe.concurrent("karaburi", () => {
     repo.commit({
       "src/add.ts": "export const add = (a: number, b: number, _c?: string) => a + b;\n",
       "src/add.test.ts":
-        IMPORTS + OLD_TEST +
+        IMPORTS + OLD_TEST + table +
         `test("takes a label", () => {\n  expectTypeOf(add).parameter(2).toEqualTypeOf<string | undefined>();\n});\n` +
         `test("ignores the label", () => {\n  expect(add(1, 2, "x")).toBe(3);\n});\n`,
     });
@@ -321,6 +382,20 @@ describe.concurrent("karaburi", () => {
     expect(verdicts(both.stdout)).toEqual({ "clamps in a": "proved" });
     const b = await repo.run(["--json", "HEAD", "--", "--project", "b"]);
     expect(verdicts(b.stdout)).toEqual({ "clamps in a": "unproved" });
+  });
+
+  test("tells GitHub where the tests are that pass without the change", async ({ expect }) => {
+    using repo = new Repo(base);
+    const named = VACUOUS.replace("adds zero", "adds 100%, zero");
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + named });
+    const { stdout, status } = await repo.run(["--github", "HEAD"]);
+    expect(stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.test.ts,line=9,title=karaburi::adds 100%25, zero passes without the change"]);
+    expect(stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
+    expect(status).toBe(1);
+
+    const both = await repo.run(["--github", "--json", "HEAD"]);
+    expect(both.stderr).toContain("--github goes without --json");
+    expect(both.status).toBe(2);
   });
 
   test("explains wrong arguments", async ({ expect }) => {

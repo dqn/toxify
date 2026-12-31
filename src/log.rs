@@ -37,10 +37,11 @@ fn known<'de, D: Deserializer<'de>>(verdict: D) -> Result<Option<Verdict>, D::Er
     Ok(serde_json::from_value(Value::deserialize(verdict)?).ok())
 }
 
-/// Leaves out why a test fails, since the message can hold any value the test uses.
+/// The added tests. Leaves out why a test fails, since the message can hold any value the test uses.
 pub fn logged_tests(judged: &[Judged]) -> Vec<LoggedTest> {
     judged
         .iter()
+        .filter(|test| test.added)
         .map(|Judged { file, name, verdict, .. }| LoggedTest { file: file.clone(), name: name.clone(), verdict: Some(*verdict) })
         .collect()
 }

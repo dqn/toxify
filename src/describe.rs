@@ -1,3 +1,4 @@
+use crate::github::notice;
 use crate::replace::consecutive;
 use crate::text::{group_by, is_space};
 use crate::trials::{Change, Line, Outcome, Trial, Tried, Verdict};
@@ -29,6 +30,17 @@ pub fn describe(lines: &[Tried], chosen: bool, called: &Called) -> String {
     shown.extend(sum(&whole, called.whole, "needed", "not needed for the command to pass"));
     shown.extend(sum(&changed, called.changed, "noticed", "not noticed"));
     shown.join("\n") + "\n"
+}
+
+/// A notice for each line of the change that the command passes without, or with a change to.
+pub fn notices(lines: &[Tried]) -> String {
+    let survived = lines.iter().filter(|one| one.outcome.verdict == Verdict::Survived && !one.line.unchanged);
+    let on_lines = group_by(survived, |one| (&one.line.file, one.line.line)).into_iter().map(|((file, line), found)| {
+        let how: Vec<String> =
+            found.iter().map(|one| one.line.change.as_ref().map_or_else(|| "without this line".to_owned(), summary)).collect();
+        notice(file, line, &format!("the command passes {}", how.join(", or ")))
+    });
+    on_lines.collect()
 }
 
 fn sum(of: &[&Tried], what: &str, noticed: &str, not: &str) -> Option<String> {

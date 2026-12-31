@@ -39,6 +39,30 @@ function useTypeScript6(repo: Repo): () => number {
   return () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").length : 0);
 }
 
+describe.concurrent("the type check of added tests", () => {
+  const added = (body: string) =>
+    `import { expect, test } from "vitest";\nimport { size } from "./b.ts";\ntest("measures", () => {\n  ${body}\n  expect(size).toBeDefined();\n});\n`;
+  const changed = 'import type { Box } from "./a.ts";\nexport const size = (box: Box) => (box ? 2 : 0);\n';
+
+  test("runs once when no added test has an error, whatever else has", async ({ expect }) => {
+    using repo = new Repo(FILES);
+    const ran = useTypeScript6(repo);
+    repo.commit({ "src/b.ts": changed, "src/b.test.ts": added("") });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(JSON.parse(stdout).tests).toMatchObject([{ name: "measures", verdict: "unproved" }]);
+    expect(ran()).toBe(1);
+  });
+
+  test("does not count an error that a test has with the change too", async ({ expect }) => {
+    using repo = new Repo(FILES);
+    const ran = useTypeScript6(repo);
+    repo.commit({ "src/b.ts": changed, "src/b.test.ts": added("const text: string = 1;") });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(JSON.parse(stdout).tests).toMatchObject([{ name: "measures", verdict: "unproved" }]);
+    expect(ran()).toBe(2);
+  });
+});
+
 describe.concurrent("the type check of changes", () => {
   test("runs tsc for each change when the one that stays ends", async ({ expect }) => {
     using repo = new Repo(FILES);

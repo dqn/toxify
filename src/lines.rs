@@ -15,7 +15,7 @@ use crate::bench::Command;
 use crate::change::{Base, added_lines, committed, in_checkout, moved_lines, read_change, uncommitted};
 use crate::child::Runner;
 use crate::copy::Copy;
-use crate::describe::{Called, describe, list, untried};
+use crate::describe::{Called, describe, list, notices, untried};
 use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
 use crate::git::{Git, forget_hook_repository};
@@ -74,6 +74,7 @@ options:
                        for a long run of a few test files, and otherwise 1)
   --fresh              start Vitest anew for each run, instead of keeping one running in each copy
   --json               print the result as JSON
+  --github             also print a notice for GitHub Actions to show at each line that is listed
   -h, --help           print this help
 
 exit status:
@@ -100,6 +101,7 @@ const SPECS: &[Spec] = &[
     value("jobs"),
     flag("fresh"),
     flag("json"),
+    flag("github"),
     flag("help"),
 ];
 
@@ -156,6 +158,9 @@ impl Asked {
         }
         if has_targets && args.has("around") {
             return Err(Error::exit("--around goes with a change, not with lines"));
+        }
+        if let Some(other) = ["json", "list"].iter().find(|other| args.has("github") && args.has(other)) {
+            return Err(Error::exit(format!("--github goes without --{other}")));
         }
         if args.rest.as_ref().is_some_and(Vec::is_empty) {
             return Err(Error::exit("expected a command after --"));
@@ -304,6 +309,9 @@ fn judge(asked: &Asked, attempts: &Attempts, git: &Git, cwd: &Path, committed: O
     };
     let shown = if args.has("json") { json(label, &lines) } else { describe(&lines, args.has("only"), &called) };
     print(&if shown.is_empty() { format!("{label} adds no line to try here\n") } else { shown });
+    if args.has("github") {
+        print(&notices(&lines));
+    }
     Ok(i32::from(lines.iter().any(|one| one.outcome.verdict == Verdict::Survived)))
 }
 

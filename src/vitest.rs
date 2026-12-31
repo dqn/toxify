@@ -16,6 +16,8 @@ pub struct TestResult {
     pub file: String,
     pub line: usize,
     pub name: String,
+    /// The name without those of the suites around it.
+    pub title: String,
     pub status: String,
     pub message: String,
 }
@@ -60,6 +62,8 @@ struct JsonFile {
 #[serde(rename_all = "camelCase")]
 struct JsonTest {
     full_name: String,
+    #[serde(default)]
+    title: String,
     #[serde(default)]
     ancestor_titles: Vec<String>,
     status: String,
@@ -124,6 +128,35 @@ pub fn run_vitest(
     parse_report(&report, root, Some(&files)).map(Some)
 }
 
+/// The names of the tests of each file, with ` > ` between a suite and what is in it.
+pub type Names = HashMap<String, HashSet<String>>;
+
+/// The names of the tests in the files, without running any, or None when Vitest does not tell.
+pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String]) -> Result<Option<Names>> {
+    #[derive(Deserialize)]
+    struct Listed {
+        name: String,
+        file: String,
+    }
+    let Some(bin) = find_up(cwd, "node_modules/.bin/vitest") else { return Ok(None) };
+    let out = root.join(".git/karaburi-names.json");
+    let _ = fs::remove_file(&out);
+    let mut words = vec!["list".to_owned()];
+    words.extend(files.iter().map(|name| text(&root.join(name))));
+    // Going by the source alone, Vitest 5 tells one name for all rows of a table.
+    words.extend([format!("--json={}", out.display()), "--no-static-parse".to_owned(), NO_TYPE_CHECK.to_owned()]);
+    words.extend_from_slice(args);
+    runner.run(bin.as_os_str(), &words, cwd, &Vec::new(), None)?;
+    let listed: Option<Vec<Listed>> = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
+    Ok(listed.map(|listed| {
+        let mut names = Names::new();
+        for Listed { name, file } in listed {
+            names.entry(name_in(root, &file)).or_default().insert(name);
+        }
+        names
+    }))
+}
+
 /// A command that runs Vitest, made to write its report to a file as well, or None for another.
 pub fn reporting_to(out: &str, command: &[String]) -> Option<Vec<String>> {
     if !command.iter().take(4).any(|word| is_vitest(word)) || command.iter().any(|word| word.starts_with("--outputFile")) {
@@ -183,6 +216,7 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>) -> Re
                 file: file.clone(),
                 line: test.location.as_ref().map_or(0, |location| location.line),
                 name: test.full_name.clone(),
+                title: test.title.clone(),
                 status: test.status.clone(),
                 message: first_line(message, &root_name),
             }

@@ -33,6 +33,24 @@ describe.concurrent("karaburi lines", () => {
     expect(fs.readdirSync(repo.tmp)).toEqual([]);
   });
 
+  test("tells GitHub where the command does not notice a change", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+    const whole = await repo.run(["lines", "--github", "--whole-lines", "HEAD"]);
+    expect(whole.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=karaburi::the command passes without this line"]);
+    expect(whole.stdout).toContain("1 not needed for the command to pass\n");
+    expect(whole.status).toBe(1);
+
+    const part = await repo.run(["lines", "--github", "src/add.ts:3", "--sub", "a > 1e15", "--to", "false"]);
+    expect(part.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=karaburi::the command passes with `a > 1e15` replaced by `false`"]);
+
+    for (const other of ["--json", "--list"]) {
+      const both = await repo.run(["lines", "--github", other, "HEAD"]);
+      expect(both.stderr).toContain(`--github goes without ${other}`);
+      expect(both.status).toBe(2);
+    }
+  });
+
   test("tries any file with any command", async ({ expect }) => {
     const check = `import fs from "node:fs";\nif (!fs.readFileSync("ci/config.yml", "utf8").includes("retries: 3")) process.exit(1);\n`;
     using repo = new Repo({ "ci/check.mjs": check, "ci/config.yml": "name: ci\nretries: 3\n" });

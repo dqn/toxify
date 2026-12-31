@@ -5,8 +5,8 @@ Find the tests a change adds that pass without the change.
 *Karaburi* (空振り) is Japanese for a swing and a miss.
 
 A test written along with a fix can pass for the wrong reason: it never reaches the fixed code, or it
-asserts something that was already true. `karaburi` runs the added tests twice, with the change and
-with its source files reverted, and lists the ones that pass both times.
+asserts something that was already true. `karaburi` runs the added tests with the change and with its
+source files reverted, and lists the ones that pass both times.
 
 This is a prototype. It supports Vitest only and is not published. From a checkout of this repository,
 `cargo install --path .` installs it.
@@ -37,9 +37,14 @@ karaburi <commit> -- --project unit   # pass arguments to Vitest
 | ✓ | `proved` | fails without the change |
 | ✗ | `unproved` | passes without the change |
 | ~ | `type-only` | passes without the change, but has a type error then |
-| ? | `inconclusive` | not judged: it did not run without the change, such as when the file imports a module the change adds |
+| ? | `inconclusive` | not judged: it did not run without the change, such as when the file imports a module the change adds, or it fails only sometimes then |
 | ! | `broken` | fails with the change too |
 | - | `skipped` | is skipped with the change |
+
+A row that the change adds to a table, such as that of a `test.each` or a loop, is an added test too.
+A test that was there before is judged as well, and marked `(edited)`, when the change adds a line to
+its function, or when it fails without the change. Many edits are not meant to change what a test
+shows, so an edited test that passes without the change does not change the exit status.
 
 A `✗` is a question, not always a defect: a test can pin behavior that the change is meant to keep, and
 in a change with thorough tests most of them do. Only its author can tell the two apart: a test that
@@ -50,10 +55,13 @@ A test that passes at runtime still counts as `✓` when it uses `expectTypeOf`,
 `@ts-expect-error` and has a type error only without the change. With no such assertion it is `~`:
 the type error can be what the test checks, or only come from calling what the change adds.
 
+What fails without the change runs once more that way, since a test can fail for another reason, such
+as the time it takes. If it passes then, it is `?`.
+
 A `?` says nothing about the test. Take `karaburi lines` for the files the change adds.
 
 Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services, and
-`karaburi` runs each test twice.
+`karaburi` runs each test two or three times.
 
 Options and exit statuses are in `karaburi --help`.
 
@@ -111,6 +119,7 @@ These are the changes in JavaScript and TypeScript, one at a time:
 | --- | --- |
 | `===`, `!==`, `==`, `!=`, `&&`, `\|\|`, `+`, `-`, `*`, `/`, `%`, `**`, `+=`, `-=`, `*=`, `/=`, `++`, `--` | its opposite, or a like operator |
 | `<`, `<=`, `>`, `>=` | the same with, or without, the boundary |
+| a comparison, other than what a loop waits for or a part of `&&`, `\|\|`, `??` | `true`, and `false` |
 | `&&=`, `\|\|=`, `??=` | `=` |
 | `a && b`, `a \|\| b`, `a ?? b` | `a`, and `b` |
 | the condition of an `if` or a `?:` | `true`, and `false` |
@@ -119,7 +128,6 @@ These are the changes in JavaScript and TypeScript, one at a time:
 | `true`, `1`, `"a"`, `` `a${b}` `` | `false`, `2`, `""`, ` `` ` |
 | an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
 | `a.b(c)` | `a` |
-| a comparison, other than what a loop waits for or a part of `&&`, `\|\|`, `??` | `true`, and `false` |
 | `some`, `startsWith`, `min`, and what is opposite to each | the other one |
 | `[a, b]`, `{ a, b }` | `[b]`, and `[a]`; the same for an object |
 | `/^a\|b/i` | `/a\|b/i`, `/b/i`, `/^a/i`, and `/^a\|b/` |
@@ -200,7 +208,7 @@ helper. Each run prints both lists to stderr. Correct them with `--source <paths
 
 ## Where it runs
 
-`karaburi` checks the commit out into a temporary directory, runs both times there, and deletes it.
+`karaburi` checks the commit out into a temporary directory, runs the tests there, and deletes it.
 It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
 given a commit. The copy links to the installed packages, and has copies of everything else Git
 ignores, such as build output, so what a test writes there is gone with it. An ignored file or
@@ -226,25 +234,39 @@ pre-push:
       run: karaburi
 ```
 
-It does not suit pre-commit, since it judges commits and runs the tests twice. Tests that pin what a
-change keeps stop a push as well, so where they are common, run it before a review instead, or only
-record what it finds, behind the push:
+It does not suit pre-commit, since it judges commits and runs the tests more than once. Tests that pin
+what a change keeps stop a push as well, so where they are common, run it before a review instead, or
+only record what it finds, behind the push:
 
 ```yaml
       run: nohup karaburi --log ~/karaburi.jsonl </dev/null >/dev/null 2>&1 &
 ```
 
-To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts and
-the time it took, and leaves out the messages of failed tests. `karaburi report <file>` then lists the
+To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts on
+the added tests and the time it took, and leaves out the messages of failed tests. `karaburi report <file>` then lists the
 tests that turned out to need a change, the ones that still pass without it, and the time the runs
 took.
 
-In CI, fetch enough history to reach the merge base (`fetch-depth: 0` with `actions/checkout`).
+## In GitHub Actions
+
+`--github`, which `karaburi lines` takes too, also prints a notice for each `✗`. GitHub shows up to ten
+for a step, each at its line in the pull request. Since a `✗` is a question, let the step pass with one,
+and fail only when `karaburi` cannot tell:
+
+```yaml
+- uses: actions/checkout@v7
+  with:
+    fetch-depth: 0 # to reach the merge base
+# Set up Node, and install the packages and karaburi.
+- run: karaburi --github || [ $? -eq 1 ]
+```
 
 ## Limitations
 
-- Only tests declared on an added line are judged. A changed assertion in an existing test, or a row
-  added to an existing `test.each` table, is not.
+- An edited test is judged as a whole, so a new assertion in it that proves nothing goes unnoticed next
+  to one that fails without the change.
+- A table row that the change edits, but that keeps its name, counts only when it fails without the
+  change.
 - A test that reads build output instead of the source passes without the change, because nothing is
   rebuilt.
 - `*.test-d.ts` files are not run.
