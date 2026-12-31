@@ -1,0 +1,141 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+
+use crate::bench::{Bench, Judged, Shared};
+use crate::errors::{Result, log};
+use crate::queue::Queue;
+use crate::task::{Task, at_once, join_all};
+use crate::trials::{Trial, Verdict, address};
+use crate::types::Types;
+
+pub type Trials<'a> = &'a [Arc<Trial>];
+type Judge<'a> = dyn Fn(&Bench, &Arc<Trial>) -> Result<Judged> + Sync + 'a;
+type Next<'a> = dyn Fn(&Arc<Trial>) -> Vec<Arc<Trial>> + Sync + 'a;
+/// A bench that joins the others when it is ready, or not at all.
+pub type Joining = Task<Option<Arc<Bench>>>;
+
+/// Judges trials on several benches at once, and notes in each trial what comes of it. What the tests
+/// pass with goes through the type check too.
+pub struct Pool {
+    shared: Arc<Shared>,
+    types: OnceLock<Arc<Types>>,
+    /// What the type check said of each trial.
+    worse: Mutex<HashMap<usize, bool>>,
+    /// What the code does not build without or with.
+    broken: Mutex<Vec<String>>,
+}
+
+impl Pool {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared, types: OnceLock::new(), worse: Mutex::default(), broken: Mutex::default() }
+    }
+
+    /// Check the types from now on, and get ready for changes to the files.
+    pub fn check_types(&self, types: Types, files: Vec<String>) {
+        self.types.get_or_init(|| Arc::new(types)).prepare(files);
+    }
+
+    pub fn close_types(&self) {
+        if let Some(types) = self.types.get() {
+            types.close();
+        }
+    }
+
+    pub fn log_broken(&self) {
+        let broken = self.broken.lock().unwrap();
+        if !broken.is_empty() {
+            log(format!("not counted, the code does not build: {}", broken.join(", ")));
+        }
+    }
+
+    /// Judge the trials, and then the parts of each that a test needs: a line reported as a whole
+    /// needs a test before its parts are worth trying. Each bench joins when it is ready.
+    pub fn judge_each(&self, joining: &[Joining], trials: Trials, judge: &Judge, parts_of: &Next) -> Result<()> {
+        let none = |_: &Arc<Trial>| Vec::new();
+        self.run(joining, trials, judge, &|trial| parts_or_skip(trial, parts_of))?;
+        let benches = joining.iter().map(Task::wait).collect::<Result<Vec<_>>>()?;
+        at_once(&benches.into_iter().flatten().collect::<Vec<_>>(), |bench| bench.confirm())?;
+        let doubtful: Vec<Arc<Trial>> = self.shared.known.lock().unwrap().afresh.values().cloned().collect();
+        let own: HashSet<usize> = trials.iter().map(address).collect();
+        let (lines, parts): (Vec<_>, Vec<_>) = doubtful.into_iter().partition(|trial| own.contains(&address(trial)));
+        self.run(joining, &lines, judge, &|trial| parts_or_skip(trial, &none))?;
+        let parts: Vec<_> = parts.into_iter().filter(|trial| trial.verdict() != Verdict::Skipped).collect();
+        self.run(joining, &parts, judge, &none)?;
+        self.shared.known.lock().unwrap().afresh.clear();
+        Ok(())
+    }
+
+    /// Judge the trials, each on the next bench that is free, and what `next` gives for each after it.
+    fn run(&self, joining: &[Joining], trials: Trials, judge: &Judge, next: &Next) -> Result<()> {
+        if trials.is_empty() {
+            return Ok(());
+        }
+        let queue = &Queue::new(trials.iter().cloned());
+        let (sender, checks) = channel::<(Arc<Trial>, Judged)>();
+        let settle = move |trial: &Arc<Trial>, judged: Judged| -> Result<()> {
+            self.settle(trial, judged)?;
+            queue.done(next(trial));
+            Ok(())
+        };
+        let work = move |joined: &Joining, sender: Sender<(Arc<Trial>, Judged)>| -> Result<()> {
+            let Some(bench) = joined.wait()? else { return Ok(()) };
+            while let Some(trial) = queue.take() {
+                let judged = judge(&bench, &trial)?;
+                if judged.verdict == Verdict::Survived {
+                    // The bench goes on while the type check runs.
+                    let _ = sender.send((trial, judged));
+                } else {
+                    settle(&trial, judged)?;
+                }
+            }
+            Ok(())
+        };
+        let check = move || checks.iter().try_for_each(|(trial, judged)| settle(&trial, judged));
+        thread::scope(|scope| {
+            let mut threads: Vec<_> = joining
+                .iter()
+                .map(|joined| {
+                    let sender = sender.clone();
+                    scope.spawn(move || work(joined, sender).inspect_err(|_| queue.stop()))
+                })
+                .collect();
+            drop(sender);
+            threads.push(scope.spawn(move || check().inspect_err(|_| queue.stop())));
+            join_all(threads).into_iter().collect()
+        })
+    }
+
+    fn settle(&self, trial: &Arc<Trial>, judged: Judged) -> Result<()> {
+        let is_worse = judged.verdict == Verdict::Survived && self.is_worse(trial)?;
+        trial.update(|outcome| {
+            outcome.verdict = if is_worse { Verdict::Types } else { judged.verdict };
+            outcome.failed = judged.failed;
+            outcome.uncovered |= judged.uncovered && !is_worse;
+        });
+        self.broken.lock().unwrap().extend(judged.broken);
+        Ok(())
+    }
+
+    /// Whether the type check finds something wrong with it.
+    fn is_worse(&self, trial: &Arc<Trial>) -> Result<bool> {
+        if let Some(known) = self.worse.lock().unwrap().get(&address(trial)) {
+            return Ok(*known);
+        }
+        let is_worse = self.types.get().map_or(Ok(false), |types| types.worsens(&trial.line.file, &trial.mutated()))?;
+        self.worse.lock().unwrap().insert(address(trial), is_worse);
+        Ok(is_worse)
+    }
+}
+
+/// What to judge after a trial. The parts of one that survived are skipped.
+fn parts_or_skip(trial: &Arc<Trial>, parts_of: &Next) -> Vec<Arc<Trial>> {
+    if trial.verdict() != Verdict::Survived {
+        return parts_of(trial);
+    }
+    for part in &trial.variants {
+        part.update(|outcome| outcome.verdict = Verdict::Skipped);
+    }
+    Vec::new()
+}
