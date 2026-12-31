@@ -11,7 +11,7 @@ use indexmap::{IndexMap, IndexSet};
 
 use crate::build_error::build_error;
 use crate::child::{Answer, Limits, Runner};
-use crate::copy::Copy;
+use crate::copy::{Copy, temporary_in};
 use crate::describe::{short, summary};
 use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, vitest_arguments};
@@ -275,7 +275,8 @@ impl Bench {
         let cwd = copy.dir.join(&shared.directory);
         let bin = find_up(&cwd, "node_modules/.bin");
         let env = bin.map(|bin| ("PATH".to_owned(), format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default())));
-        Ok(Self { copy, cwd, shared, env: env.into_iter().collect(), state: Mutex::default() })
+        let env = env.into_iter().chain([temporary_in(&copy.dir)]).collect();
+        Ok(Self { copy, cwd, shared, env, state: Mutex::default() })
     }
 
     pub fn close(&self) {

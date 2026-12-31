@@ -143,7 +143,7 @@ describe.concurrent("karaburi lines", () => {
   test("keeps the times of the files for Vitest, and renews them for a command that can go by them", async ({ expect }) => {
     using repo = new Repo({ ...base, ".gitignore": "node_modules\ndist\n" });
     const isNew = `import fs from "node:fs";\ntest("is built", () => {\n  expect(fs.statSync("src/add.ts").mtimeMs, "build first").toBeLessThanOrEqual(fs.statSync("dist/add.js").mtimeMs);\n});\n`;
-    const build = `import fs from "node:fs";\nimport path from "node:path";\nconst [from, to] = ["src/add.ts", path.join(process.env.TMPDIR, "../built.ts")];\nif (!fs.existsSync(to) || fs.statSync(from).mtimeMs > fs.statSync(to).mtimeMs) fs.copyFileSync(from, to);\nprocess.exit((await import(to)).add(1, 2) === 3 ? 0 : 1);\n`;
+    const build = `import fs from "node:fs";\nimport path from "node:path";\nconst [from, to] = ["src/add.ts", path.join(process.env.TMPDIR, "../../built.ts")];\nif (!fs.existsSync(to) || fs.statSync(from).mtimeMs > fs.statSync(to).mtimeMs) fs.copyFileSync(from, to);\nprocess.exit((await import(to)).add(1, 2) === 3 ? 0 : 1);\n`;
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS + isNew, "build.mjs": build });
     repo.write({ "dist/add.js": "built" });
     const args = ["lines", "--json", "--whole-lines", "--keep", "build.mjs"];

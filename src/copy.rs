@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
@@ -644,9 +645,23 @@ fn regular_file(entry: &str) -> Option<&str> {
 
 /// Delete a copy. What a test left running can still write there, so it tries more than once.
 fn remove(dir: &Path) {
-    if let Some(error) = (0..4).map_while(|_| delete(dir).err()).nth(3) {
-        log(format!("could not delete {}: {error}", dir.display()));
+    for dir in [dir, &temporary_of(dir)] {
+        if let Some(error) = (0..4).map_while(|_| delete(dir).err()).nth(3) {
+            log(format!("could not delete {}: {error}", dir.display()));
+        }
     }
+}
+
+/// The directory for the temporary files of what runs in a copy: copies with the same one get in each
+/// other's way where a test names its files itself. It is not in the copy, as what a test finds above
+/// such a file would change with that.
+fn temporary_of(dir: &Path) -> PathBuf {
+    env::temp_dir().join(format!("{}-tmp", dir.file_name().unwrap_or_default().display()))
+}
+
+/// The variable that tells what runs in a copy about that directory.
+pub fn temporary_in(dir: &Path) -> (String, String) {
+    ("TMPDIR".to_owned(), path_text(&temporary_of(dir)))
 }
 
 /// Where a copy is to be, with the directory `within` it already there, for a process to start in.
@@ -655,6 +670,7 @@ pub fn new_directory(within: &Path) -> Result<PathBuf> {
     let make = |name: &Path| fs::create_dir_all(dir.join(name)).inspect_err(|_| remove(&dir));
     make(Path::new(".git"))?;
     make(within)?;
+    make(&temporary_of(&dir))?;
     Ok(dir)
 }
 

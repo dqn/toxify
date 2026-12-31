@@ -17,7 +17,7 @@ describe.concurrent("karaburi lines without a command", () => {
     "src/old.test.ts": testOf("expect(half(-5)).toBe(-2);"),
     "src/other.test.ts": 'import { test } from "vitest";\nimport "./half.ts";\ntest("other", () => {});\n',
     "src/broken.test.ts": testOf("expect(half(4)).toBe(5);"),
-    "e2e/half.test.ts": `import fs from "node:fs";\nfs.writeFileSync(process.env.TMPDIR + "/../e2e-ran", "");\n${testOf("expect(half(-5)).toBe(-2);", "../src")}`,
+    "e2e/half.test.ts": `import fs from "node:fs";\nfs.writeFileSync(process.env.TMPDIR + "/../../e2e-ran", "");\n${testOf("expect(half(-5)).toBe(-2);", "../src")}`,
   };
   const e2eRan = (repo: Repo) => fs.existsSync(path.join(repo.tmp, "../e2e-ran"));
 
@@ -80,7 +80,7 @@ describe.concurrent("karaburi lines without a command", () => {
 test.concurrent("tries in several copies at once, and in one when the command fails in several", async ({ expect }) => {
   using repo = new Repo({ "a.js": "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n" });
   const wait = "await new Promise((resolve) => setTimeout(resolve, 300));";
-  const count = `import fs from "node:fs";\nconst dir = process.env.TMPDIR + "/../running";\nfs.mkdirSync(dir, { recursive: true });\nconst mine = dir + "/" + process.pid;\nfs.writeFileSync(mine, "");\n${wait}\nconst n = fs.readdirSync(dir).length;\nfs.appendFileSync(dir + "-most", n + "\\n");\nfs.rmSync(mine);\nconst m = await import("./a.js");\n`;
+  const count = `import fs from "node:fs";\nconst dir = process.env.TMPDIR + "/../../running";\nfs.mkdirSync(dir, { recursive: true });\nconst mine = dir + "/" + process.pid;\nfs.writeFileSync(mine, "");\n${wait}\nconst n = fs.readdirSync(dir).length;\nfs.appendFileSync(dir + "-most", n + "\\n");\nfs.rmSync(mine);\nconst m = await import("./a.js");\n`;
   repo.commit({ "check.mjs": `${count}process.exit(m.a === 1 && m.b === 2 ? 0 : 1);\n`, "alone.mjs": `${count}process.exit(n === 1 && m.a === 1 ? 0 : 1);\n` });
   const most = () => {
     const file = path.join(repo.tmp, "../running-most");
@@ -103,7 +103,7 @@ describe.concurrent("tests that get in each other's way in several copies", () =
   const holds = (after: number, ms: number) => `import fs from "node:fs";
 import { test } from "vitest";
 test("holds", async () => {
-  const [lock, runs] = ["lock", "runs"].map((name) => process.env.TMPDIR + "/../" + name);
+  const [lock, runs] = ["lock", "runs"].map((name) => process.env.TMPDIR + "/../../" + name);
   fs.appendFileSync(runs, "x");
   if (fs.statSync(runs).size <= ${after}) return;
   fs.closeSync(fs.openSync(lock, "wx"));
@@ -116,6 +116,28 @@ test("holds", async () => {
     "src/a.ts": lines.join("\n"),
     "src/a.test.ts": `import { expect, test } from "vitest";\nimport { used } from "./a.ts";\ntest("is", () => {\n  expect(used).toBe(1);\n});\n`,
   };
+
+  test("gives each copy a temporary directory of its own", async ({ expect }) => {
+    // Another copy that has the same one deletes the file, or leaves its own there.
+    const writes = `import fs from "node:fs";
+import os from "node:os";
+import { expect, test } from "vitest";
+import "./a.ts";
+test("writes", async () => {
+  const file = os.tmpdir() + "/written";
+  fs.writeFileSync(file, process.cwd());
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(fs.readFileSync(file, "utf8")).toBe(process.cwd());
+  fs.rmSync(file);
+});
+`;
+    using repo = new Repo({ ...files, "src/writes.test.ts": writes });
+    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "--jobs", "2", "src/a.ts:1-7", "--", "vitest", "run"]);
+    const unused = Object.fromEntries([2, 3, 4, 5, 6, 7].map((line) => [`src/a.ts:${line}`, "survived"]));
+    expect(verdicts(stdout)).toEqual({ "src/a.ts:1": "killed", ...unused });
+    expect(stderr).not.toContain("one at a time");
+    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+  });
 
   // The first two runs are without a change.
   test.for([["from the start", 0, 100], ["later", 2, 300]] as const)("does not take that for noticing a change, %s", async ([, after, ms], { expect }) => {

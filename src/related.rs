@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::child::{Limits, Runner};
-use crate::copy::Copy;
+use crate::copy::{Copy, temporary_in};
 use crate::errors::Result;
 use crate::files::is_e2e;
 use crate::paths::{name_in, node, text};
@@ -26,7 +26,7 @@ pub fn related_tests(runner: &Runner, copy: &Copy, cwd: &Path, files: &[String])
     let mut args = ["--input-type=module", "-e", LIST].map(str::to_owned).to_vec();
     args.push(text(&out));
     args.extend(files.iter().map(|name| text(&copy.dir.join(name))));
-    runner.run(node()?.as_os_str(), &args, cwd, &[], Limits::default())?;
+    runner.run(node()?.as_os_str(), &args, cwd, &[temporary_in(&copy.dir)], Limits::default())?;
     let Ok(found) = fs::read(&out) else { return Ok(None) };
     fs::remove_file(&out)?;
     let found: Option<Vec<String>> = serde_json::from_slice(&found).ok();

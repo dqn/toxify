@@ -65,8 +65,6 @@ async function start(report, args) {
     fsModuleCache: false,
   });
   stop();
-  // It removes this itself, unless it is killed.
-  fs.writeFileSync(path.join(import.meta.dirname, "karaburi-transformed"), vitest._tmpDir ?? "");
   // As its own start does.
   json?.onInit(vitest);
   for (const { vite } of [vitest, ...vitest.projects]) for (const name of vite.config.configFileDependencies) early.add(path.resolve(name));

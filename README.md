@@ -235,6 +235,9 @@ to something of the same repository, such as one of its packages, points to the 
 that is reverted too. Files have the times they have in your checkout, so a test or a tool that
 compares them with those of build output finds what it finds there.
 
+What runs in a copy gets a temporary directory of its own in `TMPDIR`, which goes with the copy. So a
+test that names its temporary files itself does not get in the way of the same test in another copy.
+
 After each run of Vitest, the copy gets back the files it had before: what the tests created is
 deleted, and what they changed or deleted is restored, apart from `node_modules`. So what one run
 leaves does not decide the next. `karaburi lines` does not do this for another command, which can need

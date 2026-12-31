@@ -7,6 +7,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 
 use crate::child::{Limits, Runner};
+use crate::copy::temporary_in;
 use crate::errors::{Error, Result};
 use crate::paths::{find_up, name_in, text};
 use crate::task::cores;
@@ -130,7 +131,7 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     words.extend(files.iter().map(|name| text(&root.join(name))));
     words.extend(["--reporter=json".to_owned(), format!("--outputFile={}", out.display()), "--includeTaskLocation".to_owned()]);
     words.extend(judging(args));
-    let run = runner.run(bin.as_os_str(), &words, cwd, &[], limits)?;
+    let run = runner.run(bin.as_os_str(), &words, cwd, &[temporary_in(root)], limits)?;
     if run.timed_out {
         return Ok(None);
     }
@@ -172,7 +173,7 @@ pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     // Going by the source alone, Vitest 5 tells one name for all rows of a table.
     words.extend([format!("--json={}", out.display()), "--no-static-parse".to_owned(), NO_TYPE_CHECK.to_owned()]);
     words.extend_from_slice(args);
-    runner.run(bin.as_os_str(), &words, cwd, &[], Limits::default())?;
+    runner.run(bin.as_os_str(), &words, cwd, &[temporary_in(root)], Limits::default())?;
     let listed = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
     Ok(listed.map(|listed| by_file(root, listed)))
 }

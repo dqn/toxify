@@ -6,7 +6,7 @@ import { Repo } from "./repo.ts";
 
 // Each load of the config, which is once per Vitest, adds a line to the file.
 const CONFIG = (options = "") => `import fs from "node:fs";
-fs.appendFileSync(process.env.TMPDIR + "/../starts", process.pid + "\\n");
+fs.appendFileSync(process.env.TMPDIR + "/../../starts", process.pid + "\\n");
 export default { test: { ${options} } };
 `;
 const SOURCE = `export const limits = [1, 2];
@@ -44,7 +44,7 @@ const LASTING = `import fs from "node:fs";
 import { expect, test } from "vitest";
 import { limits, total } from "./a.ts";
 test("lasting", () => {
-  const mine = process.env.TMPDIR + "/../lasting-" + process.ppid;
+  const mine = process.env.TMPDIR + "/../../lasting-" + process.ppid;
   if (limits?.length !== 2) fs.writeFileSync(mine, "");
   expect(total([1, 2])).toBe(3);
   expect(fs.existsSync(mine)).toBe(false);
@@ -96,7 +96,7 @@ export default () => {
 import { expect, test } from "vitest";
 import { limits } from "./a.ts";
 test("once", () => {
-  const mine = process.env.TMPDIR + "/../once-" + process.ppid;
+  const mine = process.env.TMPDIR + "/../../once-" + process.ppid;
   expect(fs.existsSync(mine)).toBe(false);
   fs.writeFileSync(mine, "");
   expect(limits).toEqual([1, 2]);
@@ -208,7 +208,7 @@ test("all", async () => {
 
   test("closes it, which ends what the global setup starts", async ({ expect }) => {
     const setup = `import fs from "node:fs";
-const note = (text: string) => fs.appendFileSync(process.env.TMPDIR + "/../setups", text);
+const note = (text: string) => fs.appendFileSync(process.env.TMPDIR + "/../../setups", text);
 export default () => {
   note("+");
   return () => note("-");

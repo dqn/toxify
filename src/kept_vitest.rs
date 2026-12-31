@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -178,13 +177,7 @@ impl KeptVitest {
 }
 
 impl Drop for KeptVitest {
-    /// End it, and remove the transformed files that it leaves when it is killed.
     fn drop(&mut self) {
         self.process.stop();
-        let Ok(transformed) = fs::read_to_string(self.root.join(".git/karaburi-transformed")) else { return };
-        let transformed = Path::new(&transformed);
-        if transformed.parent() == Some(&env::temp_dir()) {
-            let _ = fs::remove_dir_all(transformed);
-        }
     }
 }

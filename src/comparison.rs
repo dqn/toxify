@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::change::{Change, Range};
 use crate::child::{Answer, Limits, Runner};
-use crate::copy::Copy;
+use crate::copy::{Copy, temporary_in};
 use crate::declared::edited_tests;
 use crate::errors::{Error, Result, log};
 use crate::files::{FileKind, file_kind};
@@ -61,7 +61,7 @@ impl Kept {
             return Ok(None);
         }
         let args: Vec<String> = ["run".to_owned()].into_iter().chain(judging(args)).collect();
-        let start = Start { root, cwd, like: here, env: &[], report: Some(&report_in(root)), args: &args };
+        let start = Start { root, cwd, like: here, env: &[temporary_in(root)], report: Some(&report_in(root)), args: &args };
         Ok(Some(Self { vitest: KeptVitest::load(runner, &start)?, has_run: false }))
     }
 }
