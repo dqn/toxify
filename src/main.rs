@@ -8,6 +8,7 @@ mod child;
 mod copy;
 mod declared;
 mod describe;
+mod disk;
 mod edit;
 mod errors;
 mod files;
