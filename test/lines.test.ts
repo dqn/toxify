@@ -311,17 +311,20 @@ test("is ok", () => {
     expect(named.status).toBe(2);
   });
 
-  test("type-checks the changed files that import the line's file as well", async ({ expect }) => {
-    const use = (from: string) => `import { size } from "${from}";\nexport const twice: number = size.width * 2;\n`;
-    using repo = new Repo({ "tsconfig.json": TSCONFIG, "src/size.ts": "export const size = {};\n" });
-    const changed = { "src/size.ts": "export const size = {\n  width: 1,\n};\n" };
-    const run = async () => verdicts((await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"])).stdout);
-    repo.commit({ ...changed, "src/use.ts": use("./size.ts") });
-    expect(await run()).toMatchObject({ "src/size.ts:2": "types" });
-    repo.commit({ "src/size.ts": "export const size = {};\n", "src/use.ts": null });
-    repo.commit({ ...changed, "src/other.ts": "export const other = 1;\n" });
-    expect(await run()).toMatchObject({ "src/size.ts:2": "survived" });
-  });
+  test.for(["src/use.ts", "src/size.test-d.ts", "test/use.ts", "e2e/size.test.ts"])(
+    "type-checks the changed files that import the line's file as well, such as %s",
+    async (name, { expect }) => {
+      const use = `import { size } from "../src/size.ts";\nexport const twice: number = size.width * 2;\n`;
+      using repo = new Repo({ "tsconfig.json": TSCONFIG, "src/size.ts": "export const size = {};\n" });
+      const changed = { "src/size.ts": "export const size = {\n  width: 1,\n};\n" };
+      const run = async () => verdicts((await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"])).stdout);
+      repo.commit({ ...changed, [name]: use });
+      expect(await run()).toMatchObject({ "src/size.ts:2": "types" });
+      repo.commit({ "src/size.ts": "export const size = {};\n", [name]: null });
+      repo.commit({ ...changed, "src/other.ts": "export const other = 1;\n" });
+      expect(await run()).toMatchObject({ "src/size.ts:2": "survived" });
+    },
+  );
 
   test("marks the lines that the change only moves", async ({ expect }) => {
     const block = "export const long = (values) => {\n  return values.map((value) => value * 2);\n};\n";

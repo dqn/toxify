@@ -16,7 +16,7 @@ use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
 use crate::functions::lines_around;
 use crate::paths::{is_outside, relative, text as path_text};
-use crate::syntax::Lines;
+use crate::syntax::{Lines, is_parsed};
 use crate::trials::{Trial, Tried, Verdict, Wanted, chosen, each_of, replacements_in, trials_in};
 
 /// The lines to try by file, and the tests to run when no command is given.
@@ -25,6 +25,8 @@ struct Found {
     label: String,
     files: IndexMap<String, Lines>,
     tests: Vec<String>,
+    /// The other changed files, such as type tests and helpers of tests, which a type check can need.
+    others: Vec<String>,
     moved: HashMap<String, Lines>,
 }
 
@@ -99,7 +101,7 @@ fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<
     let copy = Arc::clone(&attempts.first()?.copy);
     let Chosen { found, to_try, trials } = choose(asked, &copy, here, committed)?;
     if !to_try.is_empty() {
-        let changed: Vec<String> = found.files.keys().chain(&found.tests).cloned().collect();
+        let changed: Vec<String> = found.files.keys().chain(&found.tests).chain(&found.others).cloned().collect();
         let scope = Scope { changed: &changed, to_try: &to_try, batch: asked.batch };
         match &command {
             Some(command) => attempts.with_command(command, &trials, &scope)?,
@@ -217,13 +219,11 @@ fn changed_lines(asked: &Asked, copy: &Copy, here: &Checkout, Base { label, base
     if !helpers.is_empty() {
         log(format!("not tried, taken for test helpers: {}; --source <pathspec> tries them", helpers.join(", ")));
     }
+    let (e2e, tests): (Vec<String>, Vec<String>) =
+        change.added_lines.into_keys().filter(|name| here.is_here(name)).partition(|name| is_e2e(name));
+    let others = change.kept.into_iter().filter(|name| here.is_here(name) && is_parsed(name)).chain(e2e).collect();
     let files = copy.files_among(&sources)?.into_iter().map(|name| Ok((name.clone(), added_lines(&copy.git, &base, &copy.commit, &name)?)));
-    Ok(Found {
-        label,
-        files: files.collect::<Result<_>>()?,
-        tests: change.added_lines.into_keys().filter(|name| here.is_here(name) && !is_e2e(name)).collect(),
-        moved: moved_lines(&copy.git, &base, &copy.commit)?,
-    })
+    Ok(Found { label, files: files.collect::<Result<_>>()?, tests, others, moved: moved_lines(&copy.git, &base, &copy.commit)? })
 }
 
 /// The lines that the targets name, in files of the copy.
