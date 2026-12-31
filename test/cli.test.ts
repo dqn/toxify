@@ -121,9 +121,11 @@ describe.concurrent("karaburi", () => {
       "src/sub.ts": "export const sub = (a: number, b: number) => a - b;\n",
       "src/sub.test.ts": `import { expect, test } from "vitest";\nimport { sub } from "./sub.ts";\ntest("subtracts", () => {\n  expect(sub(2, 1)).toBe(1);\n});\n`,
     });
-    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    const log = path.join(repo.dir, ".git/log.jsonl");
+    const { status, stdout } = await repo.run(["--json", "--log", log, "HEAD"]);
     expect(verdicts(stdout)).toEqual({ subtracts: "inconclusive" });
     expect(stdout).toContain("./sub.ts");
+    expect(JSON.parse(fs.readFileSync(log, "utf8")).tests).toMatchObject([{ reason: expect.stringContaining("./sub.ts") }]);
     expect(status).toBe(0);
     expect(repo.git("status", "--porcelain")).toBe("");
   });

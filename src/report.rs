@@ -143,7 +143,12 @@ mod tests {
                 ms: 4000,
                 tests: tests
                     .iter()
-                    .map(|(name, verdict)| LoggedTest { file: "a.test.ts".into(), name: (*name).into(), verdict: Some(*verdict) })
+                    .map(|(name, verdict)| LoggedTest {
+                        file: "a.test.ts".into(),
+                        name: (*name).into(),
+                        verdict: Some(*verdict),
+                        reason: None,
+                    })
                     .collect(),
             };
             change(index, &mut record);

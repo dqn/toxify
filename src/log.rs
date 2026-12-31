@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::text::pattern;
 use crate::verdict::{Judged, Verdict};
 
 /// One run, as a line of the file `--log` names.
@@ -31,18 +32,33 @@ pub struct LoggedTest {
     /// None for one that this version does not give.
     #[serde(deserialize_with = "known")]
     pub verdict: Option<Verdict>,
+    /// Why it is inconclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 fn known<'de, D: Deserializer<'de>>(verdict: D) -> Result<Option<Verdict>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(verdict)?).ok())
 }
 
-/// The added tests. Leaves out why a test fails, since the message can hold any value the test uses.
+pattern! {
+    // The message only names the module and the file that imports it.
+    MISSING_MODULE = r"^[^:]*: (\w*Error: )?(Cannot find (module|package)|Failed to resolve import) ";
+}
+
+/// The added tests. Leaves out why a test fails or a test file does not load, since the message can
+/// hold any value the test uses, unless a module is missing.
 pub fn logged_tests(judged: &[Judged]) -> Vec<LoggedTest> {
+    let why = |reason: &str| if MISSING_MODULE.is_match(reason) { reason.to_owned() } else { reason.split(": ").take(1).collect() };
     judged
         .iter()
         .filter(|test| test.added)
-        .map(|Judged { file, name, verdict, .. }| LoggedTest { file: file.clone(), name: name.clone(), verdict: Some(*verdict) })
+        .map(|Judged { file, name, verdict, reason, .. }| LoggedTest {
+            file: file.clone(),
+            name: name.clone(),
+            verdict: Some(*verdict),
+            reason: (*verdict == Verdict::Inconclusive).then(|| why(reason)),
+        })
         .collect()
 }
 
@@ -75,6 +91,21 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn notes_why_a_test_is_inconclusive_but_no_message_that_can_hold_a_value() {
+        let logged = |verdict, reason: &str| {
+            let test = Judged { file: "a.test.ts".into(), line: 1, name: "a".into(), added: true, verdict, reason: reason.into() };
+            logged_tests(&[test]).remove(0).reason
+        };
+        let missing = "did not run without the change: Cannot find module './b.ts' imported from a.test.ts";
+        assert_eq!(logged(Verdict::Inconclusive, missing).as_deref(), Some(missing));
+        let thrown = "did not run without the change: Error: no user for key 1234";
+        assert_eq!(logged(Verdict::Inconclusive, thrown).as_deref(), Some("did not run without the change"));
+        let rare = "fails only sometimes without the change";
+        assert_eq!(logged(Verdict::Inconclusive, rare).as_deref(), Some(rare));
+        assert_eq!(logged(Verdict::Proved, "AssertionError: expected 1234 to be 1"), None);
+    }
 
     #[test]
     fn writes_a_time() {
