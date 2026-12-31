@@ -122,8 +122,10 @@ Removing lines works for any language, since the command decides. Blank lines, c
 JavaScript or TypeScript file does not parse without are skipped, and so are lines that Go or Rust
 code does not build without, going by the output of `go test` or `cargo`. A line or a change in a
 TypeScript file that only the type check notices is not listed. That check covers the file and the
-changed files that import it, tests included. A line that the change only moves is marked `(moved)`.
-A line without which the command does not finish in time counts as needed.
+changed files that import it, tests included. It notices the condition of a `?:` when both `true ? a : b`
+and `a` alone are wrong, since either can have an error that says nothing of the condition. A line that
+the change only moves is marked `(moved)`. A line without which the command does not finish in time
+counts as needed.
 
 These are the changes in JavaScript and TypeScript, one at a time:
 

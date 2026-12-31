@@ -584,7 +584,7 @@ export const other = () => {
     expect(verdicts(whole.stdout)).toEqual(verdicts(json.stdout));
   });
 
-  test("fails for a change alone, and leaves one that only the type check notices", async ({ expect }) => {
+  test("fails for a change alone", async ({ expect }) => {
     using repo = new Repo({ ...base, "tsconfig.json": TSCONFIG });
     const size = `export const add = (a: number, b: number, unit?: string) => {
   const sum = a + b;
@@ -597,12 +597,39 @@ export const other = () => {
     expect(Object.values(verdicts(stdout))).not.toContain("survived");
     expect(changes(stdout)).toEqual({
       "3: unit !== undefined -> true": "killed",
-      "3: unit !== undefined -> false": "types",
+      "3: unit !== undefined -> false": "survived",
       "3: !== -> ===": "killed",
       "2: + -> -": "killed",
       "3: + -> -": "survived",
     });
     expect(status).toBe(1);
+  });
+
+  test("lists a branch of a `?:` that no test needs, whatever type error the change makes of the other", async ({ expect }) => {
+    using repo = new Repo({ ...base, "tsconfig.json": TSCONFIG });
+    // With the condition changed, `unit` can be undefined where it is not used. With one side alone, `kind`
+    // cannot be the other. The last line is wrong from the start.
+    const add = `export const add = (a: number, b: number, unit?: string) => {
+  const has = unit !== undefined;
+  const text: string =
+    has
+      ? unit
+      : "none";
+  const kind = has ? "long" : "short";
+  Object.freeze([text, kind === "long", kind === "short"]);
+  return a + b;
+};
+export const wrong: string = 1;
+`;
+    repo.commit({ "src/add.ts": add, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+
+    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    expect(changes(stdout)).toMatchObject({
+      "4: has -> true": "types",
+      "4: has -> false": "survived",
+      "7: has -> true": "survived",
+      "7: has -> false": "survived",
+    });
   });
 
   test.each([

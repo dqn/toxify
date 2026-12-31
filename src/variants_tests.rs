@@ -247,3 +247,19 @@ fn reads_jsx_and_nothing_it_has_no_parser_for() {
     assert_eq!(on("if (a && b) {}\n", "a.go", &Lines::from([1])), NONE);
     assert_eq!(changes("if (a && b) {\n"), NONE);
 }
+
+#[test]
+fn has_another_edit_that_does_the_same_for_each_side_of_a_conditional() {
+    let text = "const a = () => (b\n  ? { c }\n  : d // e\n    ? f\n    : g);\nif (h) {}\n";
+    let found = variants("a.ts", text, &all(text));
+    let alike = found.iter().filter_map(|one| Some((one.to.as_str(), one.alike.as_ref()?.apply(text))));
+    assert_eq!(
+        alike.collect::<Vec<_>>(),
+        [
+            ("true", "const a = () => ((\n{ c }\n\n\n));\nif (h) {}\n".to_owned()),
+            ("false", "const a = () => ((\n\nd // e\n    ? f\n    : g));\nif (h) {}\n".to_owned()),
+            ("true", "const a = () => (b\n  ? { c }\n  : (\nf\n));\nif (h) {}\n".to_owned()),
+            ("false", "const a = () => (b\n  ? { c }\n  : (\n\ng));\nif (h) {}\n".to_owned()),
+        ]
+    );
+}

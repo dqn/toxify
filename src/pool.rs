@@ -157,12 +157,13 @@ impl Pool {
         Ok(())
     }
 
-    /// Whether the type check finds something wrong with it.
+    /// Whether the type check finds something wrong with it, however the change is written.
     fn is_worse(&self, trial: &Arc<Trial>) -> Result<bool> {
         if let Some(known) = self.worse.lock().unwrap().get(&address(trial)) {
             return Ok(*known);
         }
-        let is_worse = self.types.get().map_or(Ok(false), |types| types.worsens(&trial.line.file, &trial.mutated()))?;
+        let worsens = |text: String| self.types.get().map_or(Ok(false), |types| types.worsens(&trial.line.file, &text));
+        let is_worse = worsens(trial.mutated())? && trial.mutated_alike().map_or(Ok(true), worsens)?;
         self.worse.lock().unwrap().insert(address(trial), is_worse);
         Ok(is_worse)
     }

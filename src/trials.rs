@@ -82,6 +82,8 @@ pub struct Trial {
     /// The file as it is, and what to do to it.
     original: Arc<str>,
     edit: Edit,
+    /// Another edit after which the code does the same.
+    alike: Option<Edit>,
     /// The offset the edit starts at.
     pub at: usize,
     /// The changes to parts of the line.
@@ -95,12 +97,17 @@ impl Trial {
     fn new(line: Line, original: &Arc<str>, edit: Edit, verdict: Verdict) -> Self {
         let at = edit.first_difference(original);
         let outcome = Mutex::new(Outcome { verdict, ..Outcome::default() });
-        Self { line, original: Arc::clone(original), edit, at, variants: Vec::new(), given: None, outcome }
+        Self { line, original: Arc::clone(original), edit, alike: None, at, variants: Vec::new(), given: None, outcome }
     }
 
     /// The file without the line, or with the change.
     pub fn mutated(&self) -> String {
         self.edit.apply(&self.original)
+    }
+
+    /// The file with a change that does the same, if there is one.
+    pub fn mutated_alike(&self) -> Option<String> {
+        self.alike.as_ref().map(|edit| edit.apply(&self.original))
     }
 
     pub fn verdict(&self) -> Verdict {
@@ -152,7 +159,10 @@ pub fn trials_in(file: &str, text: &str, wanted: &Wanted) -> Vec<Arc<Trial>> {
         let entry = |variant: Option<&Variant>| Line { unchanged: is_around, moved: is_moved, ..source.entry(line, variant) };
         let is_skipped = !code.contains(&line) || needed.contains(&line);
         let parts = by_line.swap_remove(&line).filter(|_| !is_around || is_skipped).unwrap_or_default();
-        let part = |variant: Variant| Arc::new(Trial::new(entry(Some(&variant)), &source.text, variant.edit, Verdict::Killed));
+        let part = |variant: Variant| {
+            let trial = Trial::new(entry(Some(&variant)), &source.text, variant.edit, Verdict::Killed);
+            Arc::new(Trial { alike: variant.alike, ..trial })
+        };
         let verdict = if is_skipped { Verdict::Skipped } else { Verdict::Killed };
         let whole = Trial::new(entry(None), &source.text, source.without(line), verdict);
         Arc::new(Trial { variants: parts.into_iter().map(part).collect(), ..whole })

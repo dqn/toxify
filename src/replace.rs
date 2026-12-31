@@ -114,7 +114,7 @@ pub fn replaced(text: &str, lines: &Lines, replacement: &Replacement) -> Vec<Var
             let padding = "\n".repeat(breaks(from).saturating_sub(breaks(&to)));
             let (start, end) = (offset + start, offset + end);
             let edit = Edit::new(start, end, format!("{to}{padding}"));
-            variants.push(Variant { line: line_at(&starts, start), from: from.to_owned(), to, edit });
+            variants.push(Variant { line: line_at(&starts, start), from: from.to_owned(), to, edit, alike: None });
         }
     }
     variants

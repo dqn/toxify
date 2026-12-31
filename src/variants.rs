@@ -21,6 +21,8 @@ pub struct Variant {
     pub from: String,
     pub to: String,
     pub edit: Edit,
+    /// Another edit after which the code does the same, for the type check, which can tell them apart.
+    pub alike: Option<Edit>,
 }
 
 fn other_operator(operator: &str) -> Option<&'static str> {
@@ -119,6 +121,13 @@ impl<'t> Finder<'t> {
         self.replace_from(span, to, span.start);
     }
 
+    /// Leave one side of a `?:`, on the lines it is on, as the errors of a file go by their lines.
+    fn only(&self, whole: Span, side: Span) -> Edit {
+        let breaks = |start: u32, end: u32| "\n".repeat(self.code(Span::new(start, end)).matches('\n').count());
+        let to = format!("({}{}{})", breaks(whole.start, side.start), self.code(side), breaks(side.end, whole.end));
+        Edit::new(whole.start as usize, whole.end as usize, to)
+    }
+
     /// `start` tells the line, where that is not the one the span starts on.
     fn replace_from(&mut self, span: Span, to: &str, start: u32) {
         let line = line_at(&self.starts, start as usize);
@@ -127,7 +136,7 @@ impl<'t> Finder<'t> {
         }
         let edit = Edit::new(span.start as usize, span.end as usize, to);
         if edit.result(self.text).is_some_and(|result| self.seen.insert(result)) {
-            self.found.push(Variant { line, from: self.code(span).to_owned(), to: to.to_owned(), edit });
+            self.found.push(Variant { line, from: self.code(span).to_owned(), to: to.to_owned(), edit, alike: None });
         }
     }
 
@@ -353,8 +362,14 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_conditional_expression(&mut self, node: &ConditionalExpression<'a>) {
-        self.settled.insert(node.test.span());
-        self.settle(node.test.span());
+        let test = node.test.span();
+        self.settled.insert(test);
+        for (to, side) in [("true", &node.consequent), ("false", &node.alternate)] {
+            let count = self.found.len();
+            self.replace(test, to);
+            let alike = self.only(node.span, side.span());
+            self.found[count..].iter_mut().for_each(|added| added.alike = Some(alike.clone()));
+        }
         walk::walk_conditional_expression(self, node);
     }
 
