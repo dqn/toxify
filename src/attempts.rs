@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread;
 use std::time::Instant;
 
@@ -69,8 +69,6 @@ pub struct Attempts {
     benches: Mutex<Vec<Task<Arc<Bench>>>>,
     pool: Pool,
     started: Instant,
-    /// How many copies to use at the same time, which is one once the command failed in several.
-    jobs: AtomicUsize,
 }
 
 impl Attempts {
@@ -82,12 +80,13 @@ impl Attempts {
             is_vitest: options.is_vitest,
             keeps: AtomicBool::new(options.keep),
             known: Mutex::new(Known::default()),
+            jobs: AtomicUsize::new(copies.len()),
+            turns: RwLock::new(()),
         });
-        let jobs = AtomicUsize::new(copies.len());
         let bench = |copy| Self::bench(&shared, copy);
         let benches = Mutex::new(copies.into_iter().map(bench).collect());
         let pool = Pool::new(Arc::clone(&shared));
-        Self { options, shared, benches, pool, started: Instant::now(), jobs }
+        Self { options, shared, benches, pool, started: Instant::now() }
     }
 
     fn bench(shared: &Arc<Shared>, copy: Task<Arc<Copy>>) -> Task<Arc<Bench>> {
@@ -207,11 +206,19 @@ impl Attempts {
         let mut benches = self.open(self.jobs().min(runs))?;
         let mut before = self.before_on(&benches, command)?;
         if failure(&before).is_some() && benches.len() > 1 {
-            benches.truncate(1);
-            self.jobs.store(1, Ordering::SeqCst);
-            before = self.before_on(&benches, command)?;
-            if failure(&before).is_none() {
-                log("the command fails in several copies at once, so one at a time");
+            let could_keep = self.shared.keeps.load(Ordering::SeqCst);
+            let alone = self.before_on(&benches[..1], command)?;
+            let passes = failure(&alone).is_none();
+            // Then it can have failed for that alone.
+            if passes && could_keep && !self.shared.keeps.load(Ordering::SeqCst) {
+                before = self.before_on(&benches, command)?;
+            }
+            if failure(&before).is_some() {
+                benches.truncate(1);
+                before = alone;
+                if passes {
+                    self.shared.clash();
+                }
             }
         }
         if let Some(failed) = failure(&before) {
@@ -227,7 +234,7 @@ impl Attempts {
     }
 
     fn before_on(&self, benches: &[Arc<Bench>], command: &Command) -> Result<Vec<Before>> {
-        at_once(benches, |bench| bench.before(command, &self.share()))
+        at_once(benches, |bench| bench.before(command, &self.share(), benches.len() == 1))
     }
 
     /// About how long all runs take if one takes `took`.
@@ -407,7 +414,7 @@ impl Attempts {
     }
 
     fn jobs(&self) -> usize {
-        self.jobs.load(Ordering::SeqCst)
+        self.shared.jobs()
     }
 
     /// The share of the workers for each of the benches.
@@ -428,7 +435,7 @@ impl Attempts {
         let bench = Self::bench(&self.shared, Task::spawn(move || first.another()));
         self.benches.lock().unwrap().push(bench.clone());
         let bench = bench.wait()?;
-        let before = bench.before(command, &self.share())?;
+        let before = bench.before(command, &self.share(), false)?;
         Ok((before.run.status == Some(0)).then_some(bench))
     }
 }

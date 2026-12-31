@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use crate::bench::{Bench, Judged, Shared};
+use crate::bench::{Bench, Judged, Shared, noticed_by};
 use crate::errors::{Result, log};
 use crate::queue::Queue;
 use crate::task::{Task, at_once, join_all};
@@ -13,6 +13,7 @@ use crate::types::Types;
 pub type Trials<'a> = &'a [Arc<Trial>];
 type Judge<'a> = dyn Fn(&Bench, &Arc<Trial>) -> Result<Judged> + Sync + 'a;
 type Next<'a> = dyn Fn(&Arc<Trial>) -> Vec<Arc<Trial>> + Sync + 'a;
+type JudgeAgain<'a> = dyn Fn(&[Joining], Vec<Arc<Trial>>) -> Result<()> + 'a;
 /// A bench that joins the others when it is ready, or not at all.
 pub type Joining = Task<Option<Arc<Bench>>>;
 
@@ -53,18 +54,54 @@ impl Pool {
     /// Judge the trials, and then the parts of each that a test needs: a line reported as a whole
     /// needs a test before its parts are worth trying. Each bench joins when it is ready.
     pub fn judge_each(&self, joining: &[Joining], trials: Trials, judge: &Judge, parts_of: &Next) -> Result<()> {
-        let none = |_: &Arc<Trial>| Vec::new();
+        self.shared.known.lock().unwrap().among_others.clear();
         self.run(joining, trials, judge, &|trial| parts_or_skip(trial, parts_of))?;
+        let own: HashSet<usize> = trials.iter().map(address).collect();
+        let judge_again = |joining: &[Joining], doubtful: Vec<Arc<Trial>>| self.judge_again(joining, doubtful, &own, judge);
+        self.confirm(joining, &judge_again)?;
+
+        // What only another copy made fail did not notice anything.
+        let among_others: Vec<Arc<Trial>> = self.shared.known.lock().unwrap().among_others.values().cloned().collect();
+        if self.shared.jobs() > 1 && !self.is_clashing(&joining[..1], &among_others, &judge_again)? {
+            return Ok(());
+        }
+        judge_again(joining, among_others)?;
+        self.confirm(joining, &judge_again)
+    }
+
+    /// Judge again what is not sure to have been noticed for the change alone.
+    fn confirm(&self, joining: &[Joining], judge_again: &JudgeAgain) -> Result<()> {
         let benches = joining.iter().map(Task::wait).collect::<Result<Vec<_>>>()?;
         at_once(&benches.into_iter().flatten().collect::<Vec<_>>(), |bench| bench.confirm())?;
-        let doubtful: Vec<Arc<Trial>> = self.shared.known.lock().unwrap().afresh.values().cloned().collect();
-        let own: HashSet<usize> = trials.iter().map(address).collect();
-        let (lines, parts): (Vec<_>, Vec<_>) = doubtful.into_iter().partition(|trial| own.contains(&address(trial)));
-        self.run(joining, &lines, judge, &|trial| parts_or_skip(trial, &none))?;
-        let parts: Vec<_> = parts.into_iter().filter(|trial| trial.verdict() != Verdict::Skipped).collect();
-        self.run(joining, &parts, judge, &none)?;
+        let doubtful = self.shared.known.lock().unwrap().afresh.values().cloned().collect();
+        judge_again(joining, doubtful)?;
         self.shared.known.lock().unwrap().afresh.clear();
         Ok(())
+    }
+
+    /// Whether the copies get in each other's way, as far as the trials tell that only tests noticed
+    /// which do not reach them. One for each set of such tests is judged again while no other copy runs.
+    fn is_clashing(&self, one: &[Joining], among_others: Trials, judge_again: &JudgeAgain) -> Result<bool> {
+        let odd: HashMap<BTreeSet<String>, Arc<Trial>> = {
+            let known = self.shared.known.lock().unwrap();
+            among_others.iter().filter_map(|trial| Some((known.noticed_from_afar(trial)?, Arc::clone(trial)))).collect()
+        };
+        judge_again(one, odd.values().cloned().collect())?;
+        if odd.iter().any(|(tests, trial)| noticed_by(trial) != *tests) {
+            self.shared.clash();
+        } else if !odd.is_empty() {
+            self.confirm(one, judge_again)?;
+        }
+        Ok(self.shared.jobs() == 1)
+    }
+
+    /// Judge lines and parts of them again, where `lines` has the lines.
+    fn judge_again(&self, joining: &[Joining], doubtful: Vec<Arc<Trial>>, lines: &HashSet<usize>, judge: &Judge) -> Result<()> {
+        let none = |_: &Arc<Trial>| Vec::new();
+        let (lines, parts): (Vec<_>, Vec<_>) = doubtful.into_iter().partition(|trial| lines.contains(&address(trial)));
+        self.run(joining, &lines, judge, &|trial| parts_or_skip(trial, &none))?;
+        let parts: Vec<_> = parts.into_iter().filter(|trial| trial.verdict() != Verdict::Skipped).collect();
+        self.run(joining, &parts, judge, &none)
     }
 
     /// Judge the trials, each on the next bench that is free, and what `next` gives for each after it.
@@ -79,9 +116,10 @@ impl Pool {
             queue.done(next(trial));
             Ok(())
         };
-        let work = move |joined: &Joining, sender: Sender<(Arc<Trial>, Judged)>| -> Result<()> {
+        let is_wanted = move |index: usize| index == 0 || self.shared.jobs() > 1;
+        let work = move |index: usize, joined: &Joining, sender: Sender<(Arc<Trial>, Judged)>| -> Result<()> {
             let Some(bench) = joined.wait()? else { return Ok(()) };
-            while let Some(trial) = queue.take() {
+            while let Some(trial) = is_wanted(index).then(|| queue.take()).flatten() {
                 let judged = judge(&bench, &trial)?;
                 if judged.verdict == Verdict::Survived {
                     // The bench goes on while the type check runs.
@@ -96,9 +134,10 @@ impl Pool {
         thread::scope(|scope| {
             let mut threads: Vec<_> = joining
                 .iter()
-                .map(|joined| {
+                .enumerate()
+                .map(|(index, joined)| {
                     let sender = sender.clone();
-                    scope.spawn(move || work(joined, sender).inspect_err(|_| queue.stop()))
+                    scope.spawn(move || work(index, joined, sender).inspect_err(|_| queue.stop()))
                 })
                 .collect();
             drop(sender);

@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use indexmap::{IndexMap, IndexSet};
@@ -123,6 +123,37 @@ pub struct Shared {
     /// Whether a Vitest that stays gives the same results as a new one, as far as is known.
     pub keeps: AtomicBool,
     pub known: Mutex<Known>,
+    /// How many copies to use at the same time.
+    pub jobs: AtomicUsize,
+    /// What runs tests while others do reads it, and what has to run alone writes it.
+    pub turns: RwLock<()>,
+}
+
+/// A turn to run tests: alone, or while others do.
+type Turn<'s> = (Option<RwLockWriteGuard<'s, ()>>, Option<RwLockReadGuard<'s, ()>>);
+
+impl Shared {
+    pub fn jobs(&self) -> usize {
+        self.jobs.load(Ordering::SeqCst)
+    }
+
+    /// Use one copy at a time from now on, since the tests fail while another copy runs them, such as
+    /// when they need the same port.
+    pub fn clash(&self) {
+        if self.jobs.swap(1, Ordering::SeqCst) > 1 {
+            log("the command fails in several copies at once, so one at a time");
+        }
+    }
+
+    fn turn(&self) -> Turn<'_> {
+        if self.jobs() > 1 {
+            let among_others = self.turns.read().unwrap();
+            if self.jobs() > 1 {
+                return (None, Some(among_others));
+            }
+        }
+        (Some(self.turns.write().unwrap()), None)
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +165,25 @@ pub struct Known {
     /// The trials to run in a new Vitest, since nothing shows that their tests still passed in the one
     /// that noticed them.
     pub afresh: IndexMap<usize, Arc<Trial>>,
+    /// The test files that reach each trial, by its address, in the runs that noted it.
+    pub reached: Reached,
+    /// The trials that something noticed while other copies ran tests too.
+    pub among_others: IndexMap<usize, Arc<Trial>>,
+}
+
+impl Known {
+    /// Which test files noticed the trial, if none of them reaches it. Then it can be another copy that
+    /// made them fail.
+    pub fn noticed_from_afar(&self, trial: &Arc<Trial>) -> Option<BTreeSet<String>> {
+        let reaching = self.reached.get(&address(trial))?.as_ref()?;
+        let failed = noticed_by(trial);
+        (!failed.is_empty() && failed.is_disjoint(&reaching.iter().cloned().collect())).then_some(failed)
+    }
+}
+
+/// The test files that fail with the change.
+pub fn noticed_by(trial: &Trial) -> BTreeSet<String> {
+    trial.tried().outcome.failed.into_iter().flatten().map(|failure| failure.file).collect()
 }
 
 /// How long a run may take to be tried in a Vitest that stays when what passes there has to run again
@@ -239,8 +289,9 @@ impl Bench {
         self.open(&mut self.state.lock().unwrap(), command, options).map(drop)
     }
 
-    /// Run the command without a change, and tell how long that takes.
-    pub fn before(&self, command: &Command, options: &RunOptions) -> Result<Before> {
+    /// Run the command without a change, and tell how long that takes. Unless it is alone, it does not
+    /// find out whether it fails because the Vitest stays.
+    pub fn before(&self, command: &Command, options: &RunOptions, is_alone: bool) -> Result<Before> {
         let mut state = self.state.lock().unwrap();
         let kept = self.run_kept(&mut state, command, options)?;
         let could_keep = !matches!(kept, Ran::Impossible);
@@ -248,6 +299,10 @@ impl Bench {
             self.shared.known.lock().unwrap().passing.extend(reply.took.into_keys());
             let run = Run { status: Some(0), output: String::new(), timed_out: false, failed: Some(Vec::new()), ran: Some(reply.ran) };
             return Ok(Before { run, took: ms, kept: true });
+        }
+        if could_keep && !is_alone {
+            let run = Run { status: None, output: String::new(), timed_out: false, failed: None, ran: None };
+            return Ok(Before { run, took: 0.0, kept: true });
         }
         let started = Instant::now();
         let run = self.run(&mut state, command, options)?;
@@ -260,6 +315,7 @@ impl Bench {
     /// Run it once more in the Vitest that stays, which shows whether it can stay, and whether it sees
     /// changes to the files of the trials. Returns how long that took.
     pub fn again(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Option<f64>> {
+        let turn = self.shared.turn();
         if let Some(probed) = self.probe(command, trials, options)?.done().filter(|probed| probed.reply.passed) {
             return Ok(Some(probed.ms));
         }
@@ -267,7 +323,22 @@ impl Bench {
         if let Some(plain) = self.run_kept(&mut state, command, options)?.passed() {
             return Ok(Some(plain.ms));
         }
-        self.keep_no_more(&mut state);
+        drop(turn);
+        self.alone(&mut state, command, options)
+    }
+
+    /// Run the command again without a change after it failed that way in the Vitest that stays, now
+    /// while no other copy runs tests. When it fails again, that Vitest cannot stay. Returns how long
+    /// it took otherwise.
+    fn alone(&self, state: &mut State, command: &Command, options: &RunOptions) -> Result<Option<f64>> {
+        if self.shared.jobs() > 1 {
+            let _turn = self.shared.turns.write().unwrap();
+            if let Some(passed) = self.run_kept(state, command, options)?.passed() {
+                self.shared.clash();
+                return Ok(Some(passed.ms));
+            }
+        }
+        self.keep_no_more(state);
         Ok(None)
     }
 
@@ -326,18 +397,26 @@ impl Bench {
             let names = |tests: HashSet<String>| tests.iter().map(|test| name_in(&self.copy.dir, test)).collect();
             reached.extend(trials.iter().zip(by_trial).map(|(trial, tests)| (address(trial), tests.map(names))));
         }
+        for (trial, tests) in &reached {
+            let before = known.reached.entry(*trial).or_insert_with(|| Some(HashSet::new()));
+            *before = before.take().zip(tests.clone()).map(|(before, tests)| &before | &tests);
+        }
         Ok(Ran::Done(Probed { reply, ms, reached }))
     }
 
     /// What the tests say of the trial.
     pub fn judge(&self, trial: &Arc<Trial>, command: &Command, options: &RunOptions) -> Result<Judged> {
         let mut state = self.state.lock().unwrap();
+        let (alone, _among_others) = self.shared.turn();
         let file = &trial.line.file;
         let text = self.copy.read(file)?;
         let mutated = trial.mutated();
         self.write(&mut state, file, &mutated)?;
         let judged = self.judge_written(&mut state, trial, (&text, &mutated), command, options);
         self.write(&mut state, file, &text)?;
+        if alone.is_none() && judged.as_ref().is_ok_and(|judged| matches!(judged.verdict, Verdict::Killed | Verdict::Timeout)) {
+            self.shared.known.lock().unwrap().among_others.insert(address(trial), Arc::clone(trial));
+        }
         judged
     }
 
@@ -403,8 +482,11 @@ impl Bench {
         let tests = distinct(state.noticed.iter().flat_map(|one| &one.tests));
         let command = Command { tests: Some(tests), ..last.command.clone() };
         let options = last.options.clone();
-        if self.run_kept(&mut state, &command, &options)?.passed().is_none() {
-            self.keep_no_more(&mut state);
+        let turn = self.shared.turn();
+        let passed = self.run_kept(&mut state, &command, &options)?.passed();
+        drop(turn);
+        if passed.is_none() {
+            self.alone(&mut state, &command, &options)?;
         }
         Ok(())
     }

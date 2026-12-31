@@ -185,7 +185,10 @@ is taken as it is, so write a line break as a line break, not as `\n`.
 Each line and each change is a run of the command, so name one that runs only the tests that matter.
 One that runs no test at all, such as for a mistake in `-t`, is an error when it is Vitest.
 Vitest runs in two copies at once, or three for a long run of a few test files, and any other command
-in one; `--jobs <n>` changes that.
+in one; `--jobs <n>` changes that. When tests fail only because another copy runs them too, such as
+those that need the same port, it goes on with one copy and tries again what seemed to be noticed. It
+can miss that when they fail so only in some runs, and run the changed line themselves: use
+`--jobs 1` then.
 
 To save its start, `karaburi lines` keeps one Vitest running in each copy (Vitest 4 or later) and
 runs the tests in it again after each change. What passes there runs once more in a new Vitest when

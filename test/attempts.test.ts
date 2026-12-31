@@ -97,3 +97,33 @@ test.concurrent("tries in several copies at once, and in one when the command fa
   expect(verdicts(alone.stdout)).toEqual({ "a.js:1": "killed", "a.js:2": "survived", "a.js:3": "survived" });
   expect(alone.stderr).toContain("the command fails in several copies at once, so one at a time");
 });
+
+describe.concurrent("tests that get in each other's way in several copies", () => {
+  // Fails while another copy runs it, as a server on a fixed port does, once it ran more than `after` times.
+  const holds = (after: number, ms: number) => `import fs from "node:fs";
+import { test } from "vitest";
+test("holds", async () => {
+  const [lock, runs] = ["lock", "runs"].map((name) => process.env.TMPDIR + "/../" + name);
+  fs.appendFileSync(runs, "x");
+  if (fs.statSync(runs).size <= ${after}) return;
+  fs.closeSync(fs.openSync(lock, "wx"));
+  await new Promise((resolve) => setTimeout(resolve, ${ms}));
+  fs.rmSync(lock);
+});
+`;
+  const lines = ["export const used = 1;", ...Array.from({ length: 6 }, (_, at) => `export const unused${at} = ${at};`), ""];
+  const files = {
+    "src/a.ts": lines.join("\n"),
+    "src/a.test.ts": `import { expect, test } from "vitest";\nimport { used } from "./a.ts";\ntest("is", () => {\n  expect(used).toBe(1);\n});\n`,
+  };
+
+  // The first two runs are without a change.
+  test.for([["from the start", 0, 100], ["later", 2, 300]] as const)("does not take that for noticing a change, %s", async ([, after, ms], { expect }) => {
+    using repo = new Repo({ ...files, "src/holds.test.ts": holds(after, ms) });
+    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "--jobs", "2", "src/a.ts:1-7", "--", "vitest", "run"]);
+    const unused = Object.fromEntries([2, 3, 4, 5, 6, 7].map((line) => [`src/a.ts:${line}`, "survived"]));
+    expect(verdicts(stdout)).toEqual({ "src/a.ts:1": "killed", ...unused });
+    expect(stderr).toContain("the command fails in several copies at once, so one at a time");
+    expect(stderr).not.toContain("starting Vitest for each run");
+  });
+});
