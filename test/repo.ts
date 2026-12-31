@@ -67,8 +67,13 @@ export class Repo {
     return { child, result };
   }
 
-  run(args: string[], cwd?: string, env?: Record<string, string>): Promise<Result> {
-    return this.start(args, cwd, env).result;
+  /** Runs to the end. One that prints nothing with --json fails the test with what it wrote to stderr. */
+  async run(args: string[], cwd?: string, env?: Record<string, string>): Promise<Result> {
+    const result = await this.start(args, cwd, env).result;
+    if (args.includes("--json") && result.stdout === "") {
+      throw new Error(`karaburi ${args.join(" ")} ended with ${result.status}:\n${result.stderr}`);
+    }
+    return result;
   }
 
   /** The running processes whose command line names this repository. */

@@ -45,7 +45,7 @@ describe.concurrent("karaburi lines", () => {
     expect(part.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=karaburi::the command passes with `a > 1e15` replaced by `false`"]);
 
     for (const other of ["--json", "--list"]) {
-      const both = await repo.run(["lines", "--github", other, "HEAD"]);
+      const both = await repo.start(["lines", "--github", other, "HEAD"]).result;
       expect(both.stderr).toContain(`--github goes without ${other}`);
       expect(both.status).toBe(2);
     }

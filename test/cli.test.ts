@@ -393,7 +393,7 @@ describe.concurrent("karaburi", () => {
     expect(stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
     expect(status).toBe(1);
 
-    const both = await repo.run(["--github", "--json", "HEAD"]);
+    const both = await repo.start(["--github", "--json", "HEAD"]).result;
     expect(both.stderr).toContain("--github goes without --json");
     expect(both.status).toBe(2);
   });

@@ -862,6 +862,7 @@ mod tests {
 
         /// Each file of a copy, with its text, mode, and time where that is the original's, and what
         /// Git makes of them.
+        #[cfg(target_os = "macos")]
         fn copied(&self, commit: Option<&str>, is_cloned: bool) -> (Vec<(String, u32, String, bool)>, String) {
             let commit = commit.map(|commit| self.git.run(&["rev-parse", commit]).unwrap().trim().to_owned());
             let listing = Listing::start(&self.git, commit.is_some());
@@ -892,6 +893,7 @@ mod tests {
             (described, status)
         }
 
+        #[cfg(target_os = "macos")]
         fn assert_same(&self, commit: Option<&str>) {
             let (cloned, checked_out) = (self.copied(commit, true), self.copied(commit, false));
             assert_eq!(cloned, checked_out, "{commit:?}");
