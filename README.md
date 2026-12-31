@@ -37,7 +37,7 @@ karaburi <commit> -- --project unit   # pass arguments to Vitest
 | ✓ | `proved` | fails without the change |
 | ✗ | `unproved` | passes without the change |
 | ~ | `type-only` | passes without the change, but has a type error then |
-| ? | `inconclusive` | not judged: it did not run without the change, such as when the file imports a module the change adds, or it fails only sometimes then |
+| ? | `inconclusive` | not judged: it did not run without the change, such as when a new test file imports a module the change adds, or it fails only sometimes then |
 | ! | `broken` | fails with the change too |
 | - | `skipped` | is skipped with the change |
 
@@ -57,6 +57,10 @@ the type error can be what the test checks, or only come from calling what the c
 
 What fails without the change runs once more that way, since a test can fail for another reason, such
 as the time it takes. If it passes then, it is `?`.
+
+A test file from before the change can fail to load without a module that the change adds. It then runs
+again with the files that the change adds in place, and what fails is `✓`. What passes there stays `?`,
+since it can be a test of those files.
 
 A `?` says nothing about the test. Take `karaburi lines` for the files the change adds.
 

@@ -130,6 +130,45 @@ describe.concurrent("karaburi", () => {
     expect(repo.git("status", "--porcelain")).toBe("");
   });
 
+  test("judges a test file from before with the files the change adds in place when it does not load without them", async ({ expect }) => {
+    using repo = new Repo(base);
+    const runs = JSON.stringify(path.join(repo.dir, ".git/runs"));
+    const imports = `import fs from "node:fs";\nimport { LIMIT } from "./limit.ts";\n`;
+    const limit = `test("has a limit", () => {\n  expect(LIMIT).toBe(5);\n});\n`;
+    const second = `test("fails in the second run", () => {\n  fs.appendFileSync(${runs}, "x");\n  expect(fs.statSync(${runs}).size).not.toBe(2);\n});\n`;
+    repo.commit({
+      "src/limit.ts": "export const LIMIT = 5;\n",
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": imports + IMPORTS + OLD_TEST + PROVES + limit + second,
+      "src/limit.test.ts": imports + IMPORTS + limit.replace("has", "is"),
+    });
+    const { status, stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", "has a limit": "inconclusive", "fails in the second run": "inconclusive", "is a limit": "inconclusive" });
+    const { tests } = JSON.parse(stdout) as Json;
+    expect(tests.find(({ name }) => name === "clamps")!.reason).toContain("expected -1 to be");
+    expect(tests.find(({ name }) => name === "has a limit")!.reason).toContain("./limit.ts");
+    expect(tests.find(({ name }) => name === "fails in the second run")!.reason).toContain("only sometimes");
+    expect(stderr).toContain("running src/add.test.ts again with src/limit.ts, which it does not load without");
+    expect(status).toBe(0);
+  });
+
+  test("judges the other tests when one does not end with the files the change adds in place", async ({ expect }) => {
+    using repo = new Repo({ ...base, "src/count.ts": "export const count = (n: number) => {\n  while (n < 0) {}\n  return n;\n};\n" });
+    repo.commit({ "src/count.test.ts": `import { count } from "./count.ts";\n${IMPORTS}` });
+    repo.commit({
+      "src/limit.ts": "export const LIMIT = 0;\n",
+      "src/count.ts": `import { LIMIT } from "./limit.ts";\nexport const count = (n: number) => Math.max(LIMIT, n);\n`,
+      "src/count.test.ts": `import { count } from "./count.ts";\nimport { LIMIT } from "./limit.ts";\n${IMPORTS}test("ends", () => {\n  expect(count(-1)).toBe(LIMIT);\n});\n`,
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
+    });
+    const { status, stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", ends: "inconclusive" });
+    expect(stderr).toContain("src/count.test.ts did not end in time that way, which says nothing about its tests");
+    expect(status).toBe(0);
+    expect(repo.processes()).toEqual([]);
+  });
+
   test("says once for a file how many of its tests it could not judge", async ({ expect }) => {
     using repo = new Repo(base);
     const sub = `import { expect, test } from "vitest";\nimport { sub } from "./sub.ts";\ntest.each([1, 2, 3])("subtracts %i", (n) => {\n  expect(sub(n, n)).toBe(0);\n});\n`;

@@ -30,6 +30,8 @@ pub struct Change {
     pub helpers: Vec<String>,
     /// Line numbers each changed test file gains.
     pub added_lines: IndexMap<String, Lines>,
+    /// The files that are not there without the change.
+    pub created: HashSet<String>,
 }
 
 pattern! {
@@ -174,6 +176,7 @@ pub fn read_change(git: &Git, base: &str, head: &str, source: &[String], keep: &
         kept: among(&|name| kinds[name] != FileKind::Test && !is_reverted(name)),
         helpers: among(&|name| kinds[name] == FileKind::Support && !keep.contains(name) && !forced.contains(name)),
         added_lines: added.into_iter().collect::<Result<_>>()?,
+        created: letters.iter().zip(&all).filter(|(letter, _)| letter.as_str() == "A").map(|(_, name)| name.clone()).collect(),
     })
 }
 

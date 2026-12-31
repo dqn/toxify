@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::change::{Change, Range};
 use crate::child::{Answer, Limits, Runner};
@@ -76,7 +77,9 @@ impl Comparison<'_> {
         }
         self.copy.record()?;
         self.restored.borrow_mut().extend_from_slice(files);
+        let started = Instant::now();
         let with_change = self.run(files)?;
+        let took = started.elapsed();
         if !with_change.load_errors.is_empty() {
             let lines: Vec<String> =
                 with_change.load_errors.iter().map(|(file, message)| format!("{file} does not load with the change: {message}")).collect();
@@ -93,13 +96,31 @@ impl Comparison<'_> {
         }
         self.restore()?;
         self.copy.set_files(&self.range.base.base, reverted)?;
-        let without = self.run(files)?;
+        let mut without = self.run(files)?;
         let touched = Touched { added_lines, edited, gained: self.gained(&with_change)? };
+        let (created, unloaded) = self.unloaded(&without);
+        if !unloaded.is_empty() {
+            log(format!("running {} again with {}, which it does not load without", unloaded.join(", "), created.join(", ")));
+            self.restore()?;
+            self.copy.set_files(&self.range.head, &created)?;
+            // The code from before was never run with those files, so it can take forever.
+            if let Some(report) = self.run_within(&unloaded, Some(took * 2 + Duration::from_secs(10)))? {
+                // What passes can be a test of those files, so it stays unknown.
+                without.tests.extend(report.tests.into_iter().filter(|test| test.status == "failed"));
+            } else {
+                log(format!("{} did not end in time that way, which says nothing about its tests", unloaded.join(", ")));
+            }
+        }
         let mut judged = judge(&touched, &with_change, &without);
         for (file, message) in without.load_errors.iter().filter(|(file, _)| !judged.iter().any(|test| test.file == **file)) {
             log(format!("{file} does not load without the change, which says nothing about its tests: {message}"));
         }
-        self.confirm(&mut judged)?;
+        if !unloaded.is_empty() {
+            self.confirm(&mut judged, |file| unloaded.contains(file))?;
+            self.restore()?;
+            self.copy.set_files(&self.range.base.base, &created)?;
+        }
+        self.confirm(&mut judged, |file| !unloaded.contains(file))?;
         self.close();
         self.check_types(&mut judged, &with_change)?;
         Ok(judged)
@@ -112,18 +133,26 @@ impl Comparison<'_> {
     }
 
     fn run(&self, files: &[String]) -> Result<Report> {
-        if let Some(report) = self.run_kept(files)? {
-            return Ok(report);
-        }
-        self.close();
-        let report = run_vitest(self.runner, &self.copy.dir, self.cwd, files, self.args, None)?;
-        report.ok_or_else(|| Error::exit("Vitest ran out of time"))
+        self.run_within(files, None)?.ok_or_else(|| Error::exit("Vitest ran out of time"))
     }
 
-    /// None when it takes a new Vitest to tell.
-    fn run_kept(&self, files: &[String]) -> Result<Option<Report>> {
+    /// None when it takes longer than `limit`.
+    fn run_within(&self, files: &[String], limit: Option<Duration>) -> Result<Option<Report>> {
+        let answer = self.run_kept(files, limit)?;
+        if let Answer::Reply(report) = answer {
+            return Ok(Some(report));
+        }
+        self.close();
+        if matches!(answer, Answer::Timeout) {
+            return Ok(None);
+        }
+        run_vitest(self.runner, &self.copy.dir, self.cwd, files, self.args, limit)
+    }
+
+    /// `Ended` when it takes a new Vitest to tell.
+    fn run_kept(&self, files: &[String], limit: Option<Duration>) -> Result<Answer<Report>> {
         let mut kept = self.kept.borrow_mut();
-        let Some(Kept { vitest, has_run }) = kept.as_mut() else { return Ok(None) };
+        let Some(Kept { vitest, has_run }) = kept.as_mut() else { return Ok(Answer::Ended) };
         let out = report_in(&self.copy.dir);
         let _ = fs::remove_file(&out);
         let request = RunRequest {
@@ -132,7 +161,11 @@ impl Comparison<'_> {
             tests: Some(files.to_vec()),
             every_failure: false,
         };
-        let Answer::Reply(reply) = vitest.run(&request, Limits::default())? else { return Ok(None) };
+        let reply = match vitest.run(&request, Limits { time: limit, cpu: None })? {
+            Answer::Reply(reply) => reply,
+            Answer::Timeout => return Ok(Answer::Timeout),
+            Answer::Ended => return Ok(Answer::Ended),
+        };
         let report = read_report(&out, &self.copy.dir, files)?;
         // The first run is right in any case, since nothing has changed since it started.
         let is_first = !std::mem::replace(has_run, true);
@@ -141,7 +174,7 @@ impl Comparison<'_> {
             vitest.close();
             *kept = None;
         }
-        Ok(report.filter(|_| is_first || is_same))
+        Ok(report.filter(|_| is_first || is_same).map_or(Answer::Ended, Answer::Reply))
     }
 
     /// Undo what the last run did to the files.
@@ -192,10 +225,19 @@ impl Comparison<'_> {
         list_tests(self.runner, &self.copy.dir, self.cwd, files, self.args)
     }
 
-    /// Run what fails without the change once more: a test can fail for another reason, such as the
-    /// time it takes.
-    fn confirm(&self, judged: &mut [Judged]) -> Result<()> {
-        let failing = distinct(judged.iter().filter(|test| test.verdict == Verdict::Proved).map(|test| &test.file));
+    /// The files that the change adds, and the test files from before that do not load without them.
+    fn unloaded(&self, without: &Report) -> (Vec<String>, Vec<String>) {
+        let created: Vec<String> = self.change.reverted.iter().filter(|name| self.change.created.contains(*name)).cloned().collect();
+        let is_from_before = |file: &&String| !created.is_empty() && !self.change.created.contains(*file);
+        let unloaded = without.load_errors.keys().filter(is_from_before).cloned().collect();
+        (created, unloaded)
+    }
+
+    /// Run what fails without the change once more, in the files that `is_wanted` chooses: a test can
+    /// fail for another reason, such as the time it takes.
+    fn confirm(&self, judged: &mut [Judged], is_wanted: impl Fn(&String) -> bool) -> Result<()> {
+        let proved = judged.iter().filter(|test| test.verdict == Verdict::Proved).map(|test| &test.file);
+        let failing = distinct(proved.filter(|file| is_wanted(file)));
         if !failing.is_empty() {
             self.restore()?;
             doubt(judged, &self.run(&failing)?);
