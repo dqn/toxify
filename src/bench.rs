@@ -18,11 +18,12 @@ use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
 use crate::probe::{Probe, probed};
-use crate::sweep::{self, Notes, Pair, Plan, Swept};
+use crate::sweep::{self, Notes, Pair, Plan, Spread, Swept};
 use crate::switched::switched;
 use crate::syntax::is_parsed;
 use crate::text::{distinct, group_by};
 use crate::trials::{Line, Trial, Verdict, address};
+use crate::typecheck::is_config;
 use crate::uses::Uses;
 use crate::vitest::{Failure, WORKERS, ran_out_of_time, read_run, reporting_to, run_vitest};
 
@@ -195,6 +196,9 @@ pub fn noticed_by(trial: &Trial) -> BTreeSet<String> {
 /// in a new one. That saves about half a second a run.
 const WORTH_KEEPING: f64 = 3000.0;
 
+/// The tests of how many files many workers share at most.
+const MOST_SPREAD: usize = 2;
+
 /// How many times to start over without the changes with which a test does not end.
 const MOST_LATE: usize = 5;
 
@@ -273,6 +277,7 @@ struct SwitchedFile {
 /// What test files load with that `swept` is not sure of.
 struct Loading<'a> {
     plan: Plan,
+    trials: &'a [Arc<Trial>],
     /// The place of each trial.
     places: &'a [Option<usize>],
     command: &'a Command,
@@ -280,17 +285,36 @@ struct Loading<'a> {
     options: &'a RunOptions,
 }
 
-/// The changes and test files to load with them. Those files come first whose tests reach the most.
-fn pairs_of(found: &[sweep::Noticed], reached: &HashMap<String, usize>) -> Vec<Pair> {
-    let mut pairs: Vec<(usize, Pair)> = Vec::new();
+/// The changes and test files to load with them, where `may_share` tells for which of them others can be on
+/// at the same time. Those files come first whose tests reach the most.
+fn pairs_of(
+    found: &[sweep::Noticed],
+    places: &[Option<usize>],
+    reached: &HashMap<String, usize>,
+    may_share: &dyn Fn(usize, &str) -> bool,
+) -> Vec<Pair> {
+    let mut alone: Vec<(usize, Pair)> = Vec::new();
+    // For each file, changes of other places at once.
+    let mut shared: IndexMap<String, Vec<Vec<usize>>> = IndexMap::new();
     for (index, noticed) in found.iter().enumerate() {
         let sweep::Noticed::Unsure(tests) = noticed else { continue };
         let mut tests = tests.clone();
         tests.sort_by_key(|name| Reverse(reached.get(name).copied().unwrap_or(0)));
-        pairs.extend(tests.into_iter().enumerate().map(|(rank, name)| (rank, (index + 1, name))));
+        for (rank, name) in tests.into_iter().enumerate() {
+            if !may_share(index, &name) {
+                alone.push((rank, (vec![index + 1], name)));
+                continue;
+            }
+            let groups = shared.entry(name).or_default();
+            match groups.iter_mut().find(|ids| ids.iter().all(|id| places[id - 1] != places[index])) {
+                Some(ids) => ids.push(index + 1),
+                None => groups.push(vec![index + 1]),
+            }
+        }
     }
-    pairs.sort_by_key(|(rank, _)| *rank);
-    pairs.into_iter().map(|(_, pair)| pair).collect()
+    alone.sort_by_key(|(rank, _)| *rank);
+    let shared = shared.into_iter().flat_map(|(name, groups)| groups.into_iter().map(move |ids| (ids, name.clone())));
+    shared.chain(alone.into_iter().map(|(_, pair)| pair)).collect()
 }
 
 /// What the modules of the copy use of each other.
@@ -506,17 +530,43 @@ impl Bench {
     }
 
     /// Run the command once, where each test tries the changes that it reaches one after another in the
-    /// worker that loaded it. It is impossible when the command cannot run in a Vitest that stays.
-    pub fn sweep(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Ran<Swept>> {
+    /// worker that loaded it. It is impossible when the command cannot run in a Vitest that stays. `beside`
+    /// is a bench that sweeps the same trials with other tests at the same time.
+    pub fn sweep(&self, command: &Command, trials: &[Arc<Trial>], beside: Option<&Self>, options: &RunOptions) -> Result<Ran<Swept>> {
         let mut state = self.state.lock().unwrap();
-        let plan = Plan::new(&self.copy.dir)?;
+        let plan = Plan::new(&self.copy.dir, beside.map(|other| sweep::noticed_in(&other.copy.dir)))?;
         let switching = self.switch(&mut state, &plan, trials)?;
-        let mut swept = self.sweep_switched(&mut state, &plan, &switching, command, options)?;
+        let spread = self.spread(command, trials, &switching.places).filter(|_| !options.every_failure);
+        let mut swept = Ran::Impossible;
+        if let Some(spread) = &spread {
+            swept = self.sweep_switched(&mut state, &plan, &switching, Some(spread), command, options)?;
+        }
+        if matches!(swept, Ran::Impossible) {
+            swept = self.sweep_switched(&mut state, &plan, &switching, None, command, options)?;
+        }
         self.switch_back(&mut state, &switching)?;
         if let Ran::Done(swept) = &mut swept {
+            swept.passed = swept.passed.drain().map(|(index, name)| (address(&trials[index]), name)).collect();
             self.find_alike(&state, trials, &switching.places, swept)?;
         }
         Ok(swept)
+    }
+
+    /// The test files whose tests mostly wait for other processes, which many workers can share. For that
+    /// they load the files with each trial, so only a few are.
+    pub fn waiting(&self, tests: &[String]) -> Vec<String> {
+        let modules = self.modules.lock().unwrap();
+        let Some(Modules { uses, .. }) = &*modules else { return Vec::new() };
+        tests.iter().filter(|name| uses.starts_processes(name)).take(MOST_SPREAD).cloned().collect()
+    }
+
+    /// How many workers share the tests of those files.
+    fn spread(&self, command: &Command, trials: &[Arc<Trial>], places: &[Option<usize>]) -> Option<Spread> {
+        let names = self.waiting(command.tests.as_deref()?);
+        let parts = trials.iter().enumerate().flat_map(|(index, trial)| trial.variants.iter().map(move |part| (address(part), index)));
+        let line_of: HashMap<usize, usize> = parts.collect();
+        let lines: Vec<_> = trials.iter().map(|trial| line_of.get(&address(trial)).copied()).collect();
+        (!names.is_empty() && places.iter().any(Option::is_some)).then(|| Spread::new(&self.copy.dir, names, places, &lines))
     }
 
     /// Put the code of each trial beside that of its file.
@@ -546,6 +596,7 @@ impl Bench {
         state: &mut State,
         plan: &Plan,
         Switching { places, files }: &Switching,
+        spread: Option<&Spread>,
         command: &Command,
         options: &RunOptions,
     ) -> Result<Ran<Swept>> {
@@ -553,12 +604,21 @@ impl Bench {
         let mut late: HashSet<usize> = HashSet::new();
         loop {
             let open: Vec<_> = places.iter().enumerate().map(|(index, place)| place.filter(|_| !late.contains(&(index + 1)))).collect();
-            plan.write(root, &open, options.every_failure, &[])?;
-            let ran = self.run_sweep(state, plan, 0, command, options)?;
+            plan.write(root, &open, options.every_failure, &[], spread)?;
+            let ran = self.run_sweep(state, plan, 0, spread, command, options)?;
             let notes = Notes::read(root, &plan.read());
             match ran {
                 Ran::Done(Sweep { tests, repeats }) => {
-                    let mut swept = notes.sum_up(&open, &tests, repeats);
+                    let names = spread.map_or(&[][..], |spread| &spread.names);
+                    let others: Vec<String> = tests.into_iter().filter(|name| !names.contains(name)).collect();
+                    let mut swept = notes.sum_up(&open, &others, repeats);
+                    if spread.is_some() {
+                        // Those that write to the files of the repository could get in each other's way.
+                        let shared =
+                            notes.sum_up_spread(&open, names).filter(|_| repeats && state.written.iter().all(|name| is_config(name)));
+                        let Some(shared) = shared else { return Ok(Ran::Impossible) };
+                        swept.changes.iter_mut().zip(shared).for_each(|(one, other)| *one = sweep::together(Some(one), other));
+                    }
                     self.learn(files, &notes, &swept, repeats);
                     late.iter().for_each(|id| swept.changes[id - 1] = sweep::Noticed::Late);
                     return Ok(Ran::Done(swept));
@@ -581,11 +641,13 @@ impl Bench {
         options: &RunOptions,
     ) -> Result<Vec<sweep::Noticed>> {
         let mut state = self.state.lock().unwrap();
-        let plan = Plan::new(&self.copy.dir)?;
+        let plan = Plan::new(&self.copy.dir, None)?;
         let switching = self.switch(&mut state, &plan, trials)?;
-        let loading = Loading { plan, places: &switching.places, command, swept, options };
+        let loading = Loading { plan, trials, places: &switching.places, command, swept, options };
+        let workers = options.workers.unwrap_or(*WORKERS);
+        self.load_shared(&mut state, &loading, &mut found)?;
         let unsure = found.clone();
-        while self.load_with(&mut state, &loading, *WORKERS, &mut found)? {}
+        while self.load_with(&mut state, &loading, workers, &mut found)? {}
 
         // A test file can also fail for running beside itself, such as when it needs a port. So what
         // failed has to fail again while nothing else runs.
@@ -610,22 +672,42 @@ impl Bench {
         Ok(found)
     }
 
+    /// Load the test files with all changes on at once that they passed with one by one, which seldom fails.
+    /// One that keeps another from being reached is to be tried without that.
+    fn load_shared(&self, state: &mut State, loading: &Loading, found: &mut [sweep::Noticed]) -> Result<()> {
+        let Loading { places, swept, trials, options, .. } = loading;
+        let may_share = |index: usize, name: &str| swept.passed.contains(&(address(&trials[index]), name.to_owned()));
+        let mut tried: HashSet<Pair> = HashSet::new();
+        loop {
+            let mut pairs = pairs_of(found, places, &swept.reached, &may_share);
+            pairs.retain(|pair| pair.0.len() > 1 && tried.insert(pair.clone()));
+            if pairs.is_empty() || options.every_failure {
+                return Ok(());
+            }
+            self.run_pairs(state, loading, options.workers.unwrap_or(*WORKERS), pairs)?.0.leave_out_passed(found);
+        }
+    }
+
     /// Load the test files that `found` is not sure of, and note there what comes of it. Returns whether
     /// to do so again, without a trial that a test does not end with.
     fn load_with(&self, state: &mut State, loading: &Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<bool> {
-        let Loading { plan, places, command, swept, options } = loading;
-        let pairs = pairs_of(found, &swept.reached);
+        let pairs = pairs_of(found, loading.places, &loading.swept.reached, &|_, _| false);
         if pairs.is_empty() {
             return Ok(false);
         }
-        plan.write(&self.copy.dir, places, options.every_failure, &pairs)?;
+        let (loaded, ran) = self.run_pairs(state, loading, workers, pairs)?;
+        loaded.add_loaded(found, loading.places, matches!(ran, Ran::Done(_)));
+        Ok(matches!(ran, Ran::Impossible) && !loaded.late.is_empty())
+    }
+
+    fn run_pairs(&self, state: &mut State, loading: &Loading, workers: usize, pairs: Vec<Pair>) -> Result<(Notes, Ran<Sweep>)> {
+        let Loading { plan, places, command, swept, options, .. } = loading;
+        plan.write(&self.copy.dir, places, options.every_failure, &pairs, None)?;
         let took = pairs.iter().map(|(_, name)| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
         let command = Command { tests: Some(pairs.into_iter().map(|(_, name)| name).collect()), ..(*command).clone() };
         let options = RunOptions { workers: Some(workers), ..(*options).clone() };
-        let ran = self.run_sweep(state, plan, (took * 10.0) as usize + 15_000, &command, &options)?;
-        let loaded = Notes::read(&self.copy.dir, &plan.read());
-        loaded.add_loaded(found, places, matches!(ran, Ran::Done(_)));
-        Ok(matches!(ran, Ran::Impossible) && !loaded.late.is_empty())
+        let ran = self.run_sweep(state, plan, (took * 10.0) as usize + 15_000, None, &command, &options)?;
+        Ok((Notes::read(&self.copy.dir, &plan.read()), ran))
     }
 
     /// Note what the run of the tests without a change tells for later ones.
@@ -656,14 +738,23 @@ impl Bench {
 
     /// `patience` is how long a test file may take with a change on, in milliseconds, or 0 to go by what
     /// it took.
-    fn run_sweep(&self, state: &mut State, plan: &Plan, patience: usize, command: &Command, options: &RunOptions) -> Result<Ran<Sweep>> {
+    fn run_sweep(
+        &self,
+        state: &mut State,
+        plan: &Plan,
+        patience: usize,
+        spread: Option<&Spread>,
+        command: &Command,
+        options: &RunOptions,
+    ) -> Result<Ran<Sweep>> {
         if self.open(state, command)?.is_none() {
             return Ok(Ran::Impossible);
         }
         let changed: Vec<String> = state.written.drain(..).collect();
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let limits = Limits { time: options.timeout.map(duration), cpu: None };
-        let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, (options.workers.unwrap_or(*WORKERS), patience), limits)?;
+        let workers = options.workers.unwrap_or(*WORKERS);
+        let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, (workers, patience), spread, limits)?;
         self.restore(state)?;
         Ok(match answer {
             Answer::Reply(Some(sweep)) => Ran::Done(sweep),
@@ -932,5 +1023,21 @@ impl Bench {
         let read = if is_reporting { read_run(&report, &self.copy.dir)? } else { None };
         let (failed, ran) = read.unzip();
         Ok(Run { status: run.status, output: run.output, timed_out: run.timed_out, failed, ran })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_a_file_once_with_changes_of_other_places_that_it_passes_with() {
+        let unsure = |tests: &[&str]| sweep::Noticed::Unsure(tests.iter().map(|name| (*name).to_owned()).collect());
+        let found = [unsure(&["a", "b"]), unsure(&["a"]), sweep::Noticed::Late, unsure(&["a"]), unsure(&["a"])];
+        let places = [Some(1), Some(2), Some(3), Some(1), Some(4)];
+        // The last one was never on in a run of the file.
+        let pairs = pairs_of(&found, &places, &HashMap::new(), &|index, _| index != 4);
+        let expected = [(vec![1, 2], "a"), (vec![4], "a"), (vec![1], "b"), (vec![5], "a")];
+        assert_eq!(pairs, expected.map(|(ids, name)| (ids, name.to_owned())));
     }
 }

@@ -173,16 +173,17 @@ fn switch(out: &Path) -> String {
   if (!run) {{
     // In a process that a test started, its environment tells which change is on, and where to note this.
     const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
-    const [on, at, file] = JSON.parse(process.env.KARABURI_RUN ?? "[0,0]");
+    const [all, file] = JSON.parse(process.env.KARABURI_RUN ?? "[[]]");
+    const on = new Map(all);
     const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
     const seen = new Set();
     let left = 1e6;
     const reach = (place) => {{
       if (!seen.has(place)) note(place);
       seen.add(place);
-      if (place !== at) return 0;
+      if (!on.has(place)) return 0;
       if (left-- < 0) throw new Error("karaburi: reached too often");
-      return on;
+      return on.get(place);
     }};
     run = globalThis.{NAME}_run = {{ values: new Map(), reach }};
   }}

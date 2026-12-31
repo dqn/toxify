@@ -80,6 +80,13 @@ impl Uses {
         self.modules.extend(spread(files, cores(), read));
     }
 
+    /// Whether a test file starts processes itself, for which its tests mostly wait.
+    pub fn starts_processes(&self, file: &str) -> bool {
+        let is_it = |name: &str| name.strip_prefix("node:").unwrap_or(name) == "child_process";
+        let of = |module: &Module| module.loads.iter().any(|name| is_it(name)) && !module.mocks.iter().any(|(name, _)| is_it(name));
+        self.modules.get(file).is_some_and(of)
+    }
+
     /// The modules to resolve, each with one that asks for it: those that a package has a name for look
     /// the same from everywhere in it.
     pub fn to_resolve(&self) -> Vec<(String, String)> {
@@ -438,6 +445,19 @@ mod tests {
     }
 
     const A: &str = "export function f() { return |1; }\nexport const g = () => f() + 1;\nexport const other = 2;\ninterface I { f: 1 }\n";
+
+    #[test]
+    fn tells_which_files_start_processes_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("starts.ts", "import { spawn } from \"node:child_process\";\n"),
+            ("mocks.ts", "import { spawn } from \"node:child_process\";\nvi.mock(\"node:child_process\");\n"),
+            ("other.ts", "import \"./starts.ts\";\n"),
+        ];
+        files.iter().for_each(|(name, text)| fs::write(dir.path().join(name), text).unwrap());
+        let uses = Uses::read(dir.path(), &files.map(|(name, _)| name.to_owned()));
+        assert_eq!(files.map(|(name, _)| uses.starts_processes(name)), [true, false, false]);
+    }
 
     #[test]
     fn follows_the_names_through_the_modules() {

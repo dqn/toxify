@@ -219,10 +219,17 @@ function testsAmong({ vitest }, { among }) {
   return { files: among.filter((file) => vitest.projects.some((project) => project.matchesTestGlob(file))) };
 }
 
+/** How long a worker that shares tests may take besides ten times the test, in milliseconds. */
+const SHARED = 20_000;
+
 /** End this process once a test has gone on for too long with a change on, which nothing in its worker
- *  can end. The function it returns stops watching. */
-function watch(log, patience) {
+ *  can end, and call `onOver` once nothing is left to do for the tests that workers share. The function
+ *  it returns stops watching. */
+function watch({ log, patience, spread }, others, onOver) {
   const files = new Map();
+  /** How long each shared test takes, and which files are done. */
+  const [shared, over] = [new Map(), new Set()];
+  let [isOver, hasFailed] = [spread.length === 0, false];
   let [size, rest] = [0, ""];
   const look = () => {
     const now = Date.now();
@@ -231,19 +238,35 @@ function watch(log, patience) {
       size += added.length;
       const lines = (rest + added.toString()).split("\n");
       rest = lines.pop();
-      for (const [kind, name, number] of lines.map((line) => JSON.parse(line))) {
+      for (const [kind, name, number, test, more] of lines.map((line) => JSON.parse(line))) {
+        if (kind === "end" || kind === "failing" || kind === "over") over.add(name);
+        if (spread.includes(name)) {
+          hasFailed ||= kind === "failing";
+          if (kind === "before") shared.set(`${name} ${test}`, more);
+          if (kind === "try") files.set(`${name} ${number} ${test}`, { kind, name, number, test, since: now });
+          if (kind === "tried" || kind === "loaded") files.delete(`${name} ${number} ${test}`);
+          continue;
+        }
         // Several workers can run the same file then, each with another change.
         const file = patience ? `${name} ${number}` : name;
         const before = files.get(file);
         files.set(file, { kind, name, number, since: now, took: kind === "test" ? number : (before?.took ?? 0) });
       }
     }
-    const isLate = ({ kind, since, took }) => kind === "try" && now - since > (patience || 5000 + 10 * took);
+    // One that has not ended without a change yet can take as long with it.
+    const limitOf = ({ name, test, took }) =>
+      test === undefined ? patience || 5000 + 10 * took : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
+    const isLate = (one) => one.kind === "try" && now - one.since > limitOf(one);
     const late = [...files.values()].filter(isLate);
-    for (const { name, number } of late) fs.appendFileSync(log, `${JSON.stringify(["late", name, number])}\n`);
+    // It is null for several changes at once, which are then tried one by one.
+    for (const { name, number } of late) fs.appendFileSync(log, `${JSON.stringify(["late", name, Number(number)])}\n`);
     if (late.length > 0) process.exit(1);
+    if (!isOver && (hasFailed || [...spread, ...others].every((name) => over.has(name)))) {
+      isOver = true;
+      onOver();
+    }
   };
-  const timer = setInterval(look, 500);
+  const timer = setInterval(look, spread.length > 0 ? 100 : 500);
   return () => clearInterval(timer);
 }
 
@@ -256,14 +279,27 @@ async function sweep({ vitest, tests, early }, request) {
   if (!TestRunner?.getTestFn || configs.some((config) => config.runner || /^vm/.test(String(config.pool)))) return { tests: null };
   const source = fs.readFileSync(request.sweep, "utf8");
   if (source.includes('"VITEST"')) fs.writeFileSync(request.sweep, source.replace('"VITEST"', JSON.stringify(index)));
-  const specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
+  let specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
+  const shared = specs.filter((spec) => request.spread.includes(spec.moduleId));
+  const others = specs.filter((spec) => !shared.includes(spec));
+  // Those of several projects would have to be told apart.
+  if (shared.length !== request.spread.length) return { tests: null };
+  if (shared.length > 0) {
+    // Each worker that has nothing left to do for the shared ones goes on with the others.
+    const copies = Array.from({ length: request.copies }, () => shared).flat();
+    const first = Math.min(...configs.map((config) => workersOf(config, request) ?? Infinity), copies.length);
+    // One worker would wait for another one.
+    if (first < 2) return { tests: null };
+    specs = [...copies.slice(0, first), ...others, ...copies.slice(first)];
+  }
   const before = configs.map(({ runner, bail, isolate }) => ({ runner, bail, isolate }));
   for (const config of configs) Object.assign(config, { runner: request.sweep, bail: 0, maxWorkers: workersOf(config, request) });
   // With a change on from the start, each test file is the first one in its worker.
   if (request.patience) for (const config of configs) config.isolate = true;
+  for (const { project } of shared) project.config.isolate = true;
   // The order of the files is that in which they most likely notice something.
-  if (request.patience) vitest.getSequencer = () => ({ sort: async (files) => files, shard: async (files) => files });
-  const stop = watch(request.log, request.patience);
+  if (request.patience || shared.length > 0) vitest.getSequencer = () => ({ sort: async (files) => files, shard: async (files) => files });
+  const stop = watch(request, new Set(others.map((spec) => spec.moduleId)), () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}));
   try {
     await vitest.runTestSpecifications(specs);
   } finally {

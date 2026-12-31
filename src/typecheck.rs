@@ -24,6 +24,14 @@ pattern! {
     ERROR = r"(?m)^(.+?)\((\d+),\d+\): (error TS\d+: .*)$";
 }
 
+/// The config that a check writes beside the one of the project.
+const CONFIG: &str = ".karaburi.tsconfig.json";
+
+/// Whether a check wrote the file with this name, and no test.
+pub fn is_config(name: &str) -> bool {
+    name.rsplit('/').next() == Some(CONFIG)
+}
+
 /// The tsconfig.json nearest a file, and the tsc nearest that.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct Compiler {
@@ -42,7 +50,7 @@ pub fn compiler_of(file: &Path) -> Option<Compiler> {
 pub fn config_for(base: &Path, files: &[String]) -> (PathBuf, Value) {
     let options = json!({ "noEmit": true, "emitDeclarationOnly": false, "composite": false, "incremental": false });
     let contents = json!({ "extends": text(base), "compilerOptions": options, "include": [], "files": files });
-    (base.with_file_name(".karaburi.tsconfig.json"), contents)
+    (base.with_file_name(CONFIG), contents)
 }
 
 /// Whether the TypeScript of a tsconfig.json can stay in a process, which it can before version 7.

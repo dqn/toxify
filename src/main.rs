@@ -20,6 +20,7 @@ mod functions;
 mod git;
 mod github;
 mod kept_vitest;
+mod leftovers;
 mod lines;
 mod log;
 mod paths;

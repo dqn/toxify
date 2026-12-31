@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { describe, test } from "vitest";
 import { changes, TSCONFIG, verdicts } from "./lines.ts";
@@ -115,6 +116,67 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
     expect(Object.values(changes(stdout))).toEqual(names.map(() => "types"));
     // Once without a change, and with those that it had tried by then.
     expect(fs.readFileSync(runs, "utf8").length).toBeLessThan(8);
+  });
+
+  const steps = ["a", "b", "c", "d", "e", "f"];
+  const waiting = (lock: string) => ({
+    "src/steps.ts": `export const steps = (names: string[]) => {\n${steps.map((name) => `  names.push("${name}");\n`).join("")}  return names;\n};\n`,
+    "src/main.ts": 'import { steps } from "./steps.ts";\nconst [, , from, to] = process.argv;\nsetTimeout(() => console.log(steps([]).slice(Number(from), Number(to)).join()), 1500);\n',
+    "src/steps.test.ts": testOf(
+      'import { execFile } from "node:child_process";\nimport { mkdirSync, rmdirSync } from "node:fs";\nimport { promisify } from "node:util";',
+      `const run = async (from: number, to: number) => {
+  ${lock && `mkdirSync("${lock}");`}
+  try {
+    return (await promisify(execFile)(process.execPath, ["src/main.ts", String(from), String(to)])).stdout.trim();
+  } finally {
+    ${lock && `rmdirSync("${lock}");`}
+  }
+};
+test("starts", async () => expect(await run(0, 2)).toBe("a,b"));
+test("goes on", async () => expect(await run(2, 4)).toBe("c,d"));
+test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
+    ),
+  });
+  // With the last ones gone, all that the tests ask for is still there.
+  const said = { "2": "killed", "3": "killed", "4": "killed", "5": "killed", "6": "survived", "7": "survived" };
+  const linesOf = (stdout: string) => Object.fromEntries(Object.entries(verdicts(stdout)).map(([line, verdict]) => [line.split(":")[1], verdict]));
+
+  test("spreads tests that wait for other processes over many workers", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    repo.commit(waiting(""));
+    const started = performance.now();
+    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    expect(linesOf(stdout)).toMatchObject(said);
+    expect(stderr).toContain("over many workers");
+    // One after another, the tests alone wait for more than 25 seconds.
+    expect(performance.now() - started).toBeLessThan(15_000);
+  });
+
+  test("does not trust many workers at once with tests that fail beside themselves", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    repo.commit(waiting("lock"));
+    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    expect(linesOf(stdout)).toMatchObject(said);
+  });
+
+  test("leaves no process behind that does not end with a change", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    const mark = `karaburi-left-${process.pid}`;
+    repo.commit({
+      "src/main.ts": "const timer = setInterval(() => {}, 100);\nsetTimeout(() => {\n  clearInterval(timer);\n}, 300);\n",
+      "src/main.test.ts": testOf(
+        'import { spawn } from "node:child_process";',
+        `test("ends", async () => {
+  // One in a session of its own does not end with the process that started it.
+  const child = spawn(process.execPath, ["src/main.ts", "${mark}"], { detached: true });
+  expect(await new Promise((resolve) => child.once("close", resolve))).toBe(0);
+});`,
+      ),
+    });
+    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    expect(linesOf(stdout)).toMatchObject({ "3": "killed" });
+    const left = spawnSync("ps", ["-Awwo", "command="], { encoding: "utf8" }).stdout.split("\n").filter((command) => command.endsWith(`src/main.ts ${mark}`));
+    expect(left).toEqual([]);
   });
 
   test("goes on without a change that a test does not end with", async ({ expect }) => {

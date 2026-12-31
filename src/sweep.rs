@@ -42,21 +42,29 @@ pub struct Swept {
     pub reached: HashMap<String, usize>,
     /// How many tests ran.
     pub ran: usize,
+    /// The test files that pass with a change when it is turned on after they loaded. A change is told by
+    /// its number, counted from 0, and by the address of its trial once that is known.
+    pub passed: HashSet<(usize, String)>,
 }
 
 /// Where a byte for each change, of which the first is for none, tells whether a test noticed it (1), or
 /// it is left out (2).
 const NOTICED: &str = "karaburi-noticed";
 
+/// That file for the runs that go on in a copy.
+pub fn noticed_in(root: &Path) -> PathBuf {
+    root.join(".git").join(NOTICED)
+}
+
 /// The changes, counted from 0, that no test noticed yet in the run that goes on in the copy.
 pub fn unnoticed(root: &Path) -> Vec<usize> {
-    let noticed = fs::read(root.join(".git").join(NOTICED)).unwrap_or_default();
+    let noticed = fs::read(noticed_in(root)).unwrap_or_default();
     noticed.iter().skip(1).enumerate().filter(|(_, byte)| **byte == 0).map(|(index, _)| index).collect()
 }
 
 /// Have the run that goes on in the copy leave out these changes, counted from 0.
 pub fn leave_out(root: &Path, changes: &[usize]) -> Result<()> {
-    let noticed = OpenOptions::new().write(true).open(root.join(".git").join(NOTICED))?;
+    let noticed = OpenOptions::new().write(true).open(noticed_in(root))?;
     Ok(changes.iter().try_for_each(|index| noticed.write_all_at(&[2], *index as u64 + 1))?)
 }
 
@@ -66,11 +74,51 @@ pub struct Plan {
     plan: PathBuf,
     log: PathBuf,
     noticed: PathBuf,
+    /// Whether that is the file of a run in another copy.
+    is_shared: bool,
     claims: PathBuf,
 }
 
-/// A change, counted from 1, and a test file to load with it on.
-pub type Pair = (usize, String);
+/// How many workers share the tests of a file without a change.
+const WITHOUT: usize = 4;
+
+/// For how many of its tests each change is expected to need a worker at most. What is left of them has
+/// to load again.
+const TESTS: usize = 20;
+
+/// The test files whose tests many workers share, each of which has one change on from the start.
+#[derive(Serialize)]
+pub struct Spread {
+    #[serde(skip)]
+    pub names: Vec<String>,
+    files: Vec<PathBuf>,
+    /// The changes to try, which are counted from 1.
+    changes: Vec<usize>,
+    /// For each change, the line that it is a part of, or 0. The first is for none.
+    lines: Vec<usize>,
+    before: usize,
+}
+
+impl Spread {
+    /// `root` is a copy, and `lines` has the line that each change is a part of. They are counted from 0.
+    pub fn new(root: &Path, names: Vec<String>, places: &[Option<usize>], lines: &[Option<usize>]) -> Self {
+        Self {
+            files: names.iter().map(|name| root.join(name)).collect(),
+            names,
+            changes: places.iter().enumerate().filter(|(_, place)| place.is_some()).map(|(index, _)| index + 1).collect(),
+            lines: [0].into_iter().chain(lines.iter().map(|line| line.map_or(0, |line| line + 1))).collect(),
+            before: WITHOUT,
+        }
+    }
+
+    /// How many workers there is something to do for at most, for each of the files.
+    pub fn most(&self) -> usize {
+        self.before + (self.changes.len() + 2) * TESTS
+    }
+}
+
+/// Changes, counted from 1, and a test file to load with all of them on.
+pub type Pair = (Vec<usize>, String);
 
 /// What the runner reads.
 #[derive(Serialize)]
@@ -84,19 +132,21 @@ struct Contents<'a> {
     /// Whether to go on with a change that a test noticed.
     every: bool,
     /// When there are any, each worker takes one, of which it notes that in the directory `claims`.
-    pairs: Vec<(usize, PathBuf)>,
+    pairs: Vec<(&'a [usize], PathBuf)>,
     claims: &'a Path,
+    spread: Option<&'a Spread>,
 }
 
 impl Plan {
-    /// `root` is a copy.
-    pub fn new(root: &Path) -> Result<Self> {
+    /// `root` is a copy. `noticed` is the file of a run in another one with the same changes at the same time.
+    pub fn new(root: &Path, noticed: Option<PathBuf>) -> Result<Self> {
         let file = |name: &str| root.join(".git").join(name);
         let own = Self {
             runner: file("karaburi-runner.mjs"),
             plan: file("karaburi-plan.json"),
             log: file("karaburi-log"),
-            noticed: file(NOTICED),
+            is_shared: noticed.is_some(),
+            noticed: noticed.unwrap_or_else(|| noticed_in(root)),
             claims: file("karaburi-claims"),
         };
         fs::write(&own.runner, RUNNER.replace("\"PLAN\"", &serde_json::to_string(&own.plan).expect("a path is JSON")))?;
@@ -110,19 +160,21 @@ impl Plan {
 
     /// Get ready for a run. `places` has the place of each change. With `pairs`, each run of a test file
     /// has the change on from the start.
-    pub fn write(&self, root: &Path, places: &[Option<usize>], every: bool, pairs: &[Pair]) -> Result<()> {
+    pub fn write(&self, root: &Path, places: &[Option<usize>], every: bool, pairs: &[Pair], spread: Option<&Spread>) -> Result<()> {
         let most = places.iter().flatten().max().copied().unwrap_or(0);
         let mut changes = vec![Vec::new(); most + 1];
         for (index, place) in places.iter().enumerate() {
             place.iter().for_each(|place| changes[*place].push(index + 1));
         }
         let places = [None].into_iter().chain(places.iter().copied()).collect::<Vec<_>>();
-        fs::write(&self.noticed, vec![0; places.len()])?;
+        if !(self.is_shared && self.noticed.exists()) {
+            fs::write(&self.noticed, vec![0; places.len()])?;
+        }
         fs::write(&self.log, "")?;
         let _ = fs::remove_dir_all(&self.claims);
         fs::create_dir(&self.claims)?;
-        let pairs = pairs.iter().map(|(id, name)| (*id, root.join(name))).collect();
-        let contents = Contents { log: &self.log, noticed: &self.noticed, places, changes, every, pairs, claims: &self.claims };
+        let pairs = pairs.iter().map(|(ids, name)| (ids.as_slice(), root.join(name))).collect();
+        let contents = Contents { log: &self.log, noticed: &self.noticed, places, changes, every, pairs, claims: &self.claims, spread };
         fs::write(&self.plan, serde_json::to_vec(&contents).expect("the plan is JSON"))?;
         Ok(())
     }
@@ -139,9 +191,49 @@ pub struct Notes {
     /// The places that something other than a test reached, apart from the loading of test files.
     apart: HashSet<usize>,
     /// The test files that pass when they are loaded with a change on.
-    passed: HashSet<Pair>,
+    passed: HashSet<(usize, String)>,
     /// The changes with which a test does not end.
     pub late: HashSet<usize>,
+    spread: HashMap<String, SpreadNotes>,
+}
+
+/// What the workers that share the tests of a file say.
+#[derive(Default)]
+struct SpreadNotes {
+    /// How many tests there are.
+    tests: Option<usize>,
+    /// The places that each test reaches without a change.
+    before: HashMap<usize, HashSet<usize>>,
+    /// The tests that pass by themselves while another worker runs them too, or "load" for what is
+    /// outside of the tests.
+    again: HashSet<String>,
+    /// The tests that pass with a change.
+    with: HashSet<(usize, usize)>,
+    /// The places reached outside of the tests, by the change with which nothing failed there.
+    whole: HashMap<usize, HashSet<usize>>,
+    noticed: HashMap<usize, Vec<(String, Failure)>>,
+}
+
+impl SpreadNotes {
+    /// Whether every test passed without a change.
+    fn is_complete(&self) -> bool {
+        self.whole.contains_key(&0) && self.tests == Some(self.before.len())
+    }
+
+    /// What the tests notice of a change that need no other test, and do not get in their own way.
+    fn failures(&self, id: usize) -> impl Iterator<Item = &Failure> {
+        let noticed = self.noticed.get(&id).into_iter().flatten();
+        noticed.filter(|(test, _)| self.again.contains(test)).map(|(_, failure)| failure)
+    }
+
+    /// Whether the tests reach a place, or None when some of those that do did not pass with the change.
+    fn reaches(&self, id: usize, place: usize) -> Option<bool> {
+        let is_outside = self.whole.get(&0).is_some_and(|places| places.contains(&place));
+        let mut reaching = self.before.iter().filter(|(_, reached)| is_outside || reached.contains(&place)).peekable();
+        let is_reached = is_outside || reaching.peek().is_some();
+        let passes = reaching.all(|(number, _)| self.with.contains(&(id, *number)));
+        (passes && !self.noticed.contains_key(&id) && (!is_outside || self.whole.contains_key(&id))).then_some(is_reached)
+    }
 }
 
 #[derive(Default)]
@@ -155,6 +247,32 @@ struct FileNotes {
     noticed: HashMap<usize, Vec<Failure>>,
     /// Whether a test failed without a change after it had passed.
     spoilt: bool,
+}
+
+impl Swept {
+    /// Add what other test files say, apart from the changes.
+    pub fn add(&mut self, other: Self) {
+        self.took.extend(other.took);
+        self.failing.extend(other.failing);
+        self.reached.extend(other.reached);
+        self.ran += other.ran;
+        self.passed.extend(other.passed);
+    }
+}
+
+/// What two sets of tests say of the same change.
+pub fn together(one: Option<&Noticed>, other: Noticed) -> Noticed {
+    match (one, other) {
+        (None, other) | (_, other @ (Noticed::By(_) | Noticed::Late)) => other,
+        (Some(one @ (Noticed::By(_) | Noticed::Late)), _) => one.clone(),
+        (Some(Noticed::Unsure(tests)), Noticed::Unsure(others)) => Noticed::Unsure([tests.as_slice(), &others].concat()),
+        (Some(Noticed::Unsure(tests) | Noticed::Alone(tests)), Noticed::Unsure(others) | Noticed::Alone(others)) => {
+            Noticed::Alone([tests.as_slice(), &others].concat())
+        }
+        (Some(one @ (Noticed::Unsure(_) | Noticed::Alone(_))), _) => one.clone(),
+        (_, other @ (Noticed::Unsure(_) | Noticed::Alone(_))) => other,
+        (Some(Noticed::Not { is_reached: one }), Noticed::Not { is_reached: other }) => Noticed::Not { is_reached: *one || other },
+    }
 }
 
 impl Notes {
@@ -173,6 +291,7 @@ impl Notes {
                 continue;
             }
             let name = name_in(root, entry[1].as_str().unwrap_or_default());
+            let spread = own.spread.entry(name.clone()).or_default();
             let notes = own.files.entry(name.clone()).or_default();
             match kind {
                 "test" => {
@@ -185,14 +304,34 @@ impl Notes {
                 // One that the file does not reach then says nothing.
                 "passed" if entry[3] == true => own.passed.extend(number(2).map(|id| (id, name))),
                 "spoilt" => notes.spoilt = true,
-                "noticed" => {
+                "tests" => spread.tests = number(3),
+                "before" => {
+                    notes.took += entry[4].as_f64().unwrap_or(0.0);
+                    notes.ran += 1;
+                    notes.reached.extend(numbers(5));
+                    spread.before.extend(number(3).map(|test| (test, numbers(5).into_iter().collect())));
+                }
+                "again" => spread.again.extend([entry[3].to_string()]),
+                "with" if entry[4] == true => spread.with.extend(number(2).zip(number(3))),
+                "whole" => {
+                    notes.reached.extend(numbers(3));
+                    number(2).into_iter().for_each(|id| spread.whole.entry(id).or_default().extend(numbers(3)));
+                }
+                "noticed" | "fails" => {
+                    let is_spread = kind == "fails";
+                    let about = &entry[if is_spread { 4 } else { 3 }];
                     let failure = Failure {
                         file: name,
-                        line: entry[3]["line"].as_u64().unwrap_or(0) as usize,
-                        name: entry[3]["name"].as_str().unwrap_or_default().to_owned(),
-                        message: first_line(entry[3]["message"].as_str().unwrap_or_default(), &within),
+                        line: about["line"].as_u64().unwrap_or(0) as usize,
+                        name: about["name"].as_str().unwrap_or_default().to_owned(),
+                        message: first_line(about["message"].as_str().unwrap_or_default(), &within),
                     };
-                    number(2).into_iter().for_each(|id| notes.noticed.entry(id).or_default().push(failure.clone()));
+                    let Some(id) = number(2) else { continue };
+                    if is_spread {
+                        spread.noticed.entry(id).or_default().push((entry[3].to_string(), failure));
+                    } else {
+                        notes.noticed.entry(id).or_default().push(failure);
+                    }
                 }
                 "end" => {
                     notes.has_ended = true;
@@ -209,7 +348,18 @@ impl Notes {
         self.files.values().any(|notes| notes.reached.contains(&place) || notes.outside.contains(&place))
     }
 
-    /// Add what a run with pairs says. `has_ended` tells whether all of them ran.
+    /// Leave out the test files that pass with the changes on that they were loaded with.
+    pub fn leave_out_passed(&self, changes: &mut [Noticed]) {
+        for (index, noticed) in changes.iter_mut().enumerate() {
+            let Noticed::Unsure(tests) = noticed else { continue };
+            tests.retain(|name| !self.passed.contains(&(index + 1, name.clone())));
+            if tests.is_empty() {
+                *noticed = Noticed::Not { is_reached: true };
+            }
+        }
+    }
+
+    /// Add what a run with one change for each pair says. `has_ended` tells whether all of them ran.
     pub fn add_loaded(&self, changes: &mut [Noticed], places: &[Option<usize>], has_ended: bool) {
         for (index, noticed) in changes.iter_mut().enumerate() {
             let (id, Noticed::Unsure(tests)) = (index + 1, &*noticed) else { continue };
@@ -228,6 +378,33 @@ impl Notes {
                 Noticed::Alone(tests.clone())
             };
         }
+    }
+
+    /// What the workers that shared the tests of these files say of the changes, or None when the tests do
+    /// not pass that way without a change.
+    pub fn sum_up_spread(&self, places: &[Option<usize>], tests: &[String]) -> Option<Vec<Noticed>> {
+        let files: Vec<(&String, &SpreadNotes)> = tests.iter().map(|name| Some((name, self.spread.get(name)?))).collect::<Option<_>>()?;
+        if files.iter().any(|(name, notes)| self.files[*name].is_failing || !notes.is_complete()) {
+            return None;
+        }
+        let of = |(index, place): (usize, &Option<usize>)| {
+            let id = index + 1;
+            let failures: Vec<Failure> = files.iter().flat_map(|(_, notes)| notes.failures(id)).cloned().collect();
+            if self.late.contains(&id) {
+                return Noticed::Late;
+            } else if !failures.is_empty() {
+                return Noticed::By(in_order(failures));
+            }
+            let Some(place) = place.filter(|place| !self.apart.contains(place)) else { return Noticed::Alone(tests.to_vec()) };
+            let reaches: Vec<_> = files.iter().map(|(name, notes)| (*name, notes.reaches(id, place))).collect();
+            let unsure: Vec<String> = reaches.iter().filter(|(_, reaches)| reaches.is_none()).map(|(name, _)| (*name).clone()).collect();
+            if unsure.is_empty() {
+                Noticed::Not { is_reached: reaches.iter().any(|(_, reaches)| *reaches == Some(true)) }
+            } else {
+                Noticed::Unsure(unsure)
+            }
+        };
+        Some(places.iter().enumerate().map(of).collect())
     }
 
     /// What it all says of the changes. `tests` are the files that were to run, and `repeats` tells
@@ -260,7 +437,14 @@ impl Notes {
                 |name: &&String| Some(*name) == most || self.files.get(*name).is_none_or(|notes| !has_tried(notes) || notes.took < LONG);
             Noticed::Unsure(reaching.into_iter().filter(is_wanted).cloned().collect())
         };
+        let mut passed = HashSet::new();
+        for (name, notes) in self.files.iter().filter(|(_, notes)| notes.has_ended && !notes.spoilt) {
+            let is_tried = |place: &usize| notes.reached.contains(place) && !notes.outside.contains(place);
+            let tried = places.iter().enumerate().filter(|(_, place)| place.as_ref().is_some_and(is_tried));
+            passed.extend(tried.filter(|(index, _)| !notes.noticed.contains_key(&(index + 1))).map(|(index, _)| (index, name.clone())));
+        }
         Swept {
+            passed,
             changes: places.iter().enumerate().map(of).collect(),
             took: self.files.iter().map(|(name, notes)| (name.clone(), notes.took)).collect(),
             failing: tests.iter().filter(|name| failing(name)).cloned().collect(),
@@ -292,6 +476,32 @@ mod tests {
         assert!(matches!(&found[0], Noticed::Unsure(tests) if tests[..] == ["all.test.ts", "quick.test.ts"]), "{found:?}");
         assert!(matches!(&found[1], Noticed::Unsure(tests) if tests[..] == ["one.test.ts"]), "{found:?}");
         assert!(matches!(found[2], Noticed::Not { is_reached: false }), "{found:?}");
+    }
+
+    #[test]
+    fn counts_what_a_shared_test_notices_once_it_also_passes_beside_itself() {
+        let log = r#"["tests","/copy/slow.test.ts",0,3]
+["before","/copy/slow.test.ts",0,0,1500,[1,2]]
+["before","/copy/slow.test.ts",0,1,1500,[1,3]]
+["before","/copy/slow.test.ts",0,2,1500,[]]
+["whole","/copy/slow.test.ts",0,[]]
+["fails","/copy/slow.test.ts",1,"0",{"line":4,"name":"one","message":"wrong"}]
+["fails","/copy/slow.test.ts",2,"1",{"line":9,"name":"two","message":"wrong"}]
+["again","/copy/slow.test.ts",0,"0"]
+["with","/copy/slow.test.ts",3,1,true]
+["whole","/copy/slow.test.ts",3,[]]
+"#;
+        let notes = Notes::read(Path::new("/copy"), log);
+        let tests = ["slow.test.ts".to_owned()];
+        let found = notes.sum_up_spread(&[Some(1), Some(1), Some(3), Some(2), Some(4)], &tests).unwrap();
+        assert!(matches!(&found[0], Noticed::By(failures) if failures[0].name == "one"), "{found:?}");
+        assert!(matches!(&found[1], Noticed::Unsure(_)), "{found:?}");
+        assert!(matches!(&found[2], Noticed::Not { is_reached: true }), "{found:?}");
+        assert!(matches!(&found[3], Noticed::Unsure(_)), "not tried: {found:?}");
+        assert!(matches!(&found[4], Noticed::Not { is_reached: false }), "{found:?}");
+
+        let failing = Notes::read(Path::new("/copy"), &format!("{log}[\"failing\",\"/copy/slow.test.ts\"]\n"));
+        assert!(failing.sum_up_spread(&[Some(1)], &tests).is_none());
     }
 
     #[test]

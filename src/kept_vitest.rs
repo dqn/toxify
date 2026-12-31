@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::child::{Answer, Env, Limits, Runner, Started};
 use crate::errors::Result;
 use crate::paths::{name_in, node, text};
-use crate::sweep::Plan;
+use crate::sweep::{Plan, Spread};
 use crate::text::{first_line, pattern};
 use crate::vitest::{Failure, ListedTest, Names, by_file, in_order, is_vitest, reporting_to};
 
@@ -49,6 +49,9 @@ struct SweepRequest {
     workers: usize,
     /// How long a test file may take with a change on, in milliseconds, or 0 to go by what it took.
     patience: usize,
+    /// The test files whose tests many workers share, and how many workers that can be for each.
+    spread: Vec<String>,
+    copies: usize,
 }
 
 #[derive(Serialize)]
@@ -217,6 +220,7 @@ impl KeptVitest {
         tests: Option<&[String]>,
         plan: &Plan,
         (workers, patience): (usize, usize),
+        spread: Option<&Spread>,
         limits: Limits,
     ) -> Result<Answer<Option<Sweep>>> {
         let request = SweepRequest {
@@ -226,6 +230,8 @@ impl KeptVitest {
             log: plan.log().to_owned(),
             workers,
             patience,
+            spread: spread.map_or_else(Vec::new, |spread| self.absolute(&spread.names)),
+            copies: spread.map_or(0, Spread::most),
         };
         Ok(match self.process.ask::<SweepReply>(&request, limits)? {
             Answer::Reply(SweepReply { tests, repeats }) => {

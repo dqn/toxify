@@ -215,8 +215,17 @@ left out as they go on.
 A test that passes with a change can do so for what an earlier one left, such
 as in a cache, and code that runs as a module loads has run by then. So what survives counts only after
 the test files that reach it load with the change on from the start, in workers of their own. Of the
-files that take more than a second, only the one that runs the most of the code does so. What fails there
-has to fail again with nothing else running, since a test file can fail for running beside itself.
+files that take more than a second, only the one that runs the most of the code does so. A file first
+loads with all of those changes on at once, and with each one only where that fails or one change hides
+another. What fails there has to fail again with nothing else running, since a test file can fail for
+running beside itself.
+
+Tests of a file that imports `child_process` mostly wait for other processes. So many workers share them,
+up to the `maxWorkers` of your config: each loads the file with one change on from the start, and runs one
+of the tests, or several quick ones. What a test notices there only counts when it also passes without the
+change as the only test of its worker, while another worker runs it too. When a test fails that way, as one
+does that needs a port or another test before it, the file runs in one worker as above. Meanwhile, the
+other test files that use the code run in a second copy, unless there is a `--budget`.
 
 What needs a run of its own is tried by itself: a change to what the config or a global setup can load,
 to what a test runs in a process that does not get its environment, or where the tests use a runner or a
@@ -322,7 +331,8 @@ and fail only when `karaburi` cannot tell:
   rebuilt.
 - `*.test-d.ts` files are not run.
 - Without the change, a test can leave a process running that the change would have stopped.
-  `karaburi` stops what a command leaves, except a process started in a group of its own.
+  `karaburi` stops what a command leaves. On macOS, it does not find a program of the system, such as
+  `/bin/sleep`, that a test started in a group of its own.
 - A test that writes to `node_modules`, or to an ignored directory that is too large to copy, can
   write to the one in your checkout.
 - The installed packages are the checkout's, whatever the commit's lockfile says. pnpm does not

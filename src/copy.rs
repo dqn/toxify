@@ -12,6 +12,7 @@ use rustix::fs::Timespec;
 use crate::disk::{WORKERS, clone, delete, replace, set_time, time_of, unless_gone};
 use crate::errors::{Error, Result, log};
 use crate::git::{Git, names};
+use crate::leftovers;
 use crate::paths::{is_outside, normalize, relative, text as path_text};
 use crate::task::{Task, at_once, spread, walk};
 use crate::text::{group_by, pattern};
@@ -345,6 +346,7 @@ impl Copy {
     }
 
     pub fn remove(&self) {
+        leftovers::end_with(&temporary_of(&self.dir));
         remove(&self.dir);
     }
 
