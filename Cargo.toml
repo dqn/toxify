@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
 oxc_allocator = "=0.163.0"
 oxc_ast = "=0.163.0"
 oxc_ast_visit = "=0.163.0"

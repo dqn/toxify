@@ -63,6 +63,10 @@ A `?` says nothing about the test. Take `karaburi lines` for the files the chang
 Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services, and
 `karaburi` runs each test two or three times.
 
+To save its start, those runs share one Vitest (Vitest 4 or later). A run that this could mislead has a
+new one: when the config or a global setup can load a reverted file, or a plugin gives a reverted file
+as it was before.
+
 Options and exit statuses are in `karaburi --help`.
 
 ## Line by line
@@ -189,7 +193,7 @@ that could tell more: when the config or a global setup can load the changed fil
 nothing has shown that the running one sees changes to it. At the end the tests that failed have to
 pass there without a change; otherwise those changes are tried again, each in a new Vitest.
 `--fresh` starts a new one for every run. The type check runs beside the tests, and keeps one
-TypeScript running up to version 6.
+TypeScript running up to version 6, as the one of `karaburi` does.
 
 `--skip <file>:<lines>` leaves lines out. With `--budget <seconds>`, `karaburi lines` stops before
 runs that would take longer. For a command it then names the parts to run one after another, such as
@@ -208,8 +212,9 @@ helper. Each run prints both lists to stderr. Correct them with `--source <paths
 
 ## Where it runs
 
-`karaburi` checks the commit out into a temporary directory, runs the tests there, and deletes it.
-It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
+`karaburi` checks the commit out into a temporary directory, runs the tests there, and deletes it. On
+macOS, it clones the files that your checkout has as they are in the commit, which is faster and takes
+no space. It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
 given a commit. The copy links to the installed packages, and has copies of everything else Git
 ignores, such as build output, so what a test writes there is gone with it. An ignored file or
 directory of more than 200 MB or 2,000 entries is linked to instead, and each run names those. A link

@@ -1,54 +1,184 @@
-/** Type-checks files in one process, as often as karaburi asks over its file 3, with a TypeScript before 7. */
+/** Tells which changes to files make their types worse, in one process, as often as karaburi asks over its
+ *  file 3, with a TypeScript before 7. */
 import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import v8 from "node:v8";
+
+// Each check leaves much behind. This takes a third less memory, and no more time.
+v8.setFlagsFromString("--heap-growing-percent=30");
 
 const [root] = process.argv.slice(2);
-/** What to take for the text of some files, by absolute path. */
+/** What to take for the text of some files as they are, by absolute path. */
 const texts = new Map();
 const projects = new Map();
 
-function open({ base, config: { file, contents } }) {
-  const ts = createRequire(base)("typescript");
-  const given = (name) => texts.get(path.resolve(name));
-  const system = { ...ts.sys, getCurrentDirectory: () => root, readFile: (name, encoding) => given(name) ?? ts.sys.readFile(name, encoding) };
-  const parse = (files) => ts.parseJsonConfigFileContent({ ...contents, files }, system, path.dirname(base), undefined, file);
-  const { options } = parse([]);
-  const host = ts.createIncrementalCompilerHost(options, system);
-  const read = host.getSourceFile.bind(host);
-  const known = new Map();
-  host.getSourceFile = (name, ...rest) => {
-    const text = given(name);
-    const before = known.get(name);
-    if (before && before.text === text) return before.source;
-    const source = read(name, ...rest);
-    known.set(name, { text, source });
-    return source;
-  };
-  let program;
-  return (files) => {
-    const { fileNames, errors } = parse(files);
-    program = ts.createSemanticDiagnosticsBuilderProgram(fileNames, options, host, program, errors);
-    return errorsOf(program).flatMap(({ file, start, messageText, code }) => {
-      if (!file) return [];
-      const name = path.relative(root, file.fileName).split(path.sep).join("/");
-      const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
-      return [{ file: name, line: file.getLineAndCharacterOfPosition(start ?? 0).line + 1, message: `error TS${code}: ${message}` }];
+/** What is known of the files without a change. It is asked for only as far as a change needs it. */
+class Before {
+  #ts;
+  #host;
+  #known = new Map();
+
+  constructor(ts, host, program) {
+    this.#ts = ts;
+    this.#host = host;
+    this.program = program;
+  }
+
+  #once(key, make) {
+    if (!this.#known.has(key)) this.#known.set(key, make());
+    return this.#known.get(key);
+  }
+
+  /** `kind` names a method of a program that gives diagnostics. */
+  errors(kind, name) {
+    return this.#once(`${kind} ${name}`, () => keysOf(this.#ts, this.program[kind](name && this.program.getSourceFile(name))));
+  }
+
+  shape(name) {
+    return this.#once(`shape ${name}`, () => shapeOf(this.program, name));
+  }
+
+  /** The other files that depend on a file, the given ones first, since those are the likeliest to break. */
+  dependents(name, given) {
+    return this.#once(`dependents ${name}`, () => {
+      const builder = this.#ts.createSemanticDiagnosticsBuilderProgram(this.program, this.#host);
+      const { fileName } = this.program.getSourceFile(name);
+      const all = this.program.getSourceFiles();
+      // It tells all files for one whose declarations are global, which every file can depend on.
+      const isGlobal = builder.getAllDependencies(this.program.getSourceFile(name)).length === all.length;
+      const found = all.filter((file) => file.fileName !== fileName && (isGlobal || builder.getAllDependencies(file).includes(fileName)));
+      const [first, others] = [true, false].map((isGiven) => found.filter((file) => given.includes(file.fileName) === isGiven));
+      return [...first, ...others].map((file) => file.fileName);
     });
-  };
+  }
 }
 
-/** What tsc prints, which leaves out what a later step finds when an earlier one finds something. */
-function errorsOf(program) {
-  const parsed = program.getConfigFileParsingDiagnostics();
-  const syntactic = program.getSyntacticDiagnostics();
-  if (syntactic.length > 0) return [...parsed, ...syntactic];
-  const general = [...program.getOptionsDiagnostics(), ...program.getGlobalDiagnostics()];
-  if (general.length > 0) return [...parsed, ...general];
-  const semantic = program.getSemanticDiagnostics();
-  if (semantic.length > 0 || !program.getCompilerOptions().declaration) return [...parsed, ...semantic];
-  return [...parsed, ...program.getDeclarationDiagnostics()];
+/** The declarations that other files see, or undefined when that cannot be told. */
+function shapeOf(program, name) {
+  let shape;
+  const write = (_name, text, _mark, _onError, _files, data) => (shape = data?.diagnostics?.length ? undefined : text);
+  // The last argument has it write them whatever the options are, as TypeScript does for its own incremental builds.
+  program.emit(program.getSourceFile(name), write, undefined, true, undefined, true);
+  return shape;
+}
+
+/** What tells the errors in files from each other, as the output of tsc does. */
+function keysOf(ts, diagnostics) {
+  return new Set(
+    diagnostics.flatMap(({ file, start, messageText, code }) => {
+      if (!file) return [];
+      const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
+      return [JSON.stringify([file.fileName, file.getLineAndCharacterOfPosition(start ?? 0).line, code, message])];
+    }),
+  );
+}
+
+function open({ base, config: { file: config, contents } }) {
+  const ts = createRequire(base)("typescript");
+  let changed;
+  const given = (name) => {
+    const full = path.resolve(name);
+    return full === changed?.file ? changed.text : texts.get(full);
+  };
+  const system = { ...ts.sys, getCurrentDirectory: () => root, readFile: (name, encoding) => given(name) ?? ts.sys.readFile(name, encoding) };
+  const parse = (files) => ts.parseJsonConfigFileContent({ ...contents, files }, system, path.dirname(base), undefined, config);
+  const { options } = parse([]);
+  const sources = new Map();
+  /** It remembers which files there are. */
+  const createHost = () => {
+    const created = ts.createIncrementalCompilerHost(options, system);
+    const read = created.getSourceFile.bind(created);
+    created.getSourceFile = (name, ...rest) => {
+      if (path.resolve(name) === changed?.file) return read(name, ...rest);
+      if (!sources.has(name)) sources.set(name, read(name, ...rest));
+      return sources.get(name);
+    };
+    return created;
+  };
+  let host = createHost();
+  const create = (files, oldProgram) => {
+    const { fileNames, errors } = parse(files);
+    return ts.createProgram({ rootNames: fileNames, options, host, oldProgram, configFileParsingDiagnostics: errors });
+  };
+
+  let last;
+  /** Only the last one stays, since each takes much memory. */
+  const beforeFor = (files) => {
+    const key = files.join("\0");
+    if (last?.key !== key) last = { key, before: new Before(ts, host, create(files, last?.before.program)) };
+    return last.before;
+  };
+
+  /** Whether tsc prints an error for the change that it does not print without it. */
+  const worsens = (before, files, file) => {
+    const after = create(files, before.program);
+    const isNew = (diagnostics, known) => [...keysOf(ts, diagnostics)].some((key) => !known.has(key));
+    const source = after.getSourceFile(file);
+    if (!source) return false;
+    // It leaves out what a later step finds when an earlier one finds something.
+    const syntactic = after.getSyntacticDiagnostics(source);
+    const already = before.errors("getSyntacticDiagnostics");
+    if (syntactic.length > 0 || already.size > 0) return isNew(syntactic, already);
+    const general = ["getOptionsDiagnostics", "getGlobalDiagnostics"].map((kind) => [after[kind](), before.errors(kind)]);
+    if (general.some(([found]) => found.length > 0)) return general.some(([found, known]) => isNew(found, known));
+
+    const isWorse = (kind, name) => {
+      const found = after.getSourceFile(name);
+      return found !== undefined && isNew(after[kind](found), before.errors(kind, name));
+    };
+    if (isWorse("getSemanticDiagnostics", file)) return true;
+    const shape = shapeOf(after, file);
+    const affected = [file];
+    // What depends on the file sees nothing of it but its declarations.
+    if (shape === undefined || shape !== before.shape(file)) affected.push(...before.dependents(file, files));
+    if (affected.some((name) => isWorse("getSemanticDiagnostics", name))) return true;
+    if (!options.declaration || !affected.some((name) => isWorse("getDeclarationDiagnostics", name))) return false;
+    return after.getSemanticDiagnostics().length === 0;
+  };
+
+  /** What tsc prints for some of the files, as they are now. */
+  const errorsIn = (names) => {
+    // Without the last program, since files can have come and gone.
+    const program = create(names);
+    const each = (kind) => names.flatMap((name) => program[kind](program.getSourceFile(name)));
+    // It leaves out what a later step finds when an earlier one finds something.
+    const steps = [
+      () => program.getSyntacticDiagnostics(),
+      () => [...program.getOptionsDiagnostics(), ...program.getGlobalDiagnostics()],
+      () => each("getSemanticDiagnostics"),
+      () => {
+        const found = options.declaration ? each("getDeclarationDiagnostics") : [];
+        return found.length === 0 || program.getSemanticDiagnostics().length > 0 ? [] : found;
+      },
+    ];
+    let found = [];
+    for (const step of steps) if (found.length === 0) found = step();
+    return ts.sortAndDeduplicateDiagnostics(found.filter(({ file }) => file)).map(({ file, start, messageText, code }) => {
+      const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
+      const line = file.getLineAndCharacterOfPosition(start ?? 0).line + 1;
+      return { file: path.resolve(root, file.fileName), line, message: `error TS${code}: ${message}` };
+    });
+  };
+
+  return ({ config: { contents: { files } }, file, text, errors, changed: others = [] }) => {
+    changed = undefined;
+    if (errors) {
+      if (others.length > 0) host = createHost();
+      for (const name of others) sources.delete(name);
+      return errorsIn(errors).filter((error) => errors.includes(error.file));
+    }
+    const before = beforeFor(files);
+    if (!before.program.getSourceFile(file)) return false;
+    if (text === null) {
+      before.errors("getSemanticDiagnostics", file);
+      before.shape(file);
+      return false;
+    }
+    changed = { file, text };
+    return worsens(before, files, file);
+  };
 }
 
 const channel = new net.Socket({ fd: 3, readable: true, writable: true });
@@ -58,5 +188,5 @@ createInterface({ input: channel }).on("line", (line) => {
   const request = JSON.parse(line);
   for (const [name, text] of Object.entries(request.texts)) texts.set(name, text);
   if (!projects.has(request.base)) projects.set(request.base, open(request));
-  channel.write(`${JSON.stringify(projects.get(request.base)(request.config.contents.files))}\n`);
+  channel.write(`${JSON.stringify(projects.get(request.base)(request))}\n`);
 });

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 
@@ -111,9 +112,12 @@ pub fn print_report(given: &[String]) -> Result<i32> {
     let [file] = given else { return Err(Error::Usage("report takes the file that --log wrote".to_owned())) };
     let text = fs::read_to_string(file).map_err(|error| Error::cannot_read(file, error))?;
     let records = read_records(&text).map_err(|error| Error::cannot_read(file, error))?;
+    let known = RefCell::new(HashMap::new());
     let is_pushed = |repository: &str, head: &str| {
-        let branches = Git::new(".").attempt(&["--git-dir", repository, "branch", "-r", "--contains", head]);
-        branches.is_some_and(|branches| !branches.trim().is_empty())
+        *known.borrow_mut().entry((repository.to_owned(), head.to_owned())).or_insert_with(|| {
+            let args = ["--git-dir", repository, "for-each-ref", "--count=1", "--format=1", "--contains", head, "refs/remotes"];
+            Git::new(".").attempt(&args).is_some_and(|found| !found.trim().is_empty())
+        })
     };
     print(&sum_up(records, is_pushed).describe());
     Ok(0)

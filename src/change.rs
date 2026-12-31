@@ -6,6 +6,7 @@ use crate::errors::{Error, Result};
 use crate::files::{FileKind, file_kind, mocks_dir};
 use crate::git::Git;
 use crate::syntax::Lines;
+use crate::task::{cores, spread};
 use crate::text::pattern;
 
 /// The commit a change starts from, by its ID.
@@ -156,19 +157,23 @@ pub fn read_change(git: &Git, base: &str, head: &str, source: &[String], keep: &
         }
         Ok(changed(&["--"].into_iter().chain(pathspecs.iter().map(String::as_str)).collect::<Vec<_>>())?.into_iter().collect())
     };
-    let all = changed(&[])?;
+    // Each name comes after a letter that tells what happened to the file.
+    let listed = git.names(&["diff", "--no-renames", "--name-status", "-z", base, head])?;
+    let (letters, all): (Vec<&String>, Vec<String>) = listed.as_chunks().0.iter().map(|[letter, name]| (letter, name.clone())).unzip();
     let (forced, keep) = (matching(source)?, matching(keep)?);
     let kinds = kinds(git, head, &all)?;
     let is_reverted =
         |name: &String| !keep.contains(name) && kinds[name] != FileKind::Test && (forced.contains(name) || kinds[name] == FileKind::Source);
     let among = |wanted: &dyn Fn(&String) -> bool| all.iter().filter(|name| wanted(name)).cloned().collect();
 
-    let tests = changed(&["--diff-filter=d"])?.into_iter().filter(|name| kinds.get(name) == Some(&FileKind::Test));
+    let is_there = |(letter, name): &(&&String, &String)| letter.as_str() != "D" && kinds[*name] == FileKind::Test;
+    let tests: Vec<&String> = letters.iter().zip(&all).filter(is_there).map(|(_, name)| name).collect();
+    let added = spread(&tests, cores(), |name| Ok(((*name).clone(), added_lines(git, base, head, name)?)));
     Ok(Change {
         reverted: among(&is_reverted),
         kept: among(&|name| kinds[name] != FileKind::Test && !is_reverted(name)),
         helpers: among(&|name| kinds[name] == FileKind::Support && !keep.contains(name) && !forced.contains(name)),
-        added_lines: tests.map(|name| Ok((name.clone(), added_lines(git, base, head, &name)?))).collect::<Result<_>>()?,
+        added_lines: added.into_iter().collect::<Result<_>>()?,
     })
 }
 

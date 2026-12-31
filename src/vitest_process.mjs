@@ -38,13 +38,16 @@ function noteReads(files) {
   };
 }
 
-/** Undefined for a run that takes more than running test files, or for a Vitest that keeps its workers. */
-async function start(args) {
-  const entry = createRequire(path.join(process.cwd(), "-")).resolve("vitest/node");
-  const { createVitest, parseCLI, version } = await import(pathToFileURL(entry).href);
+/** The Vitest of a directory. */
+const load = (directory) => import(pathToFileURL(createRequire(path.join(directory, "-")).resolve("vitest/node")).href);
+
+/** Undefined for a run that takes more than running test files, or for a Vitest that keeps its workers.
+ *  With `report`, a file for the JSON report of each run, the requests alone name the test files. */
+async function start(report, args) {
+  const { createVitest, JsonReporter, parseCLI, version } = await load(process.cwd());
   if (Number.parseInt(version, 10) < 4) return undefined;
   const { filter, options } = parseCLI(["vitest", ...args]);
-  if (options.watch) return undefined;
+  if (options.watch || (report && (filter.length > 0 || !JsonReporter))) return undefined;
   // As the command sets them.
   process.env.TEST = "true";
   process.env.VITEST = "true";
@@ -52,15 +55,20 @@ async function start(args) {
   const { reporter: _, ...others } = options;
   const early = new Set();
   const stop = noteReads(early);
+  const json = report ? new JsonReporter({ outputFile: report }) : undefined;
   const vitest = await createVitest("test", {
     ...others,
     watch: false,
-    reporters: [reporter],
+    reporters: json ? [reporter, json] : [reporter],
     includeTaskLocation: true,
     // A new Vitest would read what this one transformed, although it runs to do that by itself.
     fsModuleCache: false,
   });
   stop();
+  // It removes this itself, unless it is killed.
+  fs.writeFileSync(path.join(import.meta.dirname, "karaburi-transformed"), vitest._tmpDir ?? "");
+  // As its own start does.
+  json?.onInit(vitest);
   for (const { vite } of [vitest, ...vitest.projects]) for (const name of vite.config.configFileDependencies) early.add(path.resolve(name));
   const { config, projects } = vitest;
   if (config.shard || config.standalone || config.mergeReports || config.coverage.enabled) return undefined;
@@ -94,12 +102,60 @@ function tookOf(module) {
   return environmentSetupDuration + prepareDuration + setupDuration + collectDuration + duration;
 }
 
-async function run({ vitest, tests, bail, early }, request) {
-  for (const file of request.changed) vitest.invalidateFile(file);
-  for (const { config } of [vitest, ...vitest.projects]) config.bail = request.everyFailure ? 0 : bail;
+/** The text of each file that a request named, when it did so last, or undefined for one that was missing. */
+const texts = new Map();
+
+function read(file) {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+const graphsOf = (vitest) => vitest.projects.flatMap(({ vite }) => Object.values(vite.environments).map(({ moduleGraph }) => moduleGraph));
+
+/** Have Vite transform files again: those that a request names, and what a plugin can have made from
+ *  them. The function it returns tells after the next run whether a changed file came in as it was
+ *  before, which happens with a plugin that keeps what it read. */
+function invalidate(vitest, { changed, restored = [] }) {
+  const graphs = graphsOf(vitest);
+  const resultsOf = (file) => graphs.flatMap((graph) => [...(graph.getModulesByFile(file) ?? [])].flatMap(({ transformResult }) => transformResult ?? []));
+  const before = new Map();
+  let isListed = true;
+  for (const file of new Set([...changed, ...restored])) {
+    const [last, now] = [texts.get(file), read(file)];
+    if (texts.has(file) && last !== now && changed.includes(file)) before.set(file, new Set(resultsOf(file).map(({ code }) => code)));
+    // What a module globs changes with the files there are.
+    if (texts.has(file) && (last === undefined) !== (now === undefined)) isListed = false;
+    texts.set(file, now);
+  }
+  const known = new Set(graphs.flatMap((graph) => [...graph.fileToModulesMap.keys()]));
+  const isMade = (file) => (isListed ? !fs.existsSync(file) : !file.includes("/node_modules/"));
+  const made = changed.length > 0 ? [...known].filter(isMade) : [];
+  for (const file of [...changed, ...restored, ...made]) vitest.invalidateFile(file);
+  // The code can be the same for another text, as when only its types changed.
+  const isOld = (file, { code, map }) => (map?.sourcesContent ? !map.sourcesContent.includes(texts.get(file)) : before.get(file).has(code));
+  return () => [...before.keys()].some((file) => resultsOf(file).some((result) => isOld(file, result)));
+}
+
+async function specsOf(vitest, files) {
+  // A search for all test files takes longer, but only that finds those of a type check.
+  const isTypes = (name) => /-d\.[^/]*$/.test(name);
+  const isChecked = ({ config: { typecheck } }) => typecheck?.enabled && (files.some(isTypes) || !typecheck.include.every(isTypes));
+  if (!vitest.projects.some(isChecked)) {
+    const specs = files.map((file) => vitest.projects.filter((project) => fs.existsSync(file) && project.matchesTestGlob(file)).map((project) => project.createSpecification(file)));
+    if (specs.every((found) => found.length > 0)) return specs.flat();
+  }
   const isKnown = (file) => vitest.getModuleSpecifications(file).length > 0;
-  if (request.tests && !request.tests.every(isKnown)) await vitest.globTestSpecifications(request.tests);
-  const specs = request.tests?.flatMap((file) => vitest.getModuleSpecifications(file)) ?? (await tests());
+  if (!files.every(isKnown)) await vitest.globTestSpecifications(files);
+  return files.flatMap((file) => vitest.getModuleSpecifications(file));
+}
+
+async function run({ vitest, tests, bail, early }, request) {
+  const isHidden = invalidate(vitest, request);
+  for (const { config } of [vitest, ...vitest.projects]) config.bail = request.everyFailure ? 0 : bail;
+  const specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
   process.exitCode = undefined;
   await vitest.runTestSpecifications(specs);
   const failing = [...ended].filter((module) => module.state() === "failed");
@@ -111,7 +167,18 @@ async function run({ vitest, tests, bail, early }, request) {
     failed: failuresOf(failing),
     ran: [...ended].flatMap((module) => [...module.children.allTests()]).filter((test) => /^(passed|failed)$/.test(test.result().state)).length,
     repeats: !hasSetup && !request.changed.some((file) => early.has(file)),
+    hidden: isHidden(),
   };
+}
+
+/** The names of the tests in the files as they are, or null when it cannot tell. */
+async function list({ vitest }, request) {
+  const isHidden = invalidate(vitest, request);
+  const { testModules } = await vitest.collectTests(await specsOf(vitest, request.list));
+  const isLoaded = (module) => module.errors().length === 0 && [...module.children.allSuites()].every((suite) => suite.errors().length === 0);
+  if (isHidden() || !testModules.every(isLoaded)) return { names: null };
+  const tests = testModules.flatMap((module) => [...module.children.allTests()]).filter((test) => test.result().state !== "skipped");
+  return { names: tests.map((test) => ({ file: test.module.moduleId, name: test.fullName })) };
 }
 
 async function related({ vitest }, files) {
@@ -123,21 +190,28 @@ async function related({ vitest }, files) {
   }
 }
 
-const started = start(process.argv.slice(2));
+const [like, report, ...args] = process.argv.slice(2);
+// This takes a while, and the files of the current directory need not be there for it.
+load(like).catch(() => {});
+let open;
+const started = new Promise((resolve) => (open = resolve)).then(() => start(report, args));
 started.catch(() => process.exit(1));
 
 async function answer(request) {
   const vitest = await started;
   if (request === "close") await vitest?.vitest.close();
   if (request === "close" || !vitest) return undefined;
-  return "related" in request ? related(vitest, request.related) : run(vitest, request);
+  if ("related" in request) return related(vitest, request.related);
+  return "list" in request ? list(vitest, request) : run(vitest, request);
 }
 
 const channel = new net.Socket({ fd: 3, readable: true, writable: true });
 channel.on("error", () => process.exit());
 channel.on("close", () => process.exit());
 createInterface({ input: channel }).on("line", (line) => {
-  answer(JSON.parse(line)).then(
+  const request = JSON.parse(line);
+  if (request === "open") return open();
+  answer(request).then(
     (reply) => (reply ? channel.write(`${JSON.stringify(reply)}\n`) : process.exit()),
     () => process.exit(1),
   );

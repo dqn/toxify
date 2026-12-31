@@ -14,7 +14,7 @@ use crate::child::{Answer, Limits, Runner};
 use crate::copy::Copy;
 use crate::describe::{short, summary};
 use crate::errors::{Result, log};
-use crate::kept_vitest::{KeptVitest, Reply, RunRequest, vitest_arguments};
+use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
 use crate::probe::{Probe, probed};
 use crate::text::{distinct, group_by, pattern};
@@ -477,7 +477,9 @@ impl Bench {
         }
         if state.kept.is_none() {
             state.written.clear();
-            let vitest = KeptVitest::new(&self.shared.runner, &self.copy.dir, &self.cwd, &self.env, &args)?;
+            let start = Start { root: &self.copy.dir, cwd: &self.cwd, like: &self.cwd, env: &self.env, report: None, args: &args };
+            let vitest = KeptVitest::load(&self.shared.runner, &start)?;
+            vitest.open();
             state.kept = Some((args, vitest));
         }
         Ok(state.kept.as_ref().map(|(_, vitest)| vitest))
@@ -499,6 +501,7 @@ impl Bench {
             failed: Vec::new(),
             ran: report.tests.len(),
             repeats: false,
+            hidden: false,
         };
         Ok(Ran::Done(Report { reply, ms }))
     }
@@ -508,7 +511,7 @@ impl Bench {
             return Ok(Ran::Impossible);
         }
         let changed = state.written.drain(..).collect();
-        let request = RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure };
+        let request = RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure, ..RunRequest::default() };
         let limits = Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration) };
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let started = Instant::now();

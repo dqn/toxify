@@ -1,17 +1,21 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::ops;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::change::{Change, Range};
-use crate::child::Runner;
+use crate::child::{Answer, Limits, Runner};
 use crate::copy::Copy;
 use crate::declared::edited_tests;
 use crate::errors::{Error, Result, log};
+use crate::files::{FileKind, file_kind};
+use crate::kept_vitest::{KeptVitest, RunRequest, Start};
 use crate::syntax::Lines;
 use crate::text::{distinct, pattern};
-use crate::typecheck::{TypeError, type_errors};
+use crate::typecheck::{Checker, TypeError};
 use crate::verdict::{Judged, Touched, Verdict, doubt, gained, judge, looped, unproved};
-use crate::vitest::{Report, list_tests, run_vitest};
+use crate::vitest::{Names, Report, judging, list_tests, read_report, run_vitest};
 
 pattern! {
     TYPE_ASSERTION = r"\b(expectTypeOf|assertType)\b|@ts-expect-error";
@@ -27,6 +31,38 @@ pub struct Comparison<'a> {
     pub change: &'a Change,
     /// The arguments for Vitest.
     pub args: &'a [String],
+    pub kept: RefCell<Option<Kept>>,
+    /// The files that are what they were in the first run, although something wrote to them since the
+    /// last one.
+    pub restored: RefCell<Vec<String>>,
+}
+
+/// The Vitest that stays between the runs, while it tells the same as a new one for each would.
+pub struct Kept {
+    vitest: KeptVitest,
+    has_run: bool,
+}
+
+/// Arguments of a run that a Vitest that stays does not do.
+const OTHERS: [&str; 3] = ["--typecheck", "--reporter", "--outputFile"];
+
+fn report_in(root: &Path) -> PathBuf {
+    root.join(".git/karaburi-kept.json")
+}
+
+impl Kept {
+    /// Have one load, for a copy that is to be in `root`, unless a new one for each run could tell
+    /// something else, such as when the change is to a config. `here` is the current directory, which
+    /// is `cwd` in the copy.
+    pub fn load(runner: &Runner, (root, cwd): (&Path, &Path), here: &Path, change: &Change, args: &[String]) -> Result<Option<Self>> {
+        let is_other = |arg: &String| OTHERS.iter().any(|other| arg.starts_with(other));
+        if change.reverted.iter().any(|name| file_kind(name) == FileKind::Other) || args.iter().any(is_other) {
+            return Ok(None);
+        }
+        let args: Vec<String> = ["run".to_owned()].into_iter().chain(judging(args)).collect();
+        let start = Start { root, cwd, like: here, env: &[], report: Some(&report_in(root)), args: &args };
+        Ok(Some(Self { vitest: KeptVitest::load(runner, &start)?, has_run: false }))
+    }
 }
 
 impl Comparison<'_> {
@@ -35,7 +71,11 @@ impl Comparison<'_> {
     pub fn judge(&self, files: &[String]) -> Result<Vec<Judged>> {
         let Change { reverted, kept, added_lines, .. } = self.change;
         log(format!("running {} test file(s) with {}", files.len(), self.range.base.label));
+        if let Some(kept) = self.kept.borrow().as_ref() {
+            kept.vitest.open();
+        }
         self.copy.record()?;
+        self.restored.borrow_mut().extend_from_slice(files);
         let with_change = self.run(files)?;
         if !with_change.load_errors.is_empty() {
             let lines: Vec<String> =
@@ -51,7 +91,8 @@ impl Comparison<'_> {
         if !kept.is_empty() {
             log(format!("left as they are: {}", kept.join(", ")));
         }
-        self.revert(&[])?;
+        self.restore()?;
+        self.copy.set_files(&self.range.base.base, reverted)?;
         let without = self.run(files)?;
         let touched = Touched { added_lines, edited, gained: self.gained(&with_change)? };
         let mut judged = judge(&touched, &with_change, &without);
@@ -59,19 +100,55 @@ impl Comparison<'_> {
             log(format!("{file} does not load without the change, which says nothing about its tests: {message}"));
         }
         self.confirm(&mut judged)?;
+        self.close();
         self.check_types(&mut judged, &with_change)?;
         Ok(judged)
     }
 
+    pub fn close(&self) {
+        if let Some(kept) = self.kept.take() {
+            kept.vitest.close();
+        }
+    }
+
     fn run(&self, files: &[String]) -> Result<Report> {
+        if let Some(report) = self.run_kept(files)? {
+            return Ok(report);
+        }
+        self.close();
         let report = run_vitest(self.runner, &self.copy.dir, self.cwd, files, self.args, None)?;
         report.ok_or_else(|| Error::exit("Vitest ran out of time"))
     }
 
-    /// Revert the change, and these test files too, whatever the last run left.
-    fn revert(&self, tests: &[String]) -> Result<()> {
-        self.copy.restore()?;
-        self.copy.set_files(&self.range.base.base, &[&self.change.reverted, tests].concat())
+    /// None when it takes a new Vitest to tell.
+    fn run_kept(&self, files: &[String]) -> Result<Option<Report>> {
+        let mut kept = self.kept.borrow_mut();
+        let Some(Kept { vitest, has_run }) = kept.as_mut() else { return Ok(None) };
+        let out = report_in(&self.copy.dir);
+        let _ = fs::remove_file(&out);
+        let request = RunRequest {
+            changed: self.change.reverted.clone(),
+            restored: self.restored.take(),
+            tests: Some(files.to_vec()),
+            every_failure: false,
+        };
+        let Answer::Reply(reply) = vitest.run(&request, Limits::default())? else { return Ok(None) };
+        let report = read_report(&out, &self.copy.dir, files)?;
+        // The first run is right in any case, since nothing has changed since it started.
+        let is_first = !std::mem::replace(has_run, true);
+        let is_same = reply.repeats && !reply.hidden;
+        if !is_same {
+            vitest.close();
+            *kept = None;
+        }
+        Ok(report.filter(|_| is_first || is_same))
+    }
+
+    /// Undo what the last run did to the files.
+    fn restore(&self) -> Result<()> {
+        let restored = self.copy.restore()?;
+        self.restored.borrow_mut().extend(restored.into_iter().filter(|name| !self.change.reverted.contains(name)));
+        Ok(())
     }
 
     /// The lines where the tests are declared whose functions gain lines, by file.
@@ -90,8 +167,13 @@ impl Comparison<'_> {
             return Ok(HashSet::new());
         }
         let files = distinct(in_loops.iter().map(|test| &test.file));
-        self.revert(&files)?;
-        let Some(before) = list_tests(self.runner, &self.copy.dir, self.cwd, &files, self.args)? else {
+        self.restore()?;
+        self.copy.set_files(&self.range.base.base, &files)?;
+        let listed = self.list(&files)?;
+        self.restore()?;
+        self.copy.set_files(&self.range.head, &files)?;
+        self.restored.borrow_mut().extend_from_slice(&files);
+        let Some(before) = listed else {
             log(
                 "Vitest does not list the tests from before the change, so a row that it adds to a table counts only when it fails without it",
             );
@@ -100,12 +182,22 @@ impl Comparison<'_> {
         Ok(gained(&in_loops, &before))
     }
 
+    /// The names of the tests in the files as they are now.
+    fn list(&self, files: &[String]) -> Result<Option<Names>> {
+        if let Some(kept) = self.kept.borrow().as_ref()
+            && let Some(names) = kept.vitest.list(&[&self.change.reverted, files].concat(), files)?
+        {
+            return Ok(Some(names));
+        }
+        list_tests(self.runner, &self.copy.dir, self.cwd, files, self.args)
+    }
+
     /// Run what fails without the change once more: a test can fail for another reason, such as the
     /// time it takes.
     fn confirm(&self, judged: &mut [Judged]) -> Result<()> {
         let failing = distinct(judged.iter().filter(|test| test.verdict == Verdict::Proved).map(|test| &test.file));
         if !failing.is_empty() {
-            self.revert(&[])?;
+            self.restore()?;
             doubt(judged, &self.run(&failing)?);
         }
         Ok(())
@@ -117,14 +209,15 @@ impl Comparison<'_> {
         if passing.is_empty() {
             return Ok(());
         }
-        self.revert(&[])?;
-        let mut errors = type_errors(self.runner, &self.copy.dir, &passing)?;
+        self.restore()?;
+        let mut checker = Checker::new(self.runner, &self.copy.dir);
+        let mut errors = checker.errors(&passing, &[])?;
         errors.retain(|error| unproved(judged).any(|test| is_error_in(error, test, with_change)));
         if errors.is_empty() {
             return Ok(());
         }
         self.copy.set_files(&self.range.head, &self.change.reverted)?;
-        let already: HashSet<TypeError> = type_errors(self.runner, &self.copy.dir, &passing)?.into_iter().collect();
+        let already: HashSet<TypeError> = checker.errors(&passing, &self.change.reverted)?.into_iter().collect();
         errors.retain(|error| !already.contains(error));
         self.judge_types(judged, with_change, &errors)
     }

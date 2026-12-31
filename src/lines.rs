@@ -10,7 +10,7 @@ use crate::batch::batch_of;
 use crate::change::{Base, added_lines, committed, in_checkout, moved_lines, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
-use crate::copy::Copy;
+use crate::copy::{Copy, Listing};
 use crate::describe::{Called, describe, list, notices, untried};
 use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
@@ -34,19 +34,20 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
         print(&format!("{HELP}\n"));
         return Ok(0);
     };
-    let is_list = asked.args.has("list");
     let here = Checkout::current()?;
+    if asked.args.has("list") {
+        return print_list(&asked, &here);
+    }
+    let listing = Listing::start(&here.git, asked.commits.is_some());
     let commits = asked.commits.as_deref().map(|spec| committed(&here.git, Some(spec))).transpose()?;
 
     let runner = Arc::new(Runner::new()?);
-    let copies = if is_list { 1 } else { copies_for(&asked.given, asked.jobs) };
-    let copies = Copy::several(&here.git, commits.as_ref().map(|range| range.head.as_str()), copies)?;
+    let copies = Copy::several(listing, commits.as_ref().map(|range| range.head.as_str()), copies_for(&asked.given, asked.jobs))?;
     let options = Options {
         timeout: asked.timeout,
         budget: asked.budget,
         jobs: asked.jobs,
-        // Without a run, nothing changes the files that a run of Vitest has put back.
-        is_vitest: runs_vitest(&asked.given) && !is_list,
+        is_vitest: runs_vitest(&asked.given),
         keep: !asked.args.has("fresh"),
         every_failure: asked.args.has("only"),
     };
@@ -56,29 +57,47 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
     runner.unless_stopped(status)
 }
 
+/// Print what there is to try, which takes no run and only the files that it is in.
+fn print_list(asked: &Asked, here: &Checkout) -> Result<i32> {
+    let commits = asked.commits.as_deref().map(|spec| committed(&here.git, Some(spec))).transpose()?;
+    let runner = Runner::new()?;
+    let copy = Copy::to_read(&here.git, commits.as_ref().map(|range| range.head.as_str()))?;
+    let chosen = choose(asked, &copy, here, commits.map(|range| range.base));
+    copy.remove();
+    let Chosen { found, trials, .. } = runner.unless_stopped(chosen)?;
+    let listed: Vec<_> = trials.into_iter().filter(|trial| trial.runs() > 0).collect();
+    let lines = || listed.iter().flat_map(|trial| untried(trial)).collect::<Vec<_>>();
+    print(&if asked.args.has("json") { json(&found.label, &lines()) } else { list(&listed) });
+    Ok(0)
+}
+
+/// What the arguments choose to try.
+struct Chosen {
+    found: Found,
+    /// The ones that take a run, in all batches.
+    to_try: Vec<Arc<Trial>>,
+    trials: Vec<Arc<Trial>>,
+}
+
 /// `committed` is what the change starts from, unless the files in the checkout are to be tried.
-fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<Base>) -> Result<i32> {
+fn choose(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<Base>) -> Result<Chosen> {
     let args = &asked.args;
-    let command = asked.command(&here.git.root);
-    if !args.has("list") {
-        attempts.prepare(command.as_ref());
-    }
-    let copy = Arc::clone(&attempts.first()?.copy);
     log(format!("tree {}", copy.git.run(&["rev-parse", &format!("{}^{{tree}}", copy.commit)])?.trim()));
-    let found = lines_to_try(asked, &copy, here, committed)?;
-    let label = &found.label;
-    let all = trials_for(asked, &copy, here, &found)?;
+    let found = lines_to_try(asked, copy, here, committed)?;
+    let all = trials_for(asked, copy, here, &found)?;
     let to_try: Vec<Arc<Trial>> = all.iter().filter(|trial| trial.runs() > 0).cloned().collect();
     let trials = if args.has("batch") { batch_of(&to_try, |trial| trial.runs(), asked.batch) } else { all };
     if !to_try.is_empty() && trials.is_empty() {
-        return Err(Error::exit(format!("batch {} holds no line of {label}", args.get("batch").unwrap_or_default())));
+        return Err(Error::exit(format!("batch {} holds no line of {}", args.get("batch").unwrap_or_default(), found.label)));
     }
-    if args.has("list") {
-        let listed: Vec<_> = trials.into_iter().filter(|trial| trial.runs() > 0).collect();
-        let lines = || listed.iter().flat_map(|trial| untried(trial)).collect::<Vec<_>>();
-        print(&if args.has("json") { json(label, &lines()) } else { list(&listed) });
-        return Ok(0);
-    }
+    Ok(Chosen { found, to_try, trials })
+}
+
+fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<Base>) -> Result<i32> {
+    let command = asked.command(&here.git.root);
+    attempts.prepare(command.as_ref());
+    let copy = Arc::clone(&attempts.first()?.copy);
+    let Chosen { found, to_try, trials } = choose(asked, &copy, here, committed)?;
     if !to_try.is_empty() {
         let changed: Vec<String> = found.files.keys().chain(&found.tests).cloned().collect();
         let scope = Scope { changed: &changed, to_try: &to_try, batch: asked.batch };
@@ -87,7 +106,7 @@ fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<
             None => attempts.with_tests(&found.tests, &trials, &scope)?,
         }
     }
-    report(asked, label, &trials)
+    report(asked, &found.label, &trials)
 }
 
 /// The lines that the arguments name, or that the change adds.

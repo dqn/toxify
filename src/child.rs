@@ -312,8 +312,8 @@ impl Started {
         now.zip(*before).map_or(Duration::ZERO, |(now, before)| now.saturating_sub(before))
     }
 
-    /// It ends when the program does before it reads the message.
-    fn send(&self, message: &impl Serialize) {
+    /// Say something that it does not answer. What it does then comes before the next answer.
+    pub fn send(&self, message: &impl Serialize) {
         let mut line = serde_json::to_string(message).expect("a message is JSON");
         line.push('\n');
         let _ = self.writer.lock().unwrap().write_all(line.as_bytes());

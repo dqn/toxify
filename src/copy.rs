@@ -3,16 +3,17 @@ use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustix::fs::Timespec;
 
-use crate::disk::{WORKERS, delete, set_time, time_of};
+use crate::disk::{WORKERS, clone, delete, replace, set_time, time_of, unless_gone};
 use crate::errors::{Error, Result, log};
 use crate::git::{Git, names};
 use crate::paths::{is_outside, normalize, relative, text as path_text};
-use crate::task::{Task, spread, walk};
-use crate::text::pattern;
+use crate::task::{Task, at_once, spread, walk};
+use crate::text::{group_by, pattern};
 
 pattern! {
     // Entries of node_modules that tools and package managers write to while they run.
@@ -20,6 +21,9 @@ pattern! {
     // What a script that pnpm writes to node_modules/.bin starts, from the directory of the script.
     STARTED = r#"\$basedir\w*"?/'?([^"'\n]+)"#;
 }
+
+/// Has `git diff` leave the index of the original alone, which it would lock to note the times of files.
+const NO_REFRESH: &str = "diff.autoRefreshIndex=false";
 
 /// An ignored directory with more than either is linked to: it can hold whole checkouts, or a cache.
 const MOST_ENTRIES: usize = 2000;
@@ -66,36 +70,112 @@ struct Original {
     format: String,
     objects: PathBuf,
     index: PathBuf,
+    /// Whether a part of the index is in another file.
+    is_split: bool,
 }
 
 impl Original {
     fn read(git: &Git) -> Result<Self> {
-        let found = git.run(&["rev-parse", "--show-object-format", "--git-path", "objects", "--git-path", "index"])?;
+        let found =
+            git.run(&["rev-parse", "--show-object-format", "--git-path", "objects", "--git-path", "index", "--shared-index-path"])?;
         let mut lines = found.lines();
         let mut next = || lines.next().ok_or_else(|| Error::exit("git rev-parse tells too little"));
         let format = next()?.to_owned();
-        Ok(Self { format, objects: git.root.join(next()?), index: git.root.join(next()?), git: git.clone() })
+        let (objects, index) = (git.root.join(next()?), git.root.join(next()?));
+        Ok(Self { format, objects, index, is_split: lines.next().is_some(), git: git.clone() })
     }
+}
+
+/// An index of the original's files, by which Git tells which of them a commit has as they are.
+struct Indexed {
+    git: Git,
+    index: PathBuf,
+}
+
+impl Indexed {
+    /// The index of the commit, and its ID. Without one, the files as they are get one in the copy.
+    fn of(original: &Original, copy: &Git, commit: Option<&str>) -> Result<(String, Self)> {
+        match commit {
+            Some(commit) => Ok((commit.to_owned(), Self { git: original.git.clone(), index: original.index.clone() })),
+            None => commit_original(original, copy),
+        }
+    }
+}
+
+/// What Git tells of the original, asked before it is known what copies are for, since that takes a while.
+pub struct Listing {
+    git: Git,
+    original: Task<Arc<Original>>,
+    ignored: Task<Arc<Vec<Ignored>>>,
+    /// What `list_files` gives, when copies are to have a commit.
+    files: Task<Arc<Files>>,
+}
+
+impl Listing {
+    pub fn start(git: &Git, is_of_commit: bool) -> Self {
+        let own = git.clone();
+        let original = Task::spawn(move || Original::read(&own).map(Arc::new));
+        let own = git.clone();
+        let ignored = Task::spawn(move || list_ignored(&own).map(Arc::new));
+        let own = git.clone();
+        let files = if is_of_commit { Task::spawn(move || list_files(&own).map(Arc::new)) } else { Task::pending() };
+        Self { git: git.clone(), original, ignored, files }
+    }
+}
+
+/// The entries of an index, and the names of what else is there.
+struct Files {
+    indexed: Vec<String>,
+    others: Vec<String>,
+}
+
+fn list_files(git: &Git) -> Result<Files> {
+    if !cfg!(target_os = "macos") {
+        return Ok(Files { indexed: Vec::new(), others: Vec::new() });
+    }
+    let lists = [&["ls-files", "-s", "-v", "-z"][..], &["ls-files", "--others", "--directory", "-z"]];
+    let mut listed = at_once(&lists, |args| git.names(args))?.into_iter();
+    let mut next = || listed.next().unwrap_or_default();
+    Ok(Files { indexed: next(), others: next() })
+}
+
+/// The largest parts of the original that hold nothing but what Git tracks, to clone each at once.
+struct Parts {
+    /// The directories around the parts, and those of submodules, parents first.
+    directories: BTreeSet<String>,
+    names: Vec<String>,
+    /// The directory that is there in the copy already.
+    within: PathBuf,
+    /// Whether the index holds what the commit does.
+    is_of_commit: bool,
 }
 
 /// What copies of the same files have in common.
 struct Common {
-    original: Original,
+    original: Arc<Original>,
     /// What Git ignores in the original, and the scripts of pnpm there that were read so far.
     ignored: Task<Arc<Vec<Ignored>>>,
+    has_told: AtomicBool,
     scripts: Mutex<HashMap<PathBuf, Option<Arc<str>>>>,
     /// When the files that are the same in the original were written there.
     times: Task<Arc<Times>>,
+    indexed: Indexed,
+    /// None when Git has to check the files out.
+    parts: Task<Arc<Option<Parts>>>,
 }
 
-#[derive(Clone)]
-struct Written {
-    text: String,
-    keep_time: bool,
+/// What a file was made after `record`.
+enum Written {
+    Text {
+        text: String,
+        keep_time: bool,
+    },
+    /// What it is in another commit.
+    From(String),
 }
 
 #[derive(Default)]
-struct Files {
+struct States {
     /// The files and directories since `record`.
     recorded: Option<HashMap<String, State>>,
     written: HashMap<String, Written>,
@@ -110,14 +190,32 @@ pub struct Copy {
     /// The ID of the commit it has, which only its own repository knows for the original's files.
     pub commit: String,
     common: Arc<Common>,
-    files: Mutex<Files>,
+    files: Mutex<States>,
+    /// Whether it has only the files that were asked for.
+    is_partial: bool,
 }
 
 impl Copy {
+    /// A copy that has only the files that `files_among` and `has_file` find, which is enough to read them.
+    pub fn to_read(original: &Git, commit: Option<&str>) -> Result<Self> {
+        let dir = new_directory(Path::new(""))?;
+        let made = (|| {
+            let known = Arc::new(Original::read(original)?);
+            let git = new_repository(&dir, &known, None)?;
+            let (commit, indexed) = Indexed::of(&known, &git, commit)?;
+            git.run(&["read-tree", &commit])?;
+            let (ignored, times, parts) = (Task::ready(Arc::default()), Task::ready(Arc::default()), Task::ready(Arc::default()));
+            let common =
+                Common { original: known, ignored, has_told: AtomicBool::new(true), scripts: Mutex::default(), times, indexed, parts };
+            Ok(Self { dir: dir.clone(), git, commit, common: Arc::new(common), files: Mutex::default(), is_partial: true })
+        })();
+        made.inspect_err(|_| remove(&dir))
+    }
+
     /// Copies of the same files, made at the same time. `commit` is None for the original's files as
     /// they are.
-    pub fn several(original: &Git, commit: Option<&str>, count: usize) -> Result<Vec<Task<Arc<Self>>>> {
-        let first = Arc::new(Self::new(original, commit)?);
+    pub fn several(listing: Listing, commit: Option<&str>, count: usize) -> Result<Vec<Task<Arc<Self>>>> {
+        let first = Arc::new(Self::new(new_directory(Path::new(""))?, listing, commit, Path::new(""))?);
         let others: Vec<_> = (1..count)
             .map(|_| {
                 let first = Arc::clone(&first);
@@ -128,70 +226,172 @@ impl Copy {
         Ok([filled].into_iter().chain(others).collect())
     }
 
-    pub fn create(original: &Git, commit: Option<&str>) -> Result<Arc<Self>> {
-        Arc::new(Self::new(original, commit)?).fill()
+    /// Make one in `dir`, which `new_directory` made for `within`.
+    pub fn create(dir: PathBuf, listing: Listing, commit: Option<&str>, within: &Path) -> Result<Arc<Self>> {
+        Arc::new(Self::new(dir, listing, commit, within)?).fill()
     }
 
     /// Another copy of the same files.
     pub fn another(&self) -> Result<Arc<Self>> {
-        let (dir, git) = new_repository(&self.common.original, Some(&self.dir))?;
-        Arc::new(Self { dir, git, commit: self.commit.clone(), common: Arc::clone(&self.common), files: Mutex::default() }).fill()
+        let dir = new_directory(Path::new(""))?;
+        let git = new_repository(&dir, &self.common.original, Some(&self.dir)).inspect_err(|_| remove(&dir))?;
+        let (commit, common) = (self.commit.clone(), Arc::clone(&self.common));
+        Arc::new(Self { dir, git, commit, common, files: Mutex::default(), is_partial: false }).fill()
     }
 
-    fn new(original: &Git, commit: Option<&str>) -> Result<Self> {
-        let known = Original::read(original)?;
-        let listing = original.clone();
-        let ignored = Task::spawn(move || list_ignored(&listing).map(Arc::new));
-        let (dir, git) = new_repository(&known, None)?;
-        let own = commit.map_or_else(|| commit_original(&known, &git), |commit| Ok(commit.to_owned())).inspect_err(|_| remove(&dir))?;
-        let (reading, copy, of, is_as_it_is) = (original.clone(), git.clone(), own.clone(), commit.is_none());
-        let times = Task::spawn(move || read_times(&reading, &copy, &of, is_as_it_is).map(Arc::new));
-        let common = Common { original: known, ignored, scripts: Mutex::default(), times };
-        Ok(Self { dir, git, commit: own, common: Arc::new(common), files: Mutex::default() })
+    fn new(dir: PathBuf, listing: Listing, commit: Option<&str>, within: &Path) -> Result<Self> {
+        let made = (|| {
+            let Listing { git: original, original: known, ignored, files } = listing;
+            let known = known.wait()?;
+            let git = new_repository(&dir, &known, None)?;
+            let (own, indexed) = Indexed::of(&known, &git, commit)?;
+            let (reading, copy, of, is_as_it_is) = (original.clone(), git.clone(), own.clone(), commit.is_none());
+            let times = Task::spawn(move || read_times(&reading, &copy, &of, is_as_it_is).map(Arc::new));
+            let is_whole = !known.is_split && indexed.index.exists();
+            let (listing, of, within) = (indexed.git.clone(), own.clone(), path_text(within));
+            let parts = Task::spawn(move || {
+                if !is_whole {
+                    return Ok(Arc::default());
+                }
+                let holds = || is_as_it_is || listing.attempt(&["diff-index", "--cached", "--quiet", &of, "--"]).is_some();
+                let files = if is_as_it_is { Arc::new(list_files(&listing)?) } else { files.wait()? };
+                Ok(Arc::new(parts_of(&files, &within, holds())))
+            });
+            let has_told = AtomicBool::new(false);
+            let common = Common { original: known, ignored, has_told, scripts: Mutex::default(), times, indexed, parts };
+            Ok(Self { dir: dir.clone(), git, commit: own, common: Arc::new(common), files: Mutex::default(), is_partial: false })
+        })();
+        made.inspect_err(|_| remove(&dir))
     }
 
     fn fill(self: Arc<Self>) -> Result<Arc<Self>> {
         let filled = (|| {
-            self.git.run(&["checkout", "-q", "--detach", &self.commit])?;
-            let times = self.common.times.wait()?;
-            let set = spread(&times.iter().collect::<Vec<_>>(), *WORKERS, |(name, time)| set_time(&self.dir.join(name), **time));
-            set.into_iter().collect::<io::Result<()>>()?;
-            self.add_ignored(&self.common.ignored.wait()?.iter().collect::<Vec<_>>())
+            let parts = self.common.parts.wait()?;
+            if let Some(parts) = parts.as_ref() {
+                if self.clone_all(parts).is_ok() {
+                    return Ok(());
+                }
+                self.clear(&self.dir, &parts.within)?;
+            }
+            self.check_out_files()?;
+            self.add_all_ignored()
         })();
         filled.inspect_err(|_| self.remove())?;
         Ok(self)
+    }
+
+    fn clone_all(&self, parts: &Parts) -> Result<()> {
+        for name in &parts.directories {
+            fs::create_dir_all(self.dir.join(name))?;
+        }
+        if !parts.is_of_commit {
+            self.clone_files(parts)?;
+            return self.add_all_ignored();
+        }
+        // The directories of what Git ignores are all there.
+        let done = at_once(&[true, false], |is_ignored| if *is_ignored { self.add_all_ignored() } else { self.clone_files(parts) });
+        done.map(drop)
+    }
+
+    fn add_all_ignored(&self) -> Result<()> {
+        let ignored = self.common.ignored.wait()?;
+        if !self.common.has_told.swap(true, Ordering::SeqCst) {
+            tell_linked(&ignored);
+        }
+        self.add_ignored(&ignored.iter().collect::<Vec<_>>())
+    }
+
+    /// Clone the original's files, and then make those what they are in the commit that differ. This
+    /// takes a third of the time that it takes to check all out.
+    fn clone_files(&self, parts: &Parts) -> Result<()> {
+        let Common { original, indexed, .. } = &*self.common;
+        // One that is gone in the original differs there.
+        let cloned = spread(&parts.names, *WORKERS, |name| unless_gone(clone(&original.git.root.join(name), &self.dir.join(name))));
+        cloned.into_iter().collect::<io::Result<Vec<_>>>()?;
+        let own = self.dir.join(".git");
+        clone(&indexed.index, &own.join("index"))?;
+        // The index tells of the original's files, and a clone has only their times and sizes.
+        append(&own.join("config"), "[core]\n\tcheckStat = minimal\n")?;
+        replace(&own.join("HEAD"), &format!("{}\n", self.commit))?;
+        if !parts.is_of_commit {
+            self.git.run(&["read-tree", "--reset", "-u", "--no-recurse-submodules", &self.commit])?;
+        }
+        // Only the original's own index tells for sure what differs from it, and a file can have changed
+        // before it was cloned.
+        let differing = indexed.git.names(&["-c", NO_REFRESH, "diff", "--no-renames", "--ignore-submodules", "--name-only", "-z"])?;
+        self.put_from(&self.commit, &differing)
+    }
+
+    /// Delete all but what `new_directory` made there.
+    fn clear(&self, directory: &Path, within: &Path) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            if self.dir.join(within).starts_with(&path) {
+                self.clear(&path, within)?;
+            } else if path != self.dir.join(".git") {
+                delete(&path)?;
+            }
+        }
+        let _ = fs::remove_file(self.dir.join(".git/index"));
+        Ok(())
+    }
+
+    fn check_out_files(&self) -> Result<()> {
+        self.git.run(&["checkout", "-q", "-f", "--detach", &self.commit])?;
+        let times = self.common.times.wait()?;
+        let set = spread(&times.iter().collect::<Vec<_>>(), *WORKERS, |(name, time)| set_time(&self.dir.join(name), **time));
+        Ok(set.into_iter().collect::<io::Result<()>>()?)
     }
 
     pub fn remove(&self) {
         remove(&self.dir);
     }
 
-    /// Make `files` what they are in `commit`, deleting the ones it does not have.
+    /// Make `files` what they are in `commit`, deleting the ones it does not have, which `restore` does
+    /// not undo.
     pub fn set_files(&self, commit: &str, files: &[String]) -> Result<()> {
-        let present = self.check_out(commit, files)?;
-        for name in files.iter().filter(|name| !present.contains(name)) {
-            delete(&self.dir.join(name))?;
+        let mut kept = self.files.lock().unwrap();
+        self.put_from(commit, files)?;
+        for name in files {
+            if commit == self.commit {
+                kept.written.remove(name);
+            } else {
+                kept.written.insert(name.clone(), Written::From(commit.to_owned()));
+            }
+            if let Some(recorded) = &mut kept.recorded {
+                match self.state_of(name) {
+                    State::Gone => drop(recorded.remove(name)),
+                    state => drop(recorded.insert(name.clone(), state)),
+                }
+                let mut within = name.as_str();
+                while let Some((directory, _)) = within.rsplit_once('/').filter(|(directory, _)| self.dir.join(directory).is_dir()) {
+                    recorded.insert(directory.to_owned(), State::Directory);
+                    within = directory;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Returns those that the commit has.
-    fn check_out<'n>(&self, commit: &str, files: &'n [String]) -> Result<HashSet<&'n String>> {
+    fn put_from(&self, commit: &str, files: &[String]) -> Result<()> {
         if files.is_empty() {
-            return Ok(HashSet::new());
+            return Ok(());
         }
-        let in_commit: HashSet<String> =
-            self.git.names(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit])?.into_iter().collect();
-        let present: HashSet<&String> = files.iter().filter(|name| in_commit.contains(*name)).collect();
+        // Git leaves a file alone that has the time and the size it knows.
+        for name in files {
+            delete(&self.dir.join(name))?;
+        }
+        let list = ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit];
+        // Longer arguments can be more than a command takes.
+        let named: &[String] = if files.len() < 500 { files } else { &[] };
+        let in_commit = self.git.names(&list.into_iter().chain(named.iter().map(String::as_str)).collect::<Vec<_>>())?;
+        let files: HashSet<&String> = files.iter().collect();
+        let present: Vec<&str> = in_commit.iter().filter(|name| files.contains(name)).map(String::as_str).collect();
         if !present.is_empty() {
-            let names = present.iter().map(|name| name.as_str()).collect::<Vec<_>>().join("\0");
             let args = ["--literal-pathspecs", "checkout", "-q", commit, "--pathspec-from-file=-", "--pathspec-file-nul"];
-            self.git.run_on(&args, Some(&names))?;
+            self.git.run_on(&args, Some(&present.join("\0")))?;
         }
-        for name in &present {
-            self.keep_time(name)?;
-        }
-        Ok(present)
+        present.into_iter().try_for_each(|name| self.keep_time(name))
     }
 
     /// Remember the files as they are now, for `restore`.
@@ -200,11 +400,11 @@ impl Copy {
         Ok(())
     }
 
-    /// Undo what others than this did to the files since `record`, which has to be before
-    /// `set_files`. Returns the names of the files and directories.
+    /// Undo what others than this did to the files since `record`. Returns the names of the files and
+    /// directories.
     pub fn restore(&self) -> Result<Vec<String>> {
         let mut files = self.files.lock().unwrap();
-        let Files { recorded: Some(recorded), written } = &mut *files else { return Ok(Vec::new()) };
+        let States { recorded: Some(recorded), written } = &mut *files else { return Ok(Vec::new()) };
         let found = self.scan()?;
         // In this order, a directory comes before what is in it.
         let changed: BTreeSet<&String> =
@@ -221,6 +421,14 @@ impl Copy {
         for name in directories.iter().filter(|name| !is_left_alone(name)) {
             fs::create_dir(self.dir.join(name))?;
         }
+        let commit_of = |name: &String| match written.get(name) {
+            Some(Written::From(commit)) => commit.clone(),
+            _ => self.commit.clone(),
+        };
+        // This deletes what is not in the commit, so what Git ignores comes after it.
+        for (commit, names) in group_by(others, commit_of) {
+            self.put_from(&commit, &names)?;
+        }
         let is_lost: HashSet<&String> = lost.iter().collect();
         for one in self.common.ignored.wait()?.iter() {
             if let Some(entries) = &one.entries {
@@ -229,9 +437,8 @@ impl Copy {
                 self.add_ignored(&[one])?;
             }
         }
-        self.check_out(&self.commit, &others)?;
         for name in lost {
-            if let Some(Written { text, keep_time }) = written.get(&name) {
+            if let Some(Written::Text { text, keep_time }) = written.get(&name) {
                 self.put(&name, text, *keep_time)?;
             }
             let state = self.state_of(&name);
@@ -280,7 +487,11 @@ impl Copy {
         let args = ["--literal-pathspecs", "ls-files", "-s", "-z", "--"].into_iter().chain(names.iter().map(String::as_str));
         let entries = self.git.names(&args.collect::<Vec<_>>())?;
         let files: HashSet<&str> = entries.iter().filter_map(|entry| regular_file(entry)).collect();
-        Ok(names.iter().filter(|name| files.contains(name.as_str())).cloned().collect())
+        let found: Vec<String> = names.iter().filter(|name| files.contains(name.as_str())).cloned().collect();
+        if self.is_partial {
+            self.put_from(&self.commit, &found)?;
+        }
+        Ok(found)
     }
 
     pub fn read(&self, name: &str) -> Result<String> {
@@ -292,7 +503,7 @@ impl Copy {
     pub fn write(&self, name: &str, text: &str, keep_time: bool) -> Result<()> {
         let mut files = self.files.lock().unwrap();
         self.put(name, text, keep_time)?;
-        files.written.insert(name.to_owned(), Written { text: text.to_owned(), keep_time });
+        files.written.insert(name.to_owned(), Written::Text { text: text.to_owned(), keep_time });
         if let Some(recorded) = &mut files.recorded {
             recorded.insert(name.to_owned(), self.state_of(name));
         }
@@ -317,7 +528,14 @@ impl Copy {
             !to.exists() && to.parent().is_some_and(Path::exists)
         };
         let missing: Vec<&&Ignored> = ignored.iter().filter(|one| is_missing(&one.name)).collect();
-        self.add_entries(&missing.iter().filter_map(|one| one.entries.as_ref()).flatten().collect::<Vec<_>>())?;
+        // A link can lead to another place in a copy.
+        let is_whole = |one: &Ignored| one.entries.iter().flatten().all(|(_, stat)| stat.is_dir() || stat.is_file());
+        let copied: Vec<_> = missing.iter().filter(|one| one.entries.is_some()).collect();
+        let is_cloned = spread(&copied, *WORKERS, |one| {
+            is_whole(one) && clone(&self.common.original.git.root.join(&one.name), &self.dir.join(&one.name)).is_ok()
+        });
+        let others = copied.iter().zip(is_cloned).filter(|(_, is_cloned)| !is_cloned).filter_map(|(one, _)| one.entries.as_ref());
+        self.add_entries(&others.flatten().collect::<Vec<_>>())?;
         let mut modules = Vec::new();
         for one in missing.iter().filter(|one| one.entries.is_none()) {
             let (from, to) = (self.common.original.git.root.join(&one.name), self.dir.join(&one.name));
@@ -431,27 +649,76 @@ fn remove(dir: &Path) {
     }
 }
 
-/// A repository of its own that borrows the original's objects, and those of another copy.
-fn new_repository(original: &Original, other: Option<&Path>) -> Result<(PathBuf, Git)> {
-    let dir = tempfile::Builder::new().prefix("karaburi-").tempdir()?.keep();
-    let dir = fs::canonicalize(dir)?;
-    let git = Git::new(&dir);
-    let set_up = || -> Result<()> {
-        git.run(&["init", "-q", "--template=", &format!("--object-format={}", original.format)])?;
-        let own = dir.join(".git");
-        fs::create_dir_all(own.join("objects/info"))?;
-        let borrowed = [Some(original.objects.clone()), other.map(|other| other.join(".git/objects"))];
-        let alternates: String = borrowed.iter().flatten().map(|objects| format!("{}\n", objects.display())).collect();
-        fs::write(own.join("objects/info/alternates"), alternates)?;
-        let config = format!("[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n[checkout]\n\tworkers = {}\n", *WORKERS);
-        Ok(fs::OpenOptions::new().append(true).open(own.join("config"))?.write_all(config.as_bytes())?)
-    };
-    set_up().inspect_err(|_| remove(&dir))?;
-    Ok((dir, git))
+/// Where a copy is to be, with the directory `within` it already there, for a process to start in.
+pub fn new_directory(within: &Path) -> Result<PathBuf> {
+    let dir = fs::canonicalize(tempfile::Builder::new().prefix("karaburi-").tempdir()?.keep())?;
+    let make = |name: &Path| fs::create_dir_all(dir.join(name)).inspect_err(|_| remove(&dir));
+    make(Path::new(".git"))?;
+    make(within)?;
+    Ok(dir)
 }
 
-/// Commit the original's files, other than ignored ones, to the copy's repository alone.
-fn commit_original(original: &Original, copy: &Git) -> Result<String> {
+fn append(file: &Path, text: &str) -> io::Result<()> {
+    fs::OpenOptions::new().append(true).open(file)?.write_all(text.as_bytes())
+}
+
+/// A repository of its own that borrows the original's objects, and those of another copy.
+fn new_repository(dir: &Path, original: &Original, other: Option<&Path>) -> Result<Git> {
+    let git = Git::new(dir);
+    git.run(&["init", "-q", "--template=", &format!("--object-format={}", original.format)])?;
+    let own = dir.join(".git");
+    fs::create_dir_all(own.join("objects/info"))?;
+    let borrowed = [Some(original.objects.clone()), other.map(|other| other.join(".git/objects"))];
+    let alternates: String = borrowed.iter().flatten().map(|objects| format!("{}\n", objects.display())).collect();
+    fs::write(own.join("objects/info/alternates"), alternates)?;
+    let config = format!("[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n[checkout]\n\tworkers = {}\n", *WORKERS);
+    append(&own.join("config"), &config)?;
+    Ok(git)
+}
+
+/// What to clone of the original, or None when Git does not look at each file of the index, such as in a
+/// sparse checkout. `within` is there in the copy already.
+fn parts_of(files: &Files, within: &str, is_of_commit: bool) -> Option<Parts> {
+    if files.indexed.is_empty() {
+        return None;
+    }
+    let (mut names, mut submodules) = (Vec::new(), Vec::new());
+    for entry in &files.indexed {
+        match (entry.split_once('\t'), entry.starts_with("H 160000 ")) {
+            (Some((_, name)), true) => submodules.push(name),
+            (Some((_, name)), false) if entry.starts_with("H ") => names.push(name),
+            _ => return None,
+        }
+    }
+    let above = |name: &'_ str| name.rsplit_once('/').map_or("", |(directory, _)| directory).to_owned();
+    // The directories that hold something else too.
+    let mut mixed = HashSet::from([String::new()]);
+    let others = files.others.iter().map(|name| name.trim_end_matches('/'));
+    let here = [format!("{within}/-")];
+    for name in others.chain(submodules.iter().copied()).chain(here.iter().map(String::as_str)) {
+        let mut directory = above(name);
+        while mixed.insert(directory.clone()) {
+            directory = above(&directory);
+        }
+    }
+    let directories = submodules.iter().map(|name| (*name).to_owned()).collect();
+    let mut parts = Parts { directories, names: Vec::new(), within: PathBuf::from(within), is_of_commit };
+    for name in names {
+        let mut part = name;
+        while let Some((directory, _)) = part.rsplit_once('/').filter(|(directory, _)| !mixed.contains(*directory)) {
+            part = directory;
+        }
+        if parts.names.last().is_none_or(|last| last != part) {
+            parts.names.push(part.to_owned());
+            parts.directories.insert(above(part));
+        }
+    }
+    Some(parts)
+}
+
+/// Commit the original's files, other than ignored ones, to the copy's repository alone. Returns the
+/// index that holds them too.
+fn commit_original(original: &Original, copy: &Git) -> Result<(String, Indexed)> {
     let own = copy.root.join(".git");
     let index = own.join("original-index");
     if original.index.exists() {
@@ -471,12 +738,13 @@ fn commit_original(original: &Original, copy: &Git) -> Result<String> {
     let head = git.run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
     let author = ["-c", "user.name=karaburi", "-c", "user.email=karaburi"];
     let commit = copy.run(&[&author[..], &["commit-tree", tree.trim(), "-p", head.trim(), "-m", "The files as they are"]].concat())?;
-    Ok(commit.trim().to_owned())
+    Ok((commit.trim().to_owned(), Indexed { git, index }))
 }
 
 /// `is_as_it_is` tells that the commit holds the original's files as they are.
 fn read_times(original: &Git, copy: &Git, commit: &str, is_as_it_is: bool) -> Result<Times> {
-    let differing = if is_as_it_is { Vec::new() } else { original.names(&["diff", "--no-renames", "--name-only", "-z", commit])? };
+    let differing =
+        if is_as_it_is { Vec::new() } else { original.names(&["-c", NO_REFRESH, "diff", "--no-renames", "--name-only", "-z", commit])? };
     let others: HashSet<&str> = differing.iter().map(String::as_str).collect();
     let entries = copy.run(&["ls-tree", "-r", "-z", "--full-tree", commit])?;
     let files = entries.split('\0').filter_map(regular_file).filter(|name| !others.contains(name));
@@ -500,16 +768,18 @@ fn list_ignored(original: &Git) -> Result<Vec<Ignored>> {
         }
         tops.push(name.strip_suffix('/').unwrap_or(name));
     }
-    let ignored = spread(&tops, *WORKERS, |name| Ignored {
+    Ok(spread(&tops, *WORKERS, |name| Ignored {
         name: (*name).to_owned(),
         entries: if is_modules(name) { None } else { entries_of(&original.root, name) },
-    });
+    }))
+}
+
+fn tell_linked(ignored: &[Ignored]) {
     let linked: Vec<&str> =
         ignored.iter().filter(|one| one.entries.is_none() && !is_modules(&one.name)).map(|one| one.name.as_str()).collect();
     if !linked.is_empty() {
         log(format!("linked to, not copied, so what a test writes there stays in the checkout: {}", linked.join(", ")));
     }
-    Ok(ignored)
 }
 
 /// None when it is too large to copy, or cannot be read.
@@ -537,4 +807,204 @@ fn entries_of(root: &Path, top: &str) -> Option<Vec<(String, Metadata)>> {
         entries.push((name, stat));
     }
     Some(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    struct Repository {
+        _home: tempfile::TempDir,
+        git: Git,
+    }
+
+    impl Repository {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let git = Git::new(fs::canonicalize(home.path()).unwrap());
+            git.run(&["init", "-q", "-b", "main"]).unwrap();
+            let own = Self { _home: home, git };
+            for name in ["whole/a.txt", "whole/deep/b.txt", "mixed/c.txt", "mixed/deep/d.txt", "mixed/deep/e.txt", "top.txt", "gone/f.txt"]
+            {
+                own.write(name, "old\n");
+            }
+            own.write("run.sh", "#!/bin/sh\n");
+            fs::set_permissions(own.path("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            symlink("whole/a.txt", own.path("link")).unwrap();
+            own.write(".gitignore", "*.log\nbuilt/\n");
+            own.commit();
+            own.write("whole/deep/b.txt", "newer\n");
+            own.write("added/g.txt", "new\n");
+            fs::remove_dir_all(own.path("gone")).unwrap();
+            own.commit();
+            own
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.git.root.join(name)
+        }
+
+        /// The file is older than the index.
+        fn write(&self, name: &str, text: &str) {
+            fs::create_dir_all(self.path(name).parent().unwrap()).unwrap();
+            fs::write(self.path(name), text).unwrap();
+            let time = SystemTime::now() - Duration::from_secs(100);
+            fs::File::options().write(true).open(self.path(name)).unwrap().set_modified(time).unwrap();
+        }
+
+        fn commit(&self) {
+            self.git.run(&["add", "-A"]).unwrap();
+            self.git.run(&["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "-m", "a"]).unwrap();
+        }
+
+        /// Each file of a copy, with its text, mode, and time where that is the original's, and what
+        /// Git makes of them.
+        fn copied(&self, commit: Option<&str>, is_cloned: bool) -> (Vec<(String, u32, String, bool)>, String) {
+            let commit = commit.map(|commit| self.git.run(&["rev-parse", commit]).unwrap().trim().to_owned());
+            let listing = Listing::start(&self.git, commit.is_some());
+            let copy = Copy::new(new_directory(Path::new("mixed")).unwrap(), listing, commit.as_deref(), Path::new("mixed")).unwrap();
+            if is_cloned {
+                copy.clone_all(copy.common.parts.wait().unwrap().as_ref().as_ref().unwrap()).unwrap();
+            } else {
+                copy.check_out_files().unwrap();
+                copy.add_all_ignored().unwrap();
+            }
+            let mut files: Vec<_> = copy.scan().unwrap().into_keys().filter(|name| name != ".git").collect();
+            files.sort();
+            let described = files.into_iter().map(|name| {
+                let (path, own) = (copy.dir.join(&name), self.path(&name));
+                let stat = fs::symlink_metadata(&path).unwrap();
+                let text = if stat.is_symlink() {
+                    path_text(&fs::read_link(&path).unwrap())
+                } else {
+                    fs::read_to_string(&path).unwrap_or_default()
+                };
+                let is_time_kept =
+                    !stat.is_dir() && fs::symlink_metadata(own).is_ok_and(|own| stat.is_file() && time_of(&own) == time_of(&stat));
+                (name, stat.mode(), text, is_time_kept)
+            });
+            let described = described.collect();
+            let status = copy.git.run(&["status", "--porcelain", "--branch"]).unwrap() + &copy.git.run(&["ls-files", "-s"]).unwrap();
+            copy.remove();
+            (described, status)
+        }
+
+        fn assert_same(&self, commit: Option<&str>) {
+            let (cloned, checked_out) = (self.copied(commit, true), self.copied(commit, false));
+            assert_eq!(cloned, checked_out, "{commit:?}");
+            assert!(cloned.0.len() > 8);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clone_has_the_files_that_a_checkout_has() {
+        let repository = Repository::new();
+        let all =
+            |repository: &Repository| [Some("HEAD"), Some("HEAD~1"), None].into_iter().for_each(|commit| repository.assert_same(commit));
+        all(&repository);
+
+        // What the checkout has besides the commit, or has otherwise.
+        repository.write("whole/new.txt", "untracked\n");
+        repository.write("whole/deep/note.log", "ignored\n");
+        repository.write("mixed/built/out.js", "ignored\n");
+        repository.write("mixed/deep/d.txt", "changed\n");
+        repository.write("top.txt", "staged\n");
+        repository.git.run(&["add", "top.txt"]).unwrap();
+        fs::remove_file(repository.path("added/g.txt")).unwrap();
+        fs::create_dir(repository.path("empty")).unwrap();
+        fs::set_permissions(repository.path("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        all(&repository);
+        assert_eq!(fs::read_to_string(repository.path("mixed/deep/d.txt")).unwrap(), "changed\n");
+
+        // One of the same size, written at the time that the index has, which Git tells by a later change.
+        std::thread::sleep(Duration::from_millis(1100));
+        let file = repository.path("mixed/c.txt");
+        let time = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "odd\n").unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        all(&repository);
+
+        // A directory in place of a file, and a file in place of a directory.
+        fs::remove_file(repository.path("whole/a.txt")).unwrap();
+        repository.write("whole/a.txt/inside.txt", "untracked\n");
+        fs::remove_dir_all(repository.path("mixed/deep")).unwrap();
+        repository.write("mixed/deep", "untracked\n");
+        all(&repository);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn checks_the_files_out_when_the_index_leaves_some_alone() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let repository = Repository::new();
+            repository.git.run(&["update-index", flag, "top.txt"]).unwrap();
+            repository.write("top.txt", "other\n");
+            let head = repository.git.run(&["rev-parse", "HEAD"]).unwrap();
+            let dir = new_directory(Path::new("")).unwrap();
+            let copy = Copy::create(dir, Listing::start(&repository.git, true), Some(head.trim()), Path::new("")).unwrap();
+            let text = copy.read("top.txt").unwrap();
+            copy.remove();
+            assert_eq!(text, "old\n", "{flag}");
+        }
+    }
+
+    #[test]
+    fn reads_the_same_from_a_copy_of_some_files() {
+        let repository = Repository::new();
+        repository.write("mixed/.gitattributes", "*.txt text eol=crlf\n");
+        repository.commit();
+        fs::remove_file(repository.path("mixed/deep/d.txt")).unwrap();
+        repository.git.run(&["checkout", "-q", "HEAD", "--", "mixed/deep/d.txt"]).unwrap();
+        let head = repository.git.run(&["rev-parse", "HEAD"]).unwrap();
+        repository.write("whole/deep/b.txt", "uncommitted\n");
+        repository.write("mixed/new.txt", "untracked\r\n");
+        let names = ["whole/deep/b.txt", "mixed/deep/d.txt", "mixed/new.txt", "gone/f.txt", "link", "whole"].map(str::to_owned);
+        for (commit, count) in [(Some(head.trim()), 2), (None, 3)] {
+            let read = |copy: &Copy| {
+                let files = copy.files_among(&names).unwrap();
+                let texts: Vec<_> = files.iter().map(|name| copy.read(name).unwrap()).collect();
+                let tree = copy.git.run(&["rev-parse", &format!("{}^{{tree}}", copy.commit)]).unwrap();
+                copy.remove();
+                (files, texts, tree)
+            };
+            let whole = Copy::create(
+                new_directory(Path::new("")).unwrap(),
+                Listing::start(&repository.git, commit.is_some()),
+                commit,
+                Path::new(""),
+            );
+            let whole = read(&whole.unwrap());
+            assert_eq!(read(&Copy::to_read(&repository.git, commit).unwrap()), whole);
+            assert_eq!((whole.0.len(), whole.1[1].as_str()), (count, "old\r\n"));
+        }
+    }
+
+    #[test]
+    fn keeps_what_it_sets_when_it_restores() {
+        let repository = Repository::new();
+        let head = repository.git.run(&["rev-parse", "HEAD"]).unwrap();
+        let dir = new_directory(Path::new("")).unwrap();
+        let copy = Copy::create(dir, Listing::start(&repository.git, true), Some(head.trim()), Path::new("")).unwrap();
+        copy.record().unwrap();
+        let files = ["whole/deep/b.txt", "added/g.txt", "gone/f.txt"].map(str::to_owned);
+        let texts = || files.each_ref().map(|name| copy.read(name).ok());
+        let old = [Some("old\n".to_owned()), None, Some("old\n".to_owned())];
+        copy.set_files("HEAD~1", &files).unwrap();
+        assert_eq!((texts(), copy.restore().unwrap()), (old.clone(), Vec::new()));
+
+        // What a test does to them is undone.
+        fs::write(copy.dir.join("whole/deep/b.txt"), "test\n").unwrap();
+        fs::write(copy.dir.join("added/g.txt"), "test\n").unwrap();
+        fs::remove_dir_all(copy.dir.join("gone")).unwrap();
+        assert!(!copy.restore().unwrap().is_empty());
+        assert_eq!(texts(), old);
+
+        copy.set_files(head.trim(), &files).unwrap();
+        assert_eq!((texts(), copy.restore().unwrap()), ([Some("newer\n".to_owned()), Some("new\n".to_owned()), None], Vec::new()));
+        copy.remove();
+    }
 }

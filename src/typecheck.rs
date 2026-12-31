@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::child::Runner;
+use crate::child::{Answer, Limits, Runner, Started};
 use crate::errors::Result;
-use crate::paths::{find_up, name_in, text};
+use crate::paths::{find_up, name_in, node, text};
 use crate::text::{group_by, pattern};
+
+const PROGRAM: &str = include_str!("type_process.mjs");
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 pub struct TypeError {
@@ -41,6 +43,66 @@ pub fn config_for(base: &Path, files: &[String]) -> (PathBuf, Value) {
     (base.with_file_name(".karaburi.tsconfig.json"), contents)
 }
 
+/// Whether the TypeScript of a tsconfig.json can stay in a process, which it can before version 7.
+pub fn stays(base: &Path) -> bool {
+    let major = || {
+        let package = fs::read(find_up(base.parent()?, "node_modules/typescript/package.json")?).ok()?;
+        serde_json::from_slice::<Value>(&package).ok()?["version"].as_str()?.split('.').next()?.parse::<u32>().ok()
+    };
+    major().is_some_and(|major| major < 7)
+}
+
+/// Start the process in which such a TypeScript stays.
+pub fn start_types(runner: &Runner, root: &Path) -> Result<Started> {
+    let program = root.join(".git/karaburi-types.mjs");
+    fs::write(&program, PROGRAM)?;
+    runner.start(node()?.as_os_str(), &[text(&program), text(root)], root, &[])
+}
+
+/// Finds the type errors in some files again and again, as `type_errors` does, but in a TypeScript that
+/// stays where it can. That checks nothing else, and reads only once what does not change.
+pub struct Checker<'a> {
+    runner: &'a Runner,
+    root: &'a Path,
+    process: Option<Started>,
+}
+
+impl<'a> Checker<'a> {
+    pub fn new(runner: &'a Runner, root: &'a Path) -> Self {
+        Self { runner, root, process: None }
+    }
+
+    /// `changed` are the files that changed since the last time.
+    pub fn errors(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
+        let bases: Vec<PathBuf> = files.iter().filter_map(|name| Some(compiler_of(&self.root.join(name))?.base)).collect();
+        if bases.iter().all(|base| stays(base))
+            && let Some(errors) = self.ask(files, changed)?
+        {
+            return Ok(errors);
+        }
+        type_errors(self.runner, self.root, files)
+    }
+
+    fn ask(&mut self, files: &[String], changed: &[String]) -> Result<Option<Vec<TypeError>>> {
+        let absolute = |names: &[String]| names.iter().map(|name| text(&self.root.join(name))).collect::<Vec<_>>();
+        let changed = absolute(changed);
+        let mut errors = Vec::new();
+        for (compiler, names) in group_by(absolute(files), |name| compiler_of(Path::new(name))) {
+            let Some(Compiler { base, .. }) = compiler else { continue };
+            let process = match &mut self.process {
+                Some(process) => process,
+                none => none.insert(start_types(self.runner, self.root)?),
+            };
+            let (config, contents) = config_for(&base, &names);
+            let config = json!({ "file": config, "contents": contents });
+            let request = json!({ "base": base, "config": config, "texts": {}, "changed": changed, "errors": names });
+            let Answer::Reply(found) = process.ask::<Vec<TypeError>>(&request, Limits::default())? else { return Ok(None) };
+            errors.extend(found.into_iter().map(|error| TypeError { file: name_in(self.root, &error.file), ..error }));
+        }
+        Ok(Some(errors))
+    }
+}
+
 /// Type-check only `files`, relative to `root`, with the options of the tsconfig.json nearest each.
 pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec<TypeError>> {
     let mut errors = Vec::new();
@@ -57,4 +119,79 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec
         }));
     }
     Ok(errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    const CONFIG: &str = r#"{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":[],"lib":["es2022"],"skipLibCheck":true,"declaration":true}}"#;
+
+    /// A test file that uses what the others declare.
+    const TEST: &str = r#"import { made } from "./made.ts";
+import { area, type Shape } from "./shape.ts";
+const shape: Shape = { side: 1 };
+export const sum: number = area(shape) + made;
+const wrong: { inner: { deep: string } } = { inner: { deep: 1 } };
+export const last: string = wrong.inner.deep.length;
+"#;
+    const SHAPE: &str = "export type Shape = { side: number };\nexport const area = (shape: Shape): number => shape.side;\n";
+
+    #[test]
+    fn finds_the_errors_that_tsc_prints() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        let installed = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("node_modules/typescript6")).unwrap();
+        for directory in [".git", "node_modules/.bin", "src", "other"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        symlink(&installed, root.join("node_modules/typescript")).unwrap();
+        symlink(installed.join("bin/tsc"), root.join("node_modules/.bin/tsc")).unwrap();
+        // Each is a change to the files before it, None for one that is gone.
+        let states: [&[(&str, Option<&str>)]; 9] = [
+            &[
+                ("package.json", Some("{\"type\":\"module\"}")),
+                ("tsconfig.json", Some(CONFIG)),
+                ("other/tsconfig.json", Some(CONFIG)),
+                ("src/a.test.ts", Some(TEST)),
+                ("src/shape.ts", Some(SHAPE)),
+                ("other/b.test.ts", Some("import { area } from \"../src/shape.ts\";\nexport const text: string = area({ side: 1 });\n")),
+            ],
+            &[("src/made.ts", Some("export const made = 1;\n"))],
+            &[("src/shape.ts", Some(&*SHAPE.replace("side", "length").leak()))],
+            // An error in a file that only another one imports, and then one that hides all others.
+            &[("src/made.ts", Some("export const made: number = \"1\";\n"))],
+            &[("src/made.ts", Some("export const made = (1;\n"))],
+            &[("src/made.ts", None), ("src/shape.ts", None)],
+            &[
+                ("src/shape.ts", Some(SHAPE)),
+                ("src/a.test.ts", Some("import { area } from \"./shape.ts\";\nexport const one = area({ side: 1 });\n")),
+            ],
+            // Only what it declares is wrong.
+            &[(
+                "src/a.test.ts",
+                Some("class Own { private one = 1; }\nexport const made = () => class extends Own { private two = 2; };\n"),
+            )],
+            &[("src/a.test.ts", Some("// @ts-expect-error\nexport const fine = 1;\n"))],
+        ];
+        let runner = Runner::new().unwrap();
+        let mut checker = Checker::new(&runner, &root);
+        let files = ["src/a.test.ts", "other/b.test.ts"].map(str::to_owned);
+        let mut counts = Vec::new();
+        for (index, state) in states.iter().enumerate() {
+            for (name, contents) in *state {
+                contents.map_or_else(|| fs::remove_file(root.join(name)), |contents| fs::write(root.join(name), contents)).unwrap();
+            }
+            let changed: Vec<String> = state.iter().map(|(name, _)| (*name).to_owned()).collect();
+            let found = checker.errors(&files, &changed).unwrap();
+            let mut printed = type_errors(&runner, &root, &files).unwrap();
+            printed.retain(|error| files.contains(&error.file));
+            assert_eq!(found, printed, "state {index}");
+            counts.push(found.len());
+        }
+        assert!(checker.process.is_some());
+        assert_eq!(counts, [4, 3, 5, 5, 2, 5, 1, 3, 2]);
+    }
 }

@@ -1,22 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use indexmap::IndexMap;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::child::{Answer, Limits, Runner, Started};
 use crate::copy::Copy;
 use crate::errors::{Error, Result};
-use crate::paths::{find_up, node, text as path_text};
+use crate::paths::text as path_text;
 use crate::syntax::imports;
 use crate::text::{group_by, pattern};
-use crate::typecheck::{TypeError, compiler_of, config_for, type_errors};
-
-const PROGRAM: &str = include_str!("type_process.mjs");
+use crate::typecheck::{TypeError, compiler_of, config_for, start_types, stays, type_errors};
 
 pattern! {
     TYPED = r"\.[cm]?tsx?$";
@@ -26,10 +23,8 @@ type Errors = Vec<TypeError>;
 
 #[derive(Default)]
 struct State {
-    /// The file whose text the process was last given another one for.
-    other: Option<String>,
     has_ended: bool,
-    /// The errors of each file as it is.
+    /// The errors of each file as it is, as tsc finds them.
     known: HashMap<String, Arc<HashSet<TypeError>>>,
     importers: HashMap<String, Vec<String>>,
     own: Option<Arc<Copy>>,
@@ -55,15 +50,14 @@ impl Types {
         Ok(Self { runner, copy, texts, process: OnceLock::new(), is_closing: AtomicBool::new(false), state: Mutex::default() })
     }
 
-    /// Get ready for changes to the files, which can take longer than each of them.
+    /// Get ready for changes to the first of the files, which can take longer than each of them.
     pub fn prepare(self: &Arc<Self>, files: Vec<String>) {
         let own = Arc::clone(self);
         thread::spawn(move || {
-            for file in files.iter().filter(|file| TYPED.is_match(file)) {
-                let mut state = own.state.lock().unwrap();
-                if !own.is_closing.load(Ordering::SeqCst) && !state.has_ended && own.staying(file).is_some() {
-                    let _ = own.as_it_is(&mut state, file);
-                }
+            let mut state = own.state.lock().unwrap();
+            let first = files.iter().find(|file| TYPED.is_match(file) && own.staying(file).is_some());
+            if let Some(file) = first.filter(|_| !own.is_closing.load(Ordering::SeqCst)) {
+                let _ = own.ask(&mut state, file, None);
             }
         });
     }
@@ -75,7 +69,13 @@ impl Types {
             return Ok(false);
         }
         let mut state = self.state.lock().unwrap();
-        let errors = self.errors(&mut state, file, text)?;
+        if let Some(is_worse) = self.ask(&mut state, file, Some(text))? {
+            return Ok(is_worse);
+        }
+        if self.is_closing.load(Ordering::SeqCst) {
+            return Err(Error::exit("the type check is over"));
+        }
+        let errors = self.run(&mut state, file, text)?;
         if errors.is_empty() {
             return Ok(false);
         }
@@ -96,30 +96,19 @@ impl Types {
         if let Some(known) = state.known.get(file) {
             return Ok(Arc::clone(known));
         }
-        let known = Arc::new(self.errors(state, file, &self.texts[file])?.into_iter().collect());
+        let known = Arc::new(self.run(state, file, &self.texts[file])?.into_iter().collect());
         state.known.insert(file.to_owned(), Arc::clone(&known));
         Ok(known)
     }
 
-    fn errors(&self, state: &mut State, file: &str, text: &str) -> Result<Errors> {
-        match self.ask(state, file, text)? {
-            Some(errors) => Ok(errors),
-            None if self.is_closing.load(Ordering::SeqCst) => Err(Error::exit("the type check is over")),
-            None => self.run(state, file, text),
-        }
-    }
-
     /// The tsconfig.json of the file, when its TypeScript can stay.
     fn staying(&self, file: &str) -> Option<PathBuf> {
-        let base = compiler_of(&self.copy.dir.join(file))?.base;
-        let package = fs::read(find_up(base.parent()?, "node_modules/typescript/package.json")?).ok()?;
-        let version = serde_json::from_slice::<Value>(&package).ok()?["version"].as_str()?.to_owned();
-        let major: u32 = version.split('.').next()?.parse().ok()?;
-        (major < 7).then_some(base)
+        compiler_of(&self.copy.dir.join(file)).map(|compiler| compiler.base).filter(|base| stays(base))
     }
 
-    /// None when it has to run tsc.
-    fn ask(&self, state: &mut State, file: &str, text: &str) -> Result<Option<Errors>> {
+    /// What the TypeScript that stays says of the file with this text, or false after it got ready for
+    /// one. None when it has to run tsc.
+    fn ask(&self, state: &mut State, file: &str, text: Option<&str>) -> Result<Option<bool>> {
         if state.has_ended {
             return Ok(None);
         }
@@ -131,36 +120,26 @@ impl Types {
             Some(process) => process,
             None => {
                 texts.extend(self.texts.iter().map(|(name, text)| (absolute(name), text.as_str())));
-                let started = self.start()?;
+                let started = start_types(&self.runner, &self.copy.dir)?;
                 self.process.get_or_init(|| started)
             }
         };
-        if let Some(other) = state.other.replace(file.to_owned()) {
-            texts.insert(absolute(&other), &self.texts[&other]);
-        }
-        texts.insert(absolute(file), text);
-
-        let mut errors = Vec::new();
         for (base, names) in group_by(files.iter().zip(bases), |(_, base)| base.clone()) {
             let names: Vec<String> = names.iter().map(|(name, _)| absolute(name)).collect();
             let (config, contents) = config_for(&base, &names);
-            let request = json!({ "base": base, "config": { "file": config, "contents": contents }, "texts": std::mem::take(&mut texts) });
-            match process.ask::<Errors>(&request, Limits::default())? {
-                Answer::Reply(found) => errors.extend(found),
+            let config = json!({ "file": config, "contents": contents });
+            let request =
+                json!({ "base": base, "config": config, "texts": std::mem::take(&mut texts), "file": absolute(file), "text": text });
+            match process.ask::<bool>(&request, Limits::default())? {
+                Answer::Reply(true) => return Ok(Some(true)),
+                Answer::Reply(false) => {}
                 _ => {
                     state.has_ended = true;
                     return Ok(None);
                 }
             }
         }
-        Ok(Some(errors))
-    }
-
-    fn start(&self) -> Result<Started> {
-        let root: &Path = &self.copy.dir;
-        let program = root.join(".git/karaburi-types.mjs");
-        fs::write(&program, PROGRAM)?;
-        self.runner.start(node()?.as_os_str(), &[path_text(&program), path_text(root)], root, &[])
+        Ok(Some(false))
     }
 
     fn run(&self, state: &mut State, file: &str, text: &str) -> Result<Errors> {
@@ -185,9 +164,12 @@ impl Types {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
 
     use super::*;
+    use crate::copy::{Listing, new_directory};
     use crate::git::Git;
     use crate::task::at_once;
 
@@ -205,16 +187,19 @@ export type Shape = { kind: "square"; side: number } | { kind: "circle"; radius:
 export const shape: Shape = { kind: "square", side: process.pid };
 export const free = 1;
 "#;
-    const B: &str = "import type { Box } from \"./a.ts\";\nexport const size = (box: Box) => (box ? 1 : 0);\n";
+    const B: &str = "import type { Box } from \"./a.ts\";\nexport const size = (box: Box) => (box ? 1 : 0);\nexport const other = (box: Box) => box.same(box);\n";
     const C: &str = "import { free, shape } from \"./a.ts\";\nexport const area = shape.kind === \"square\" ? shape.side : 0;\nexport const one: number = free;\n";
     const CONFIG: &str = r#"{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}"#;
 
     /// Each with whether it makes the types wrong.
-    const CHANGES: [(&str, &str, bool); 11] = [
+    const CHANGES: [(&str, &str, bool); 13] = [
         ("export const free = 1;", "export const free = 2;", false),
         ("export const free = 1;", "export const free = \"1\";", true),
         ("  private readonly mark = 1;\n", "\n", true),
         ("new Box()", "1", true),
+        // Only the file that did not change is wrong then.
+        ("  same = (other: Box) => other.mark === this.mark;\n", "  as = (other: Box) => other.mark === this.mark;\n", true),
+        ("other.mark === this.mark", "other.mark !== this.mark", false),
         ("export const wrong: string = 1;", "export const wrong: string = 2;", false),
         ("export const wrong: string = 1;", "\n", false),
         ("process.pid", "globalThis.karaburi", false),
@@ -253,7 +238,7 @@ export const free = 1;
         git.run(&["add", "-A"]).unwrap();
         git.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "x"]).unwrap();
 
-        let copy = Copy::create(&git, None).unwrap();
+        let copy = Copy::create(new_directory(Path::new("")).unwrap(), Listing::start(&git, false), None, Path::new("")).unwrap();
         let types = Types::new(Arc::new(Runner::new().unwrap()), Arc::clone(&copy), &["src/a.ts".into(), "src/c.ts".into()]).unwrap();
         // What the copy has on the disk does not matter, as a test can run there at the same time.
         copy.write("src/a.ts", "export {};\n", false).unwrap();

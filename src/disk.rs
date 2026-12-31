@@ -1,5 +1,9 @@
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::fs::{self, Metadata};
 use std::io;
+#[cfg(target_os = "macos")]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -19,8 +23,30 @@ pub fn set_time(path: &Path, time: Timespec) -> io::Result<()> {
     Ok(utimensat(CWD, path, &Timestamps { last_access: time, last_modification: time }, AtFlags::empty())?)
 }
 
+/// `CLONE_NOFOLLOW`, to clone a link rather than what it leads to.
+#[cfg(target_os = "macos")]
+const NOFOLLOW: u32 = 1;
+
+/// Clone a file, or a directory with all that is in it, which shares the blocks of the original until
+/// either changes. The times stay too. Only APFS does this for a directory.
+#[cfg(target_os = "macos")]
+pub fn clone(from: &Path, to: &Path) -> io::Result<()> {
+    let [from, to] = [from, to].map(|path| CString::new(path.as_os_str().as_bytes()));
+    let (from, to) = (from?, to?);
+    // SAFETY: both are strings that end with a zero, and it keeps neither.
+    match unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), NOFOLLOW) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clone(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// None for what is gone, such as when a process that a test left running deleted it.
-fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+pub fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
@@ -58,6 +84,13 @@ fn delete_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Give a file another text at once. One that reads it meanwhile, such as Git, never finds it empty.
+pub fn replace(file: &Path, text: &str) -> io::Result<()> {
+    let new = file.with_extension("new");
+    fs::write(&new, text)?;
+    fs::rename(new, file)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -80,5 +113,22 @@ mod tests {
             });
             assert!(!dir.exists(), "round {round}");
         }
+    }
+
+    #[test]
+    fn never_shows_a_part_of_a_file_that_it_replaces() {
+        let parent = tempfile::tempdir().unwrap();
+        let file = parent.path().join("HEAD");
+        let texts = ["ref: refs/heads/main\n", "0123456789012345678901234567890123456789\n"];
+        fs::write(&file, texts[0]).unwrap();
+        std::thread::scope(|scope| {
+            let writing = scope.spawn(|| (0..2000).try_for_each(|index| replace(&file, texts[index % 2])));
+            while !writing.is_finished() {
+                let found = fs::read_to_string(&file).unwrap();
+                assert!(texts.contains(&found.as_str()), "{found:?}");
+            }
+            writing.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 }

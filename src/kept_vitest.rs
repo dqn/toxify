@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,15 +10,17 @@ use crate::child::{Answer, Env, Limits, Runner, Started};
 use crate::errors::Result;
 use crate::paths::{name_in, node, text};
 use crate::text::{first_line, pattern};
-use crate::vitest::{Failure, in_order, is_vitest, reporting_to};
+use crate::vitest::{Failure, ListedTest, Names, by_file, in_order, is_vitest, reporting_to};
 
 const PROGRAM: &str = include_str!("vitest_process.mjs");
 
 /// The changed files, and the test files to run in place of those the arguments name.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRequest {
     pub changed: Vec<String>,
+    /// Files that were written too, but that are what they were when this Vitest started.
+    pub restored: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests: Option<Vec<String>>,
     pub every_failure: bool,
@@ -27,6 +30,18 @@ pub struct RunRequest {
 #[derive(Serialize)]
 struct RelatedRequest {
     related: Vec<String>,
+}
+
+/// Asks for the names of the tests in the files.
+#[derive(Serialize)]
+struct ListRequest {
+    changed: Vec<String>,
+    list: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    names: Option<Vec<ListedTest>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +55,8 @@ pub struct Reply {
     pub ran: usize,
     /// Whether nothing but the test files can have loaded the changed files, which a new Vitest does again.
     pub repeats: bool,
+    /// Whether Vite made of a changed file what it had made of it before the change.
+    pub hidden: bool,
 }
 
 pattern! {
@@ -69,12 +86,33 @@ pub struct KeptVitest {
     root: PathBuf,
 }
 
+/// What to start a Vitest with.
+pub struct Start<'a> {
+    pub root: &'a Path,
+    /// Where to run, in the root.
+    pub cwd: &'a Path,
+    /// A directory with the same Vitest, which it loads from there while the root is not complete.
+    pub like: &'a Path,
+    pub env: &'a Env,
+    /// A file for the JSON report of each run, which then has to name the test files.
+    pub report: Option<&'a Path>,
+    pub args: &'a [String],
+}
+
 impl KeptVitest {
-    pub fn new(runner: &Runner, root: &Path, cwd: &Path, env: &Env, args: &[String]) -> Result<Self> {
+    /// It loads Vitest, and waits with the rest until the files are there.
+    pub fn load(runner: &Runner, start: &Start) -> Result<Self> {
+        let Start { root, cwd, like, env, report, args } = start;
         let program = root.join(".git/karaburi-vitest.mjs");
         fs::write(&program, PROGRAM)?;
-        let args: Vec<String> = [text(&program)].into_iter().chain(args.iter().cloned()).collect();
-        Ok(Self { process: runner.start(node()?.as_os_str(), &args, cwd, env)?, root: root.to_owned() })
+        let own = [text(&program), text(like), report.map(text).unwrap_or_default()];
+        let args: Vec<String> = own.into_iter().chain(args.iter().cloned()).collect();
+        Ok(Self { process: runner.start(node()?.as_os_str(), &args, cwd, env)?, root: (*root).to_owned() })
+    }
+
+    /// The files are there.
+    pub fn open(&self) {
+        self.process.send(&"open");
     }
 
     fn absolute(&self, names: &[String]) -> Vec<String> {
@@ -89,6 +127,7 @@ impl KeptVitest {
     pub fn run(&self, request: &RunRequest, limits: Limits) -> Result<Answer<Reply>> {
         let request = RunRequest {
             changed: self.absolute(&request.changed),
+            restored: self.absolute(&request.restored),
             tests: request.tests.as_deref().map(|tests| self.absolute(tests)),
             ..*request
         };
@@ -120,7 +159,29 @@ impl KeptVitest {
         })
     }
 
+    /// The names of the tests in the files, some of which changed, without running any. None when it
+    /// cannot tell.
+    pub fn list(&self, changed: &[String], files: &[String]) -> Result<Option<Names>> {
+        let request = ListRequest { changed: self.absolute(changed), list: self.absolute(files) };
+        Ok(match self.process.ask::<Listed>(&request, Limits::default())? {
+            Answer::Reply(Listed { names: Some(names) }) => Some(by_file(&self.root, names)),
+            _ => None,
+        })
+    }
+
     pub fn close(&self) {
         self.process.end(&"close", CLOSING);
+    }
+}
+
+impl Drop for KeptVitest {
+    /// End it, and remove the transformed files that it leaves when it is killed.
+    fn drop(&mut self) {
+        self.process.stop();
+        let Ok(transformed) = fs::read_to_string(self.root.join(".git/karaburi-transformed")) else { return };
+        let transformed = Path::new(&transformed);
+        if transformed.parent() == Some(&env::temp_dir()) {
+            let _ = fs::remove_dir_all(transformed);
+        }
     }
 }

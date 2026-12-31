@@ -126,17 +126,34 @@ pub fn run_vitest(
     let mut words = vec!["run".to_owned()];
     words.extend(files.iter().map(|name| text(&root.join(name))));
     words.extend(["--reporter=json".to_owned(), format!("--outputFile={}", out.display()), "--includeTaskLocation".to_owned()]);
-    // Each test counts, also after a failure where the config would stop.
-    let defaults = [("--bail", "--bail=0"), ("--typecheck", NO_TYPE_CHECK)];
-    words.extend(defaults.iter().filter(|(option, _)| !args.iter().any(|arg| arg.starts_with(option))).map(|(_, flag)| (*flag).to_owned()));
-    words.extend_from_slice(args);
+    words.extend(judging(args));
     let run = runner.run(bin.as_os_str(), &words, cwd, &[], timeout)?;
     if run.timed_out {
         return Ok(None);
     }
-    let Ok(report) = fs::read(&out) else { return Err(Error::exit(format!("Vitest wrote no report:\n{}", tail(&run.output)))) };
+    let report = read_report(&out, root, files)?;
+    report.map(Some).ok_or_else(|| Error::exit(format!("Vitest wrote no report:\n{}", tail(&run.output))))
+}
+
+/// The arguments, with those that have each test count, also after a failure where the config would stop.
+pub fn judging(args: &[String]) -> Vec<String> {
+    let defaults = [("--bail", "--bail=0"), ("--typecheck", NO_TYPE_CHECK)];
+    let missing = defaults.iter().filter(|(option, _)| !args.iter().any(|arg| arg.starts_with(option)));
+    missing.map(|(_, flag)| (*flag).to_owned()).chain(args.iter().cloned()).collect()
+}
+
+/// What the JSON report says of the test files, or None when there is none.
+pub fn read_report(out: &Path, root: &Path, files: &[String]) -> Result<Option<Report>> {
+    let Ok(report) = fs::read(out) else { return Ok(None) };
     let files: HashSet<&str> = files.iter().map(String::as_str).collect();
     parse_report(&report, root, Some(&files)).map(Some)
+}
+
+/// A test as Vitest lists it.
+#[derive(Deserialize)]
+pub struct ListedTest {
+    name: String,
+    file: String,
 }
 
 /// The names of the tests of each file, with ` > ` between a suite and what is in it.
@@ -144,11 +161,6 @@ pub type Names = HashMap<String, HashSet<String>>;
 
 /// The names of the tests in the files, without running any, or None when Vitest does not tell.
 pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String]) -> Result<Option<Names>> {
-    #[derive(Deserialize)]
-    struct Listed {
-        name: String,
-        file: String,
-    }
     let Some(bin) = find_up(cwd, "node_modules/.bin/vitest") else { return Ok(None) };
     let out = root.join(".git/karaburi-names.json");
     let _ = fs::remove_file(&out);
@@ -158,14 +170,16 @@ pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     words.extend([format!("--json={}", out.display()), "--no-static-parse".to_owned(), NO_TYPE_CHECK.to_owned()]);
     words.extend_from_slice(args);
     runner.run(bin.as_os_str(), &words, cwd, &[], None)?;
-    let listed: Option<Vec<Listed>> = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
-    Ok(listed.map(|listed| {
-        let mut names = Names::new();
-        for Listed { name, file } in listed {
-            names.entry(name_in(root, &file)).or_default().insert(name);
-        }
-        names
-    }))
+    let listed = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
+    Ok(listed.map(|listed| by_file(root, listed)))
+}
+
+pub fn by_file(root: &Path, listed: Vec<ListedTest>) -> Names {
+    let mut names = Names::new();
+    for ListedTest { name, file } in listed {
+        names.entry(name_in(root, &file)).or_default().insert(name);
+    }
+    names
 }
 
 /// A command that runs Vitest, made to write its report to a file as well, or None for another.

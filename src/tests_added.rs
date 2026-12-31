@@ -1,12 +1,15 @@
+use std::cell::RefCell;
+use std::panic::resume_unwind;
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Instant, SystemTime};
 
 use crate::args::{Spec, flag, parse, value};
 use crate::change::{Change, committed, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
-use crate::comparison::Comparison;
-use crate::copy::Copy;
+use crate::comparison::{Comparison, Kept};
+use crate::copy::{Copy, Listing, new_directory};
 use crate::describe_tests::{describe, json, notices};
 use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
@@ -73,6 +76,7 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
     }
 
     let here = Checkout::current()?;
+    let listing = Listing::start(&here.git, true);
     let range = committed(&here.git, args.positionals.first().map(String::as_str))?;
     let change = read_change(&here.git, &range.base.base, &range.head, &args.all("source"), &args.all("keep"))?;
     let label = range.base.label.as_str();
@@ -100,14 +104,29 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
         finish(&nothing, &[]);
         return Ok(0);
     }
-    here.log_uncommitted(change.reverted.iter().chain(&files))?;
-
     let runner = Runner::new()?;
-    let copy = runner.unless_stopped(Copy::create(&here.git, Some(&range.head)))?;
-    let cwd = copy.dir.join(here.directory());
     let vitest_args = args.rest.as_deref().unwrap_or_default();
-    let comparison = Comparison { runner: &runner, copy: &copy, cwd: &cwd, range: &range, change: &change, args: vitest_args };
+    let directory = here.directory();
+    let root = new_directory(&directory)?;
+    let cwd = root.join(&directory);
+    // Without it, each run says what is wrong.
+    let kept = Kept::load(&runner, (&root, &cwd), &here.cwd, &change, vitest_args).ok().flatten();
+    let copy = thread::scope(|scope| {
+        let telling = scope.spawn(|| here.log_uncommitted(change.reverted.iter().chain(&files)));
+        let copy = runner.unless_stopped(Copy::create(root, listing, Some(&range.head), &directory))?;
+        match telling.join().unwrap_or_else(|panic| resume_unwind(panic)) {
+            Ok(()) => Ok(copy),
+            Err(error) => {
+                copy.remove();
+                Err(error)
+            }
+        }
+    })?;
+    let (kept, restored) = (RefCell::new(kept), RefCell::default());
+    let comparison =
+        Comparison { runner: &runner, copy: &copy, cwd: &cwd, range: &range, change: &change, args: vitest_args, kept, restored };
     let judged = comparison.judge(&files);
+    comparison.close();
     copy.remove();
     let judged = runner.unless_stopped(judged)?;
     if judged.is_empty() {

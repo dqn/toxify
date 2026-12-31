@@ -1,10 +1,25 @@
 use std::env;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 
 use crate::child::spawn;
 use crate::errors::{Error, Result};
+
+/// The program to run. Apple's /usr/bin/git looks for the one it starts each time, which takes as long as
+/// a small command does, so this looks for it once.
+static PROGRAM: LazyLock<PathBuf> = LazyLock::new(|| {
+    let named = PathBuf::from("git");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let first = env::split_paths(&path).map(|dir| dir.join("git")).find(|file| file.is_file());
+    if !cfg!(target_os = "macos") || first.as_deref() != Some(Path::new("/usr/bin/git")) {
+        return named;
+    }
+    let chosen = env::var_os("DEVELOPER_DIR").map(PathBuf::from).or_else(|| fs::read_link("/var/db/xcode_select_link").ok());
+    chosen.map(|dir| dir.join("usr/bin/git")).filter(|file| file.is_file()).unwrap_or(named)
+});
 
 #[derive(Clone)]
 pub struct Git {
@@ -27,7 +42,7 @@ impl Git {
     }
 
     fn output(&self, args: &[&str], input: Option<&str>) -> Result<Output> {
-        let mut command = Command::new("git");
+        let mut command = Command::new(&*PROGRAM);
         command.args(args).current_dir(&self.root).envs(self.env.iter().map(|(name, value)| (name, value)));
         command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn(&mut command).map_err(|error| Error::exit(format!("git {} failed: {error}", args[0])))?;
@@ -75,7 +90,7 @@ pub fn forget_hook_repository() {
     if !env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("GIT_")) {
         return;
     }
-    let output = Command::new("git").args(["rev-parse", "--local-env-vars"]).output();
+    let output = Command::new(&*PROGRAM).args(["rev-parse", "--local-env-vars"]).output();
     for name in output.map(|output| text(&output.stdout)).unwrap_or_default().lines() {
         // SAFETY: no other thread reads the environment.
         unsafe { env::remove_var(name) };

@@ -139,6 +139,7 @@ const load = (id) => {
     const subs = [["[1, 2]", "[1]"], ["unused = 1", "unused = 2"], ["i++", "i += 0"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
     const { stdout } = await repo.run(["lines", "--jobs", "1", "--timeout", "5", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
     expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"], [7, "timeout"]]);
+    expect(fs.readdirSync(repo.tmp)).toEqual([]);
   });
 
   test("tries those again once, before the parts of the lines", async ({ expect }) => {
@@ -217,5 +218,57 @@ export default () => {
     await repo.run(["lines", "--jobs", "1", "src/a.ts:3-5", "--", "vitest", "run", "src/a.test.ts"]);
     const noted = fs.readFileSync(path.join(repo.tmp, "../setups"), "utf8");
     expect(noted.replaceAll("+", "").length).toBe(noted.replaceAll("-", "").length);
+  });
+});
+
+describe.concurrent("karaburi with a Vitest that it keeps", () => {
+  const rows = (more: string) =>
+    `const rows = [\n  1,\n${more}];\nfor (const n of rows) {\n  test("row " + n, () => {\n    expect(total([n, 0])).toBe(n);\n  });\n}\n`;
+  const types = (type: string) => `export type Limit = ${type};\nexport const most: Limit = 9;\n`;
+  const uses = 'test("most", () => {\n  expect(most).toBe(9);\n});\n';
+  const before = { ...files, "src/types.ts": types("number"), "src/a.ts": SOURCE.replace("[1, 2];", "[1];"), "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, "") + rows("") };
+  const after = { "src/types.ts": types("9"), "src/a.ts": SOURCE, "src/a.test.ts": `import { most } from "./types.ts";\n${TESTS}${uses}${rows("  2,\n")}` };
+  const judged = (stdout: string) =>
+    Object.fromEntries((JSON.parse(stdout) as { tests: { name: string; verdict: string }[] }).tests.map(({ name, verdict }) => [name, verdict]));
+
+  test("starts it once to judge the tests of a change", async ({ expect }) => {
+    using repo = new Repo(before);
+    repo.commit(after);
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ limits: "proved", most: "unproved", "row 2": "unproved" });
+    expect(starts(repo)).toBe(1);
+  });
+
+  for (const [name, options, extra] of [
+    ["the config loads what the change is to", "", 'import { limits } from "./src/a.ts";\nprocess.env.LIMITS = String(limits.length);\n'],
+    ["there is a global setup", 'globalSetup: "src/test-setup.ts"', ""],
+  ] as const) {
+    test(`starts a new one for each run when ${name}`, async ({ expect }) => {
+      const config = CONFIG(options).replace("export default", `${extra}export default`);
+      const setup = 'import { limits } from "./a.ts";\nexport default () => void (process.env.LIMITS = String(limits.length));\n';
+      using repo = new Repo({ ...before, "vitest.config.ts": config, "src/test-setup.ts": setup });
+      const fromSetup = 'test("from the setup", () => {\n  expect(process.env.LIMITS).toBe("2");\n});\n';
+      repo.commit({ "src/a.ts": SOURCE, "src/a.test.ts": `${TESTS}${fromSetup}` });
+      const { stdout } = await repo.run(["--json", "HEAD"]);
+      expect(judged(stdout)).toEqual({ limits: "proved", "from the setup": "proved" });
+      expect(starts(repo)).toBe(3);
+    });
+  }
+
+  test("does not trust one that a plugin hides the change from", async ({ expect }) => {
+    const plugin = `const seen = new Map();
+const load = (id) => {
+  if (!id.endsWith("/a.ts")) return;
+  if (!seen.has(id)) seen.set(id, fs.readFileSync(id, "utf8"));
+  return seen.get(id);
+};
+`;
+    const config = CONFIG().replace("export default {", `${plugin}export default { plugins: [{ name: "seen", enforce: "pre", load }],`);
+    using repo = new Repo({ ...before, "vitest.config.ts": config });
+    const outdated = 'test("outdated", () => {\n  expect(limits).toHaveLength(1);\n});\n';
+    repo.commit({ "src/a.ts": SOURCE, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, outdated) });
+    const { stdout, status } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ outdated: "broken" });
+    expect(status).toBe(2);
   });
 });
