@@ -5,8 +5,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use indexmap::IndexSet;
-
 use crate::batch::{Batch, split};
 use crate::bench::{Before, Bench, Command, Judged, Known, RunOptions, Shared};
 use crate::child::Runner;
@@ -17,7 +15,7 @@ use crate::reach::Reach;
 use crate::related::{related_tests, without_e2e};
 use crate::syntax::is_parsed;
 use crate::task::{Task, at_once};
-use crate::text::tail;
+use crate::text::{distinct, tail};
 use crate::trials::{Trial, Verdict, address, each_of};
 use crate::types::Types;
 use crate::vitest::{NO_TYPE_CHECK, WORKERS, reporting_to};
@@ -147,8 +145,7 @@ impl Attempts {
     /// Get the type check ready while the tests run for the first time.
     fn begin(&self, trials: Trials, scope: &Scope) -> Result<()> {
         let types = Types::new(Arc::clone(&self.shared.runner), Arc::clone(&self.first()?.copy), scope.changed)?;
-        let files: IndexSet<&String> = trials.iter().filter(|trial| trial.runs() > 0).map(|trial| &trial.line.file).collect();
-        self.pool.check_types(types, files.into_iter().cloned().collect());
+        self.pool.check_types(types, distinct(trials.iter().filter(|trial| trial.runs() > 0).map(|trial| &trial.line.file)));
         Ok(())
     }
 
@@ -221,7 +218,7 @@ impl Attempts {
             return Err(Error::exit(format!("the command fails with every line in place:\n{}", tail(&before[failed].run.output))));
         }
         if command.tests.is_none() && before.iter().any(|one| one.run.ran == Some(0)) {
-            let words = (command.words)(&benches[0].copy);
+            let words = (command.words)(&benches[0].copy.dir);
             let is_by_name = words.iter().any(|word| word.starts_with("-t") || word.starts_with("--testNamePattern"));
             let hint = if is_by_name { "; -t takes the names of a test with \" > \" between them since Vitest 5" } else { "" };
             return Err(Error::exit(format!("the command runs no test{hint}")));
@@ -287,14 +284,9 @@ impl Attempts {
         if !tests.is_empty() {
             self.with(&self.vitest(Some(tests.to_vec())), trials, scope)?;
         }
-        let is_open = |trial: &Arc<Trial>| match trial.verdict() {
-            Verdict::Skipped => false,
-            verdict => tests.is_empty() || verdict == Verdict::Survived,
-        };
         let each: Vec<Arc<Trial>> = trials.iter().flat_map(|trial| [trial].into_iter().chain(&trial.variants)).cloned().collect();
-        let open: Vec<&Arc<Trial>> = each.iter().filter(|trial| is_open(trial)).collect();
-        let files: IndexSet<&String> = open.iter().map(|trial| &trial.line.file).filter(|name| is_parsed(name)).collect();
-        let files: Vec<String> = files.into_iter().cloned().collect();
+        let open: Vec<&Arc<Trial>> = each.iter().filter(|trial| is_open(trial, tests)).collect();
+        let files = distinct(open.iter().map(|trial| &trial.line.file).filter(|name| is_parsed(name)));
         let cannot_tell = |files: &str| Error::exit(format!("cannot tell which tests run {files}; name a command after --"));
         if let Some(other) = open.iter().find(|trial| tests.is_empty() && !files.contains(&trial.line.file)) {
             return Err(cannot_tell(&other.line.file));
@@ -311,15 +303,11 @@ impl Attempts {
             log(format!("not tried with the other tests: this Vitest does not tell which import {named}"));
             return Ok(());
         };
-        let related = without_e2e(importing);
+        let related = without_e2e(&importing);
         let reach = self.reach(&files, &each, &related)?;
-        let others =
-            |trial: &Arc<Trial>| -> Vec<String> { reach.tests_of(trial).1.into_iter().filter(|name| !tests.contains(name)).collect() };
-
-        let Options { timeout, budget, .. } = self.options;
         let benches = self.open(self.jobs().min(open.len()))?;
-        let about = open.iter().map(|trial| reach.cost(&others(trial))).sum::<f64>() / benches.len() as f64;
-        if let Some(budget) = budget.filter(|budget| !reach.is_complete || self.elapsed() + about > *budget) {
+        let about = open.iter().map(|trial| reach.cost(&reach.others(trial, tests))).sum::<f64>() / benches.len() as f64;
+        if let Some(budget) = self.options.budget.filter(|budget| !reach.is_complete || self.elapsed() + about > *budget) {
             let what = format!("with every test that imports {named}");
             let is_known = !related.is_empty() && reach.is_complete;
             let more = if is_known { format!("about {} more, ", seconds(about)) } else { String::new() };
@@ -334,27 +322,35 @@ impl Attempts {
             let again = if tests.is_empty() { "" } else { "again " };
             log(format!("trying {} of them {again}with the tests that run them, about {}", open.len(), seconds(about)));
         }
+        self.with_reaching(tests, trials, &reach, benches)
+    }
 
+    /// Try what is open after `tests` with the other tests that reach it.
+    fn with_reaching(&self, tests: &[String], trials: Trials, reach: &Reach, benches: Vec<Arc<Bench>>) -> Result<()> {
         // The parts of a line that no test had noticed before, which no test has run with.
         let untried: Mutex<HashSet<usize>> = Mutex::default();
         let judge = |bench: &Bench, trial: &Arc<Trial>| {
             let (is_reached, reaching) = reach.tests_of(trial);
             let is_untried = untried.lock().unwrap().contains(&address(trial));
-            let names = if is_untried { reaching } else { others(trial) };
+            let names = if is_untried { reaching } else { reach.others(trial, tests) };
             if names.is_empty() {
                 return Ok(Judged { uncovered: !is_reached, ..Judged::new(Verdict::Survived) });
             }
             let cost = reach.cost(&names);
             // What one set of tests did not notice, the others seldom do.
             let is_likely_to_pass = !tests.is_empty() && !is_untried;
-            let options =
-                RunOptions { cost: Some(cost), is_likely_to_pass, timeout: Some(timeout.unwrap_or(cost * 3.0 + 10_000.0)), ..self.share() };
+            let options = RunOptions {
+                cost: Some(cost),
+                is_likely_to_pass,
+                timeout: Some(self.options.timeout.unwrap_or(cost * 3.0 + 10_000.0)),
+                ..self.share()
+            };
             let judged = bench.judge(trial, &self.vitest(Some(names)), &options)?;
             Ok(Judged { uncovered: judged.verdict == Verdict::Survived && !is_reached, ..judged })
         };
-        let parts = |trial: &Arc<Trial>| trial.variants.iter().filter(|part| tests.is_empty() || is_open(part)).cloned().collect();
+        let parts = |trial: &Arc<Trial>| trial.variants.iter().filter(|part| tests.is_empty() || is_open(part, tests)).cloned().collect();
         let to_judge: Vec<_> =
-            trials.iter().flat_map(|trial| if is_open(trial) { vec![Arc::clone(trial)] } else { parts(trial) }).collect();
+            trials.iter().flat_map(|trial| if is_open(trial, tests) { vec![Arc::clone(trial)] } else { parts(trial) }).collect();
         let joining: Vec<Joining> = benches.into_iter().map(|bench| Task::ready(Some(bench))).collect();
         self.pool.judge_each(&joining, &to_judge, &judge, &|trial| {
             untried.lock().unwrap().extend(trial.variants.iter().map(address));
@@ -432,6 +428,15 @@ impl Attempts {
         let bench = bench.wait()?;
         let before = bench.before(command, &self.share())?;
         Ok((before.run.status == Some(0)).then_some(bench))
+    }
+}
+
+/// Whether a trial is still to be tried with other tests than `tests`, which it was tried with if there
+/// are any.
+fn is_open(trial: &Trial, tests: &[String]) -> bool {
+    match trial.verdict() {
+        Verdict::Skipped => false,
+        verdict => tests.is_empty() || verdict == Verdict::Survived,
     }
 }
 

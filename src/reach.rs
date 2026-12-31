@@ -47,6 +47,11 @@ impl Reach {
         (is_reached, self.usable.iter().filter(|name| each.iter().any(|names| names.contains(*name))).cloned().collect())
     }
 
+    /// The tests that reach the trial, other than `tests`.
+    pub fn others(&self, trial: &Arc<Trial>, tests: &[String]) -> Vec<String> {
+        self.tests_of(trial).1.into_iter().filter(|name| !tests.contains(name)).collect()
+    }
+
     /// About how long a run of the tests takes.
     pub fn cost(&self, names: &[String]) -> f64 {
         if names.is_empty() {

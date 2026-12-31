@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,13 +17,14 @@ use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
 use crate::probe::{Probe, probed};
-use crate::text::{group_by, pattern};
+use crate::text::{distinct, group_by, pattern};
 use crate::trials::{Line, Trial, Verdict, address};
 use crate::vitest::{Failure, read_run, reporting_to, run_vitest};
 
-type Words = dyn Fn(&Copy) -> Vec<String> + Send + Sync;
+type Words = dyn Fn(&Path) -> Vec<String> + Send + Sync;
 
-/// The words of a command in a copy, and test files to run with it, relative to the root.
+/// The words of a command in a copy, given by its directory, and test files to run with it, relative
+/// to the root.
 #[derive(Clone)]
 pub struct Command {
     pub words: Arc<Words>,
@@ -399,8 +400,8 @@ impl Bench {
     pub fn confirm(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let Some(last) = state.noticed.last() else { return Ok(()) };
-        let tests: IndexSet<&String> = state.noticed.iter().flat_map(|one| &one.tests).collect();
-        let command = Command { tests: Some(tests.into_iter().cloned().collect()), ..last.command.clone() };
+        let tests = distinct(state.noticed.iter().flat_map(|one| &one.tests));
+        let command = Command { tests: Some(tests), ..last.command.clone() };
         let options = last.options.clone();
         if self.run_kept(&mut state, &command, &options)?.passed().is_none() {
             self.keep_no_more(&mut state);
@@ -541,7 +542,7 @@ impl Bench {
 
     /// The words of the command, with a share of the workers for Vitest.
     fn words(&self, command: &Command, workers: Option<usize>) -> Vec<String> {
-        let mut words = (command.words)(&self.copy);
+        let mut words = (command.words)(&self.copy.dir);
         let is_shared = reporting_to("", &words).is_some() && !words.iter().any(|word| word.starts_with("--maxWorkers"));
         words.extend(workers.filter(|_| is_shared).map(|workers| format!("--maxWorkers={workers}")));
         words

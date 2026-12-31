@@ -92,6 +92,11 @@ impl Runner {
         self.0.check()
     }
 
+    /// The result, unless this process was told to stop, since that can be why something failed.
+    pub fn unless_stopped<T>(&self, result: Result<T>) -> Result<T> {
+        result.or_else(|error| self.check().and(Err(error)))
+    }
+
     /// Start a program that stays, to exchange messages with, one JSON value a line, over its file 3.
     pub fn start(&self, program: &OsStr, args: &[String], cwd: &Path, env: &Env) -> Result<Started> {
         self.0.check()?;

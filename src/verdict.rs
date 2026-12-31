@@ -105,6 +105,11 @@ pub fn judge(touched: &Touched, with_change: &Report, without: &Report) -> Vec<J
     judged.into_iter().filter(is_shown).collect()
 }
 
+/// The tests that pass without the change.
+pub fn unproved(judged: &[Judged]) -> impl Iterator<Item = &Judged> {
+    judged.iter().filter(|test| test.verdict == Verdict::Unproved)
+}
+
 /// Take back what a test proves that passes in another run without the change.
 pub fn doubt(judged: &mut [Judged], again: &Report) {
     let again = group_by(&again.tests, |test| test.key());

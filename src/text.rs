@@ -2,7 +2,7 @@
 
 use std::hash::Hash;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
 pub fn is_space(c: char) -> bool {
     matches!(
@@ -35,6 +35,11 @@ pub fn group_by<K: Hash + Eq, T>(items: impl IntoIterator<Item = T>, key: impl F
         groups.entry(key(&item)).or_default().push(item);
     }
     groups
+}
+
+/// The names, each once, in the order they come in.
+pub fn distinct<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    names.into_iter().collect::<IndexSet<_>>().into_iter().cloned().collect()
 }
 
 /// A pattern that is compiled when it is first used.

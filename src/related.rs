@@ -1,13 +1,12 @@
 use std::fs;
 use std::path::Path;
 
-use indexmap::IndexSet;
-
 use crate::child::Runner;
 use crate::copy::Copy;
 use crate::errors::Result;
 use crate::files::is_e2e;
 use crate::paths::{name_in, node, text};
+use crate::text::distinct;
 
 /// Lists the tests that import the files, without running any. It prints what the config prints.
 const LIST: &str = r#"
@@ -34,8 +33,7 @@ pub fn related_tests(runner: &Runner, copy: &Copy, cwd: &Path, files: &[String])
     Ok(found.map(|names| names.iter().map(|name| name_in(&copy.dir, name)).collect()))
 }
 
-/// Leaves out e2e tests, which can act on real services.
-pub fn without_e2e(tests: Vec<String>) -> Vec<String> {
-    let tests: IndexSet<String> = tests.into_iter().filter(|name| !is_e2e(name)).collect();
-    tests.into_iter().collect()
+/// Each test once, without e2e tests, which can act on real services.
+pub fn without_e2e(tests: &[String]) -> Vec<String> {
+    distinct(tests.iter().filter(|name| !is_e2e(name)))
 }
