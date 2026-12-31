@@ -119,6 +119,7 @@ These are the changes in JavaScript and TypeScript, one at a time:
 | `true`, `1`, `"a"`, `` `a${b}` `` | `false`, `2`, `""`, ` `` ` |
 | an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
 | `a.b(c)` | `a` |
+| a comparison, other than what a loop waits for or a part of `&&`, `\|\|`, `??` | `true`, and `false` |
 | `some`, `startsWith`, `min`, and what is opposite to each | the other one |
 | `[a, b]`, `{ a, b }` | `[b]`, and `[a]`; the same for an object |
 | `/^a\|b/i` | `/a\|b/i`, `/b/i`, `/^a/i`, and `/^a\|b/` |

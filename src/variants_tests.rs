@@ -124,7 +124,35 @@ fn changes_numbers_and_booleans() {
 
 #[test]
 fn moves_the_boundary_of_a_comparison() {
-    assert_eq!(changes("const a = b < c;\nconst d = b >= c;\n"), ["1: < -> <=", "2: >= -> >"]);
+    assert_eq!(changes("while (b < c) {}\nwhile (b >= c) {}\n"), ["1: < -> <=", "2: >= -> >"]);
+}
+
+#[test]
+fn settles_a_comparison_whose_result_goes_into_something_else() {
+    assert_eq!(
+        changes("const a = (b === c) !== (d < e);\n"),
+        [
+            "1: (b === c) !== (d < e) -> true",
+            "1: (b === c) !== (d < e) -> false",
+            "1: !== -> ===",
+            "1: b === c -> true",
+            "1: b === c -> false",
+            "1: === -> !==",
+            "1: d < e -> true",
+            "1: d < e -> false",
+            "1: < -> <=",
+        ]
+    );
+    assert_eq!(changes("f(a in b);\n"), ["1: a in b -> true", "1: a in b -> false"]);
+}
+
+#[test]
+fn does_not_settle_what_a_cut_settles_or_what_a_loop_waits_for() {
+    assert_eq!(
+        changes("const a = (b === c) && d;\n"),
+        ["1: (b === c) && d -> (b === c)", "1: (b === c) && d -> d", "1: && -> ||", "1: === -> !=="]
+    );
+    assert_eq!(changes("while (a < b) {}\ndo {} while (a < b);\nfor (; a < b; ) {}\n"), ["1: < -> <=", "2: < -> <=", "3: < -> <="]);
 }
 
 #[test]
@@ -178,7 +206,7 @@ fn leaves_alone_strings_that_name_something_are_types_or_are_for_people_to_read(
         r#"enum N { "o-p" }"#,
         r#"class Q { "r-s" = t; "u-v"() {} }"#,
     ];
-    let emptied = |change: &&String| ["-> \"\"", "-> ``", "-> 2", "-> false"].iter().any(|end| change.ends_with(end));
+    let emptied = |change: &&String| ["-> \"\"", "-> ``", "-> 2", ": true -> false"].iter().any(|end| change.ends_with(end));
     assert_eq!(changes(&(names.join("\n") + "\n")).iter().filter(emptied).collect::<Vec<_>>(), NONE);
     assert_eq!(changes("const a = { \"b-c\": d, e: f };\n"), ["1: \"b-c\": d,  -> ", "1: , e: f -> "]);
     assert_eq!(changes("const a = \"for (const b of the) {\";\n").len(), 1);

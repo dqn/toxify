@@ -84,6 +84,7 @@ pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
         seen: HashSet::new(),
         fixed: HashSet::new(),
         settled: HashSet::new(),
+        unsettled: HashSet::new(),
         statements: HashSet::new(),
     };
     finder.visit_program(&program);
@@ -103,6 +104,8 @@ struct Finder<'t> {
     fixed: HashSet<Span>,
     /// Whole conditions.
     settled: HashSet<Span>,
+    /// Comparisons not to settle: parts that a cut settles, and what a loop waits for.
+    unsettled: HashSet<Span>,
     /// Expressions that are statements: their value is not used.
     statements: HashSet<Span>,
 }
@@ -355,7 +358,18 @@ impl<'a> Visit<'a> for Finder<'_> {
         walk::walk_conditional_expression(self, node);
     }
 
+    fn visit_while_statement(&mut self, node: &WhileStatement<'a>) {
+        self.unsettled.insert(bare(&node.test));
+        walk::walk_while_statement(self, node);
+    }
+
+    fn visit_do_while_statement(&mut self, node: &DoWhileStatement<'a>) {
+        self.unsettled.insert(bare(&node.test));
+        walk::walk_do_while_statement(self, node);
+    }
+
     fn visit_for_statement(&mut self, node: &ForStatement<'a>) {
+        self.unsettled.extend(node.test.as_ref().map(bare));
         self.fixed.extend(node.update.as_ref().map(GetSpan::span));
         walk::walk_for_statement(self, node);
     }
@@ -373,6 +387,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_logical_expression(&mut self, node: &LogicalExpression<'a>) {
         let (left, right) = (node.left.span(), node.right.span());
+        self.unsettled.extend([bare(&node.left), bare(&node.right)]);
         self.replace(node.span, self.code(left));
         self.replace(node.span, self.code(right));
         self.swap(node.operator.as_str(), left, right);
@@ -383,6 +398,9 @@ impl<'a> Visit<'a> for Finder<'_> {
         let (left, right) = (node.left.span(), node.right.span());
         if is_typeof(&node.left) || is_typeof(&node.right) {
             self.fixed.extend([left, right]);
+        }
+        if CONDITIONS.contains(&node.operator.as_str()) && !self.unsettled.contains(&node.span) {
+            self.settle(node.span);
         }
         if node.operator.as_str() != "+" || !(is_text(&node.left) || is_text(&node.right)) {
             self.swap(node.operator.as_str(), left, right);
@@ -494,6 +512,11 @@ impl<'a> Visit<'a> for Finder<'_> {
         self.empty_string(node.span, &content, "``");
         walk::walk_template_literal(self, node);
     }
+}
+
+/// Where an expression is, without the parentheses around it.
+fn bare(value: &Expression) -> Span {
+    value.without_parentheses().span()
 }
 
 /// What a method is called on, and the span and the name of the method.
