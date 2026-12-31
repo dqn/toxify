@@ -4,18 +4,17 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::available_parallelism;
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
 use crate::errors::{Error, Result, log};
 use crate::git::{Git, names};
-use crate::paths::{is_outside, normalize, relative};
-use crate::task::{Task, spread, walk};
+use crate::paths::{is_outside, normalize, relative, text as path_text};
+use crate::task::{Task, cores, spread, walk};
 use crate::text::pattern;
 
 /// Four take half as long as one, and more do not help.
-static WORKERS: LazyLock<usize> = LazyLock::new(|| available_parallelism().map_or(1, |cores| cores.get()).min(4));
+static WORKERS: LazyLock<usize> = LazyLock::new(|| cores().min(4));
 
 pattern! {
     // Entries of node_modules that tools and package managers write to while they run.
@@ -157,7 +156,7 @@ impl Copy {
         let filled = (|| {
             self.git.run(&["checkout", "-q", "--detach", &self.commit])?;
             let times = self.common.times.wait()?;
-            let set = spread(&times.iter().collect::<Vec<_>>(), *WORKERS, || (), |(), (name, time)| set_time(&self.dir.join(name), **time));
+            let set = spread(&times.iter().collect::<Vec<_>>(), *WORKERS, |(name, time)| set_time(&self.dir.join(name), **time));
             set.into_iter().collect::<io::Result<()>>()?;
             self.add_ignored(&self.common.ignored.wait()?.iter().collect::<Vec<_>>())
         })();
@@ -287,7 +286,7 @@ impl Copy {
     }
 
     pub fn read(&self, name: &str) -> Result<String> {
-        let bytes = fs::read(self.dir.join(name)).map_err(|error| Error::exit(format!("cannot read {name}: {error}")))?;
+        let bytes = fs::read(self.dir.join(name)).map_err(|error| Error::cannot_read(name, error))?;
         Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
 
@@ -339,23 +338,18 @@ impl Copy {
         for (name, _) in &directories {
             fs::create_dir_all(self.dir.join(name))?;
         }
-        let results = spread(
-            &others,
-            *WORKERS,
-            || (),
-            |(), (name, stat)| {
-                let (from, to) = (self.common.original.git.root.join(name), self.dir.join(name));
-                if stat.is_symlink() {
-                    return self.link(&from, &to);
-                }
-                if stat.is_file() && fs::copy(&from, &to).and_then(|_| set_time(&to, time_of(stat))).is_err() {
-                    // It can be gone by now, or not be readable.
-                    delete(&to)?;
-                    return self.link(&from, &to);
-                }
-                Ok(())
-            },
-        );
+        let results = spread(&others, *WORKERS, |(name, stat)| {
+            let (from, to) = (self.common.original.git.root.join(name), self.dir.join(name));
+            if stat.is_symlink() {
+                return self.link(&from, &to);
+            }
+            if stat.is_file() && fs::copy(&from, &to).and_then(|_| set_time(&to, time_of(stat))).is_err() {
+                // It can be gone by now, or not be readable.
+                delete(&to)?;
+                return self.link(&from, &to);
+            }
+            Ok(())
+        });
         results.into_iter().collect::<io::Result<()>>()?;
         for (name, stat) in &directories {
             set_time(&self.dir.join(name), time_of(stat))?;
@@ -474,9 +468,7 @@ fn delete_directory(path: &Path) -> io::Result<()> {
     // They are empty once those in them are gone.
     directories.sort_unstable_by(|a, b| b.cmp(a));
     for same in directories.chunk_by(|(a, _), (b, _)| a == b) {
-        spread(same, *WORKERS, || (), |(), (_, directory)| unless_gone(fs::remove_dir(directory)))
-            .into_iter()
-            .collect::<io::Result<Vec<_>>>()?;
+        spread(same, *WORKERS, |(_, directory)| unless_gone(fs::remove_dir(directory))).into_iter().collect::<io::Result<Vec<_>>>()?;
     }
     Ok(())
 }
@@ -514,10 +506,9 @@ fn commit_original(original: &Original, copy: &Git) -> Result<String> {
     if original.index.exists() {
         fs::copy(&original.index, &index)?;
     }
-    let text = |path: &Path| path.to_string_lossy().into_owned();
     let env = vec![
-        ("GIT_INDEX_FILE", text(&index)),
-        ("GIT_OBJECT_DIRECTORY", text(&own.join("objects"))),
+        ("GIT_INDEX_FILE", path_text(&index)),
+        ("GIT_OBJECT_DIRECTORY", path_text(&own.join("objects"))),
         // A split index would be written in part to the original's directory.
         ("GIT_CONFIG_COUNT", "1".to_owned()),
         ("GIT_CONFIG_KEY_0", "core.splitIndex".to_owned()),
@@ -558,12 +549,10 @@ fn list_ignored(original: &Git) -> Result<Vec<Ignored>> {
         }
         tops.push(name.strip_suffix('/').unwrap_or(name));
     }
-    let ignored = spread(
-        &tops,
-        *WORKERS,
-        || (),
-        |(), name| Ignored { name: (*name).to_owned(), entries: if is_modules(name) { None } else { entries_of(&original.root, name) } },
-    );
+    let ignored = spread(&tops, *WORKERS, |name| Ignored {
+        name: (*name).to_owned(),
+        entries: if is_modules(name) { None } else { entries_of(&original.root, name) },
+    });
     let linked: Vec<&str> =
         ignored.iter().filter(|one| one.entries.is_none() && !is_modules(&one.name)).map(|one| one.name.as_str()).collect();
     if !linked.is_empty() {

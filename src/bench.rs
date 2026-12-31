@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use indexmap::{IndexMap, IndexSet};
 
 use crate::build_error::build_error;
-use crate::child::{Answer, Env, Limits, Runner};
+use crate::child::{Answer, Limits, Runner};
 use crate::copy::Copy;
 use crate::describe::{short, summary};
 use crate::errors::{Result, log};
@@ -159,7 +159,7 @@ pub struct Bench {
     pub copy: Arc<Copy>,
     pub cwd: PathBuf,
     shared: Arc<Shared>,
-    env: Env,
+    env: Vec<(String, String)>,
     state: Mutex<State>,
 }
 

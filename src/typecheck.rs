@@ -49,7 +49,7 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec
         let (config, contents) = config_for(&base, &names.iter().map(|name| text(name)).collect::<Vec<_>>());
         fs::write(&config, contents.to_string())?;
         let args = ["-p".to_owned(), text(&config), "--pretty".to_owned(), "false".to_owned()];
-        let run = runner.run(tsc.as_os_str(), &args, root, &Vec::new(), None)?;
+        let run = runner.run(tsc.as_os_str(), &args, root, &[], None)?;
         errors.extend(ERROR.captures_iter(&run.output).map(|found| TypeError {
             file: name_in(root, &text(&root.join(&found[1]))),
             line: found[2].parse().unwrap_or(0),

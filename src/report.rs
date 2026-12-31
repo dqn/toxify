@@ -109,9 +109,8 @@ fn read_records(text: &str) -> serde_json::Result<Vec<LogRecord>> {
 /// Print what came of the tests that the runs in a log judged.
 pub fn print_report(given: &[String]) -> Result<i32> {
     let [file] = given else { return Err(Error::Usage("report takes the file that --log wrote".to_owned())) };
-    let cannot = |error: &dyn std::fmt::Display| Error::exit(format!("cannot read {file}: {error}"));
-    let text = fs::read_to_string(file).map_err(|error| cannot(&error))?;
-    let records = read_records(&text).map_err(|error| cannot(&error))?;
+    let text = fs::read_to_string(file).map_err(|error| Error::cannot_read(file, error))?;
+    let records = read_records(&text).map_err(|error| Error::cannot_read(file, error))?;
     let is_pushed = |repository: &str, head: &str| {
         let branches = Git::new(".").attempt(&["--git-dir", repository, "branch", "-r", "--contains", head]);
         branches.is_some_and(|branches| !branches.trim().is_empty())

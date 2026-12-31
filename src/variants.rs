@@ -10,7 +10,7 @@ use oxc_syntax::scope::ScopeFlags;
 
 use crate::edit::Edit;
 use crate::regex_cut::shorter_regexes;
-use crate::syntax::{Lines, is_parsed, line_at, line_starts, parse, parses_with};
+use crate::syntax::{Lines, line_at, line_starts, parse, parses_with};
 use crate::text::{group_by, is_space, pattern};
 
 /// A file with one change in it.
@@ -75,7 +75,7 @@ pattern! {
 /// text for people to read.
 pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
     let allocator = Allocator::default();
-    let Some(program) = is_parsed(file).then(|| parse(&allocator, file, text)).flatten() else { return Vec::new() };
+    let Some(program) = parse(&allocator, file, text) else { return Vec::new() };
     let mut finder = Finder {
         text,
         starts: line_starts(text),
@@ -609,7 +609,7 @@ fn kind_of(argument: &Argument) -> &'static str {
 /// The lines of the innermost function around each of `lines`, unless it has more than 60.
 pub fn lines_around(file: &str, text: &str, lines: &Lines) -> Lines {
     let allocator = Allocator::default();
-    let Some(program) = is_parsed(file).then(|| parse(&allocator, file, text)).flatten() else { return Lines::new() };
+    let Some(program) = parse(&allocator, file, text) else { return Lines::new() };
     let mut finder = Functions { starts: line_starts(text), found: Vec::new() };
     finder.visit_program(&program);
     let mut functions = finder.found;

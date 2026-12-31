@@ -160,7 +160,7 @@ impl Types {
         let root: &Path = &self.copy.dir;
         let program = root.join(".git/karaburi-types.mjs");
         fs::write(&program, PROGRAM)?;
-        self.runner.start(node()?.as_os_str(), &[path_text(&program), path_text(root)], root, &Vec::new())
+        self.runner.start(node()?.as_os_str(), &[path_text(&program), path_text(root)], root, &[])
     }
 
     fn run(&self, state: &mut State, file: &str, text: &str) -> Result<Errors> {

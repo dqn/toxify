@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::child::Runner;
 use crate::errors::{Error, Result};
 use crate::paths::{find_up, name_in, text};
+use crate::task::cores;
 use crate::text::{first_line, pattern, tail};
 
 pub struct TestResult {
@@ -86,6 +87,9 @@ impl JsonFile {
     }
 }
 
+/// How many workers Vitest starts by default.
+pub static WORKERS: LazyLock<usize> = LazyLock::new(|| (cores() - 1).max(1));
+
 /// `karaburi` checks the types itself, and only where that matters.
 pub const NO_TYPE_CHECK: &str = "--typecheck.enabled=false";
 
@@ -119,7 +123,7 @@ pub fn run_vitest(
     let defaults = [("--bail", "--bail=0"), ("--typecheck", NO_TYPE_CHECK)];
     words.extend(defaults.iter().filter(|(option, _)| !args.iter().any(|arg| arg.starts_with(option))).map(|(_, flag)| (*flag).to_owned()));
     words.extend_from_slice(args);
-    let run = runner.run(bin.as_os_str(), &words, cwd, &Vec::new(), timeout)?;
+    let run = runner.run(bin.as_os_str(), &words, cwd, &[], timeout)?;
     if run.timed_out {
         return Ok(None);
     }
@@ -146,7 +150,7 @@ pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     // Going by the source alone, Vitest 5 tells one name for all rows of a table.
     words.extend([format!("--json={}", out.display()), "--no-static-parse".to_owned(), NO_TYPE_CHECK.to_owned()]);
     words.extend_from_slice(args);
-    runner.run(bin.as_os_str(), &words, cwd, &Vec::new(), None)?;
+    runner.run(bin.as_os_str(), &words, cwd, &[], None)?;
     let listed: Option<Vec<Listed>> = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
     Ok(listed.map(|listed| {
         let mut names = Names::new();
@@ -224,6 +228,3 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>) -> Re
     }
     Ok(found)
 }
-
-/// How many workers Vitest starts by default.
-pub static WORKERS: LazyLock<usize> = LazyLock::new(|| std::thread::available_parallelism().map_or(1, |cores| cores.get() - 1).max(1));

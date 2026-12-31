@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -29,7 +29,8 @@ pub struct Output {
     pub timed_out: bool,
 }
 
-pub type Env = Vec<(String, String)>;
+/// Variables that a command gets besides those of this process.
+pub type Env = [(String, String)];
 
 /// pnpm installs before it runs a script when it finds node_modules changed, as it is in the copy.
 const NO_INSTALL: [(&str, &str); 2] = [("npm_config_verify_deps_before_run", "false"), ("pnpm_config_verify_deps_before_run", "false")];
@@ -103,7 +104,7 @@ impl Runner {
             unsafe {
                 command.pre_exec(move || {
                     let mut third = ManuallyDrop::new(OwnedFd::from_raw_fd(3));
-                    if std::os::fd::AsRawFd::as_raw_fd(&theirs) == 3 {
+                    if theirs.as_raw_fd() == 3 {
                         return Ok(rustix::io::fcntl_setfd(theirs.as_fd(), rustix::io::FdFlags::empty())?);
                     }
                     Ok(rustix::io::dup2(theirs.as_fd(), &mut third)?)
@@ -361,7 +362,7 @@ mod tests {
              channel.on('data', (data) => {{ const message = JSON.parse(data); const send = (reply) => channel.write(JSON.stringify(reply) + '\\n'); {body} }});\n"
         );
         fs::write(dir.path().join("a.mjs"), program).unwrap();
-        let started = Runner::new().unwrap().start(node().unwrap().as_os_str(), &["a.mjs".into()], dir.path(), &Vec::new()).unwrap();
+        let started = Runner::new().unwrap().start(node().unwrap().as_os_str(), &["a.mjs".into()], dir.path(), &[]).unwrap();
         let since = Instant::now();
         let limits = Limits { time: Some(Duration::from_millis(time)), cpu: Some(Duration::from_millis(cpu)) };
         let answer = started.ask(&json!({ "a": 1 }), limits).unwrap();
@@ -403,8 +404,7 @@ mod tests {
     #[test]
     fn stops_a_command_that_runs_for_too_long_and_what_it_started() {
         let args = ["-c", "echo started; sleep 30 & sleep 30"].map(str::to_owned);
-        let run =
-            Runner::new().unwrap().run(OsStr::new("sh"), &args, Path::new("/"), &Vec::new(), Some(Duration::from_millis(500))).unwrap();
+        let run = Runner::new().unwrap().run(OsStr::new("sh"), &args, Path::new("/"), &[], Some(Duration::from_millis(500))).unwrap();
         assert_eq!((run.status, run.output.as_str(), run.timed_out), (None, "started\n", true));
     }
 }

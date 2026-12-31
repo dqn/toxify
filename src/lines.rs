@@ -340,8 +340,8 @@ fn milliseconds(option: &str, seconds: Option<&str>) -> Result<Option<f64>> {
 
 /// The IDs of what an earlier run says that the command notices.
 fn noticed_in(file: &str) -> Result<HashSet<String>> {
-    let cannot = |error: &dyn std::fmt::Display| Error::exit(format!("cannot read {file}: {error}"));
-    let result: Value = serde_json::from_slice(&fs::read(file).map_err(|error| cannot(&error))?).map_err(|error| cannot(&error))?;
+    let text = fs::read(file).map_err(|error| Error::cannot_read(file, error))?;
+    let result: Value = serde_json::from_slice(&text).map_err(|error| Error::cannot_read(file, error))?;
     let lines = result["lines"].as_array().ok_or_else(|| Error::exit(format!("{file} is not a result of karaburi lines --json")))?;
     let is_noticed = |line: &&Value| !matches!(line["verdict"].as_str(), Some("survived" | "skipped"));
     Ok(lines.iter().filter(is_noticed).filter_map(|line| line["id"].as_str().map(str::to_owned)).collect())

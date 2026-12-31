@@ -3,7 +3,7 @@ use oxc_ast::ast::{Argument, CallExpression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
-use crate::syntax::{Lines, is_parsed, line_at, line_starts, parse};
+use crate::syntax::{Lines, line_at, line_starts, parse};
 
 /// A call that is given a function, as the declaration of a test is.
 struct Declared {
@@ -17,7 +17,7 @@ struct Declared {
 /// Which of the lines `tests` are declared on have a test whose function holds one of `added`.
 pub fn edited_tests(file: &str, text: &str, tests: &Lines, added: &Lines) -> Lines {
     let allocator = Allocator::default();
-    let Some(program) = is_parsed(file).then(|| parse(&allocator, file, text)).flatten() else { return Lines::new() };
+    let Some(program) = parse(&allocator, file, text) else { return Lines::new() };
     let mut finder = Finder { starts: line_starts(text), found: Vec::new() };
     finder.visit_program(&program);
     let is_edited = |line: &&usize| {

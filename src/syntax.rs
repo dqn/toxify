@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::thread::available_parallelism;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
@@ -9,7 +8,7 @@ use oxc_span::SourceType;
 
 use crate::edit::Edit;
 use crate::paths::{normalize, text as path_text};
-use crate::task::spread;
+use crate::task::{cores, spread_with};
 use crate::text::{pattern, trim};
 
 /// Numbers of lines, counted from 1.
@@ -19,7 +18,6 @@ pattern! {
     HASH = r"\.(sh|bash|zsh|ya?ml|toml|py|rb|tf)$|(^|/)(Dockerfile|Makefile)$";
     SLASH = r"\.([cm]?[jt]sx?|go|rs|java|kt|swift|c|cc|cpp|h|hpp|cs)$";
     PARSED = r"\.[cm]?[jt]sx?$";
-    EXTENSION = r"\.[cm]?[jt]sx?$";
     PACKAGE_ROOT = r"^[#@~]/";
 }
 
@@ -67,8 +65,12 @@ fn read<'a>(allocator: &'a Allocator, file: &str, text: &'a str) -> ParserReturn
     Parser::new(allocator, text, SourceType::from_path(name).unwrap_or_default()).with_options(options).parse()
 }
 
-/// The syntax tree of a JavaScript or TypeScript file, or None when it does not parse.
+/// The syntax tree of a JavaScript or TypeScript file, or None when it does not parse, or is in another
+/// language.
 pub fn parse<'a>(allocator: &'a Allocator, file: &str, text: &'a str) -> Option<Program<'a>> {
+    if !is_parsed(file) {
+        return None;
+    }
     let read = read(allocator, file, text);
     read.diagnostics.is_empty().then_some(read.program)
 }
@@ -87,8 +89,8 @@ const WORTH_A_THREAD: usize = 200_000;
 
 /// Whether the file, which has a parser, still parses with each edit by itself.
 pub fn parses_with(file: &str, text: &str, edits: &[&Edit]) -> Vec<bool> {
-    let workers = (edits.len() * text.len() / WORTH_A_THREAD).clamp(1, available_parallelism().map_or(1, |cores| cores.get()));
-    spread(edits, workers, Allocator::default, |allocator, edit| {
+    let workers = (edits.len() * text.len() / WORTH_A_THREAD).clamp(1, cores());
+    spread_with(edits, workers, Allocator::default, |allocator, edit| {
         allocator.reset();
         parse(allocator, file, &edit.apply(text)).is_some()
     })
@@ -100,7 +102,7 @@ pub fn imports(from: &str, text: &str, file: &str) -> bool {
         return false;
     }
     let bare = |name: &str| {
-        let name = EXTENSION.replace(name, "");
+        let name = PARSED.replace(name, "");
         name.strip_suffix("/index").unwrap_or(&name).to_owned()
     };
     let directory = Path::new(from).parent().unwrap_or(Path::new(""));

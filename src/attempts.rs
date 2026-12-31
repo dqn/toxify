@@ -16,7 +16,7 @@ use crate::errors::{Error, Result, log};
 use crate::queue::Queue;
 use crate::related::{related_tests, without_e2e};
 use crate::syntax::is_parsed;
-use crate::task::{Task, at_once};
+use crate::task::{Task, at_once, join_all};
 use crate::text::tail;
 use crate::trials::{Trial, Verdict, address, each_of};
 use crate::types::Types;
@@ -500,9 +500,7 @@ impl Attempts {
             threads.push(
                 scope.spawn(move || checks.iter().try_for_each(|(trial, judged)| settle(&trial, judged)).inspect_err(|_| queue.stop())),
             );
-            let results: Vec<_> =
-                threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect();
-            results.into_iter().collect()
+            join_all(threads).into_iter().collect()
         })
     }
 

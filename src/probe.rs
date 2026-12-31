@@ -9,7 +9,7 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::scope::ScopeFlags;
 
-use crate::syntax::{is_parsed, parse};
+use crate::syntax::parse;
 
 /// Where a call notes which test files reach a place.
 pub struct Probe {
@@ -43,9 +43,6 @@ const NAME: &str = "__karaburi";
 /// Have a file note, in the file `out`, which test file reaches the statement or the arrow function's
 /// body around each offset. None when the file does not parse.
 pub fn probed(file: &str, text: &str, offsets: &[usize], out: &Path) -> Option<Probe> {
-    if !is_parsed(file) {
-        return None;
-    }
     let allocator = Allocator::default();
     let program = parse(&allocator, file, text)?;
     let mut finder = Finder { places: Vec::new(), on_load: true };

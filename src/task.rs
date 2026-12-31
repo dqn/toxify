@@ -2,7 +2,7 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, Builder};
+use std::thread::{self, Builder, ScopedJoinHandle, available_parallelism};
 
 use crate::errors::{Error, Result};
 use crate::queue::Queue;
@@ -59,6 +59,16 @@ impl<T: Clone + Send + 'static> Task<T> {
     }
 }
 
+/// How many threads can run at the same time.
+pub fn cores() -> usize {
+    available_parallelism().map_or(1, |cores| cores.get())
+}
+
+/// What each of the threads returns, once all have ended. A panic in one goes on in this one.
+pub fn join_all<R>(threads: Vec<ScopedJoinHandle<R>>) -> Vec<R> {
+    threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic))).collect()
+}
+
 /// Do something with each item at once, and give all of the results once each has ended, or the first error.
 pub fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
     if let [one] = items {
@@ -66,17 +76,21 @@ pub fn at_once<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> Result<R> + S
     }
     let work = &work;
     thread::scope(|scope| {
-        let threads: Vec<_> = items.iter().map(|item| scope.spawn(move || work(item))).collect();
-        let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic))).collect();
-        results.into_iter().collect()
+        let threads = items.iter().map(|item| scope.spawn(move || work(item))).collect();
+        join_all(threads).into_iter().collect()
     })
 }
 
 /// The stack of a thread that can have to parse deeply nested code, which is as much as the main thread has.
 const DEEP: usize = 8 << 20;
 
-/// Do something with every item, in as many threads as `workers`. Each has a state of its own.
-pub fn spread<T: Sync, R: Send, S>(
+/// Do something with every item, in as many threads as `workers`.
+pub fn spread<T: Sync, R: Send>(items: &[T], workers: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    spread_with(items, workers, || (), |(), item| work(item))
+}
+
+/// The same, where each thread has a state of its own.
+pub fn spread_with<T: Sync, R: Send, S>(
     items: &[T],
     workers: usize,
     state: impl Fn() -> S + Sync,
@@ -96,8 +110,7 @@ pub fn spread<T: Sync, R: Send, S>(
     } else {
         thread::scope(|scope| {
             let start = |_| Builder::new().stack_size(DEEP).spawn_scoped(scope, take).expect("a thread starts");
-            let threads: Vec<_> = (0..workers.min(items.len())).map(start).collect();
-            threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic))).collect()
+            join_all((0..workers.min(items.len())).map(start).collect()).into_iter().flatten().collect()
         })
     };
     found.sort_unstable_by_key(|(index, _)| *index);
@@ -126,9 +139,7 @@ pub fn walk<T: Send, R: Send>(
         Ok(found)
     };
     thread::scope(|scope| {
-        let threads: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
-        let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic))).collect();
-        let found: io::Result<Vec<Vec<R>>> = results.into_iter().collect();
+        let found: io::Result<Vec<Vec<R>>> = join_all((0..workers).map(|_| scope.spawn(work)).collect()).into_iter().collect();
         Ok(found?.into_iter().flatten().collect())
     })
 }

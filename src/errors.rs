@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::io::{self, Write};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -15,6 +16,10 @@ pub enum Error {
 impl Error {
     pub fn exit(message: impl Into<String>) -> Self {
         Self::Exit(message.into())
+    }
+
+    pub fn cannot_read(file: &str, error: impl Display) -> Self {
+        Self::Exit(format!("cannot read {file}: {error}"))
     }
 }
 
