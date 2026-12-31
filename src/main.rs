@@ -11,6 +11,7 @@ mod describe;
 mod edit;
 mod errors;
 mod files;
+mod functions;
 mod git;
 mod github;
 mod kept_vitest;

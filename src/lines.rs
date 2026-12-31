@@ -18,13 +18,13 @@ use crate::copy::Copy;
 use crate::describe::{Called, describe, list, notices, untried};
 use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
+use crate::functions::lines_around;
 use crate::git::{Git, forget_hook_repository};
 use crate::paths::{is_outside, relative, text as path_text};
 use crate::replace::{Replacement, read_replacements};
 use crate::syntax::Lines;
 use crate::text::pattern;
 use crate::trials::{Trial, Tried, Verdict, Wanted, chosen, each_of, replacements_in, trials_in};
-use crate::variants::lines_around;
 
 pub const HELP: &str = r#"usage: karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]
        karaburi lines [options] <file>:<lines>... [-- <command>]

@@ -23,6 +23,13 @@ pub struct TestResult {
     pub message: String,
 }
 
+impl TestResult {
+    /// What tells it from other tests, whichever Vitest project runs it: its file, line, and name.
+    pub fn key(&self) -> (&str, usize, &str) {
+        (&self.file, self.line, &self.name)
+    }
+}
+
 pub struct Report {
     pub tests: Vec<TestResult>,
     /// Why each test file that ran no test did not load.

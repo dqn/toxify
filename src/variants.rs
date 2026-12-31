@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::mem::{Discriminant, discriminant};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
@@ -6,7 +7,6 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::number::ToJsString;
 use oxc_syntax::operator::{UnaryOperator, UpdateOperator};
-use oxc_syntax::scope::ScopeFlags;
 
 use crate::edit::Edit;
 use crate::regex_cut::shorter_regexes;
@@ -557,93 +557,28 @@ fn is_prose(text: &str) -> bool {
     WORDS.find_iter(text).nth(2).is_some() && ENGLISH.is_match(text) && !CODE.is_match(text)
 }
 
-/// The syntax kind of an argument, by its ESTree type.
-fn kind_of(argument: &Argument) -> &'static str {
+/// The syntax kind of an argument. ESTree has one type for several that the parser tells apart.
+#[derive(Eq, Hash, PartialEq)]
+enum Kind<'a> {
+    Literal,
+    Member,
+    Binary,
+    Meta,
+    Other(Discriminant<Argument<'a>>),
+}
+
+fn kind_of<'a>(argument: &Argument<'a>) -> Kind<'a> {
     match argument {
-        Argument::SpreadElement(_) => "SpreadElement",
         Argument::BooleanLiteral(_)
         | Argument::NullLiteral(_)
         | Argument::NumericLiteral(_)
         | Argument::BigIntLiteral(_)
         | Argument::RegExpLiteral(_)
-        | Argument::StringLiteral(_) => "Literal",
-        Argument::ComputedMemberExpression(_) | Argument::StaticMemberExpression(_) | Argument::PrivateFieldExpression(_) => {
-            "MemberExpression"
-        }
-        Argument::BinaryExpression(_) | Argument::PrivateInExpression(_) => "BinaryExpression",
-        Argument::ImportMeta(_) | Argument::NewTarget(_) => "MetaProperty",
-        Argument::TemplateLiteral(_) => "TemplateLiteral",
-        Argument::Identifier(_) => "Identifier",
-        Argument::Super(_) => "Super",
-        Argument::ArrayExpression(_) => "ArrayExpression",
-        Argument::ArrowFunctionExpression(_) => "ArrowFunctionExpression",
-        Argument::AssignmentExpression(_) => "AssignmentExpression",
-        Argument::AwaitExpression(_) => "AwaitExpression",
-        Argument::CallExpression(_) => "CallExpression",
-        Argument::ChainExpression(_) => "ChainExpression",
-        Argument::ClassExpression(_) => "ClassExpression",
-        Argument::ConditionalExpression(_) => "ConditionalExpression",
-        Argument::FunctionExpression(_) => "FunctionExpression",
-        Argument::ImportExpression(_) => "ImportExpression",
-        Argument::LogicalExpression(_) => "LogicalExpression",
-        Argument::NewExpression(_) => "NewExpression",
-        Argument::ObjectExpression(_) => "ObjectExpression",
-        Argument::ParenthesizedExpression(_) => "ParenthesizedExpression",
-        Argument::SequenceExpression(_) => "SequenceExpression",
-        Argument::TaggedTemplateExpression(_) => "TaggedTemplateExpression",
-        Argument::ThisExpression(_) => "ThisExpression",
-        Argument::UnaryExpression(_) => "UnaryExpression",
-        Argument::UpdateExpression(_) => "UpdateExpression",
-        Argument::YieldExpression(_) => "YieldExpression",
-        Argument::JSXElement(_) => "JSXElement",
-        Argument::JSXFragment(_) => "JSXFragment",
-        Argument::TSAsExpression(_) => "TSAsExpression",
-        Argument::TSSatisfiesExpression(_) => "TSSatisfiesExpression",
-        Argument::TSTypeAssertion(_) => "TSTypeAssertion",
-        Argument::TSNonNullExpression(_) => "TSNonNullExpression",
-        Argument::TSInstantiationExpression(_) => "TSInstantiationExpression",
-        Argument::V8IntrinsicExpression(_) => "V8IntrinsicExpression",
-    }
-}
-
-/// The lines of the innermost function around each of `lines`, unless it has more than 60.
-pub fn lines_around(file: &str, text: &str, lines: &Lines) -> Lines {
-    let allocator = Allocator::default();
-    let Some(program) = parse(&allocator, file, text) else { return Lines::new() };
-    let mut finder = Functions { starts: line_starts(text), found: Vec::new() };
-    finder.visit_program(&program);
-    let mut functions = finder.found;
-    functions.sort_by_key(|(first, last)| last - first);
-    lines
-        .iter()
-        .filter_map(|line| functions.iter().find(|(first, last)| (first..=last).contains(&line)))
-        .filter(|(first, last)| last - first < 60)
-        .flat_map(|(first, last)| *first..=*last)
-        .collect()
-}
-
-struct Functions {
-    starts: Vec<usize>,
-    found: Vec<(usize, usize)>,
-}
-
-impl Functions {
-    fn add(&mut self, span: Span) {
-        self.found.push((line_at(&self.starts, span.start as usize), line_at(&self.starts, span.end as usize - 1)));
-    }
-}
-
-impl<'a> Visit<'a> for Functions {
-    fn visit_function(&mut self, node: &Function<'a>, flags: ScopeFlags) {
-        if matches!(node.r#type, FunctionType::FunctionDeclaration | FunctionType::FunctionExpression) {
-            self.add(node.span);
-        }
-        walk::walk_function(self, node, flags);
-    }
-
-    fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
-        self.add(node.span);
-        walk::walk_arrow_function_expression(self, node);
+        | Argument::StringLiteral(_) => Kind::Literal,
+        Argument::ComputedMemberExpression(_) | Argument::StaticMemberExpression(_) | Argument::PrivateFieldExpression(_) => Kind::Member,
+        Argument::BinaryExpression(_) | Argument::PrivateInExpression(_) => Kind::Binary,
+        Argument::ImportMeta(_) | Argument::NewTarget(_) => Kind::Meta,
+        other => Kind::Other(discriminant(other)),
     }
 }
 

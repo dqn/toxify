@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -34,30 +33,6 @@ pub struct Judged {
     pub added: bool,
     pub verdict: Verdict,
     pub reason: String,
-}
-
-/// A test, whichever Vitest project runs it.
-#[derive(Clone, Copy)]
-struct Key<'a>(&'a TestResult);
-
-impl Key<'_> {
-    fn parts(&self) -> (&str, usize, &str) {
-        (&self.0.file, self.0.line, &self.0.name)
-    }
-}
-
-impl PartialEq for Key<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.parts() == other.parts()
-    }
-}
-
-impl Eq for Key<'_> {}
-
-impl Hash for Key<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.parts().hash(state);
-    }
 }
 
 /// Which tests a change adds or edits.
@@ -100,9 +75,9 @@ pub fn gained(tests: &[&TestResult], before: &Names) -> HashSet<(String, String)
 /// Judge the tests that a change adds or edits, and what else fails without it. One that several Vitest
 /// projects run is judged once.
 pub fn judge(touched: &Touched, with_change: &Report, without: &Report) -> Vec<Judged> {
-    let before = group_by(&without.tests, |test| Key(test));
-    let judged = group_by(&with_change.tests, |test| Key(test)).into_iter().filter_map(|(key, runs)| {
-        let (file, line, name) = key.parts();
+    let before = group_by(&without.tests, |test| test.key());
+    let judged = group_by(&with_change.tests, |test| test.key()).into_iter().filter_map(|(key, runs)| {
+        let (file, line, name) = key;
         let has = |lines: Option<&Lines>| lines.is_some_and(|lines| lines.contains(&line));
         let added = has(touched.added_lines.get(file)) || touched.gained.contains(&(file.to_owned(), name.to_owned()));
         let runs_before = before.get(&key).map(Vec::as_slice).unwrap_or_default();
@@ -132,7 +107,7 @@ pub fn judge(touched: &Touched, with_change: &Report, without: &Report) -> Vec<J
 
 /// Take back what a test proves that passes in another run without the change.
 pub fn doubt(judged: &mut [Judged], again: &Report) {
-    let again = group_by(&again.tests, |test| (test.file.as_str(), test.line, test.name.as_str()));
+    let again = group_by(&again.tests, |test| test.key());
     for test in judged.iter_mut().filter(|test| test.verdict == Verdict::Proved) {
         let Some(runs) = again.get(&(test.file.as_str(), test.line, test.name.as_str())) else { continue };
         if runs.iter().all(|run| run.status == "passed") {

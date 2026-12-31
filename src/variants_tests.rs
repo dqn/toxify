@@ -247,24 +247,3 @@ fn reads_jsx_and_nothing_it_has_no_parser_for() {
     assert_eq!(on("if (a && b) {}\n", "a.go", &Lines::from([1])), NONE);
     assert_eq!(changes("if (a && b) {\n"), NONE);
 }
-
-fn around(text: &str, line: usize, file: &str) -> Vec<usize> {
-    lines_around(file, text, &Lines::from([line])).into_iter().collect()
-}
-
-#[test]
-fn gives_the_lines_of_the_innermost_function() {
-    let nested = "const a = () => {\n  b();\n  function c() {\n    d();\n  }\n  e();\n};\nf();\n";
-    for (line, lines) in [(4, &[3, 4, 5][..]), (5, &[3, 4, 5]), (6, &[1, 2, 3, 4, 5, 6, 7]), (8, &[])] {
-        assert_eq!(around(nested, line, "a.ts"), lines);
-    }
-    assert_eq!(around("a(function () {\n  b();\n});\n", 2, "a.ts"), [1, 2, 3]);
-}
-
-#[test]
-fn gives_no_lines_of_a_long_function_or_in_another_language() {
-    let long = |lines: usize| format!("() => {{\n{}}}\n", "a();\n".repeat(lines - 2));
-    assert_eq!(around(&long(60), 2, "a.ts").len(), 60);
-    assert_eq!(around(&long(61), 2, "a.ts").len(), 0);
-    assert_eq!(around("func a() {\n  b()\n}\n", 2, "a.go").len(), 0);
-}
