@@ -16,7 +16,7 @@ use crate::syntax::Lines;
 use crate::text::{distinct, pattern};
 use crate::typecheck::{Checker, TypeError};
 use crate::verdict::{Judged, Touched, Verdict, doubt, gained, judge, looped, unproved};
-use crate::vitest::{Names, Report, judging, list_tests, read_report, run_vitest};
+use crate::vitest::{Names, Report, WORKERS, judging, list_tests, read_report, run_vitest};
 
 pattern! {
     TYPE_ASSERTION = r"\b(expectTypeOf|assertType)\b|@ts-expect-error";
@@ -96,7 +96,8 @@ impl Comparison<'_> {
         }
         self.restore()?;
         self.copy.set_files(&self.range.base.base, reverted)?;
-        let mut without = self.run(files)?;
+        let within = |count: usize| Limits { time: None, cpu: Some(Duration::from_secs(10) + took * 3 * (*WORKERS).min(count) as u32) };
+        let (mut without, endless) = self.run_each_within(files, within)?;
         let touched = Touched { added_lines, edited, gained: self.gained(&with_change)? };
         let (created, unloaded) = self.unloaded(&without);
         if !unloaded.is_empty() {
@@ -104,7 +105,7 @@ impl Comparison<'_> {
             self.restore()?;
             self.copy.set_files(&self.range.head, &created)?;
             // The code from before was never run with those files, so it can take forever.
-            if let Some(report) = self.run_within(&unloaded, Some(took * 2 + Duration::from_secs(10)))? {
+            if let Some(report) = self.run_within(&unloaded, Limits { time: Some(took * 2 + Duration::from_secs(10)), cpu: None })? {
                 // What passes can be a test of those files, so it stays unknown.
                 without.tests.extend(report.tests.into_iter().filter(|test| test.status == "failed"));
             } else {
@@ -112,6 +113,9 @@ impl Comparison<'_> {
             }
         }
         let mut judged = judge(&touched, &with_change, &without);
+        for test in judged.iter_mut().filter(|test| test.verdict == Verdict::Inconclusive && endless.contains(&test.file)) {
+            test.reason = format!("{} did not end in time without the change", test.file);
+        }
         for (file, message) in without.load_errors.iter().filter(|(file, _)| !judged.iter().any(|test| test.file == **file)) {
             log(format!("{file} does not load without the change, which says nothing about its tests: {message}"));
         }
@@ -133,12 +137,34 @@ impl Comparison<'_> {
     }
 
     fn run(&self, files: &[String]) -> Result<Report> {
-        self.run_within(files, None)?.ok_or_else(|| Error::exit("Vitest ran out of time"))
+        self.run_within(files, Limits::default())?.ok_or_else(|| Error::exit("Vitest ran out of time"))
     }
 
-    /// None when it takes longer than `limit`.
-    fn run_within(&self, files: &[String], limit: Option<Duration>) -> Result<Option<Report>> {
-        let answer = self.run_kept(files, limit)?;
+    /// Run the files, one after another when they do not end within the limits, which `within` gives for
+    /// a number of files. Returns the ones that do not end as well: the code can have a loop without an
+    /// end that the change is there to fix.
+    fn run_each_within(&self, files: &[String], within: impl Fn(usize) -> Limits) -> Result<(Report, Vec<String>)> {
+        if let Some(report) = self.run_within(files, within(files.len()))? {
+            return Ok((report, Vec::new()));
+        }
+        let (mut all, mut endless) = (Report::default(), Vec::new());
+        if files.len() == 1 {
+            return Ok((all, files.to_vec()));
+        }
+        log("they do not end that way, so one file after another");
+        for file in files {
+            self.restore()?;
+            match self.run_within(std::slice::from_ref(file), within(1))? {
+                Some(report) => all.extend(report),
+                None => endless.push(file.clone()),
+            }
+        }
+        Ok((all, endless))
+    }
+
+    /// None when it goes over the limits.
+    fn run_within(&self, files: &[String], limits: Limits) -> Result<Option<Report>> {
+        let answer = self.run_kept(files, limits)?;
         if let Answer::Reply(report) = answer {
             return Ok(Some(report));
         }
@@ -146,11 +172,11 @@ impl Comparison<'_> {
         if matches!(answer, Answer::Timeout) {
             return Ok(None);
         }
-        run_vitest(self.runner, &self.copy.dir, self.cwd, files, self.args, limit)
+        run_vitest(self.runner, &self.copy.dir, self.cwd, files, self.args, limits)
     }
 
     /// `Ended` when it takes a new Vitest to tell.
-    fn run_kept(&self, files: &[String], limit: Option<Duration>) -> Result<Answer<Report>> {
+    fn run_kept(&self, files: &[String], limits: Limits) -> Result<Answer<Report>> {
         let mut kept = self.kept.borrow_mut();
         let Some(Kept { vitest, has_run }) = kept.as_mut() else { return Ok(Answer::Ended) };
         let out = report_in(&self.copy.dir);
@@ -161,7 +187,7 @@ impl Comparison<'_> {
             tests: Some(files.to_vec()),
             every_failure: false,
         };
-        let reply = match vitest.run(&request, Limits { time: limit, cpu: None })? {
+        let reply = match vitest.run(&request, limits)? {
             Answer::Reply(reply) => reply,
             Answer::Timeout => return Ok(Answer::Timeout),
             Answer::Ended => return Ok(Answer::Ended),

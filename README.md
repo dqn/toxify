@@ -62,6 +62,10 @@ A test file from before the change can fail to load without a module that the ch
 again with the files that the change adds in place, and what fails is `✓`. What passes there stays `?`,
 since it can be a test of those files.
 
+When a change fixes a loop without an end, its tests do not end without it. The run stops once it has
+computed far longer than with the change, and the files then run one after another. The tests of a file
+that does not end are `?`, since nothing tells which of them it is.
+
 A `?` says nothing about the test. Take `karaburi lines` for the files the change adds.
 
 Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services, and

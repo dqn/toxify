@@ -572,7 +572,14 @@ impl Bench {
         let Some(tests) = &command.tests else { return Ok(Ran::Impossible) };
         let started = Instant::now();
         let args: Vec<String> = options.workers.map(|workers| format!("--maxWorkers={workers}")).into_iter().collect();
-        let report = run_vitest(&self.shared.runner, &self.copy.dir, &self.cwd, tests, &args, options.timeout.map(duration))?;
+        let report = run_vitest(
+            &self.shared.runner,
+            &self.copy.dir,
+            &self.cwd,
+            tests,
+            &args,
+            Limits { time: options.timeout.map(duration), cpu: None },
+        )?;
         let ms = ms_since(started);
         self.copy.restore()?;
         let Some(report) = report else { return Ok(Ran::TimedOut) };
@@ -641,7 +648,13 @@ impl Bench {
         let reporting = reporting_to(&text(&report), &words);
         let is_reporting = reporting.is_some();
         let words = reporting.unwrap_or(words);
-        let run = self.shared.runner.run(OsStr::new(&words[0]), &words[1..], &self.cwd, &self.env, options.timeout.map(duration))?;
+        let run = self.shared.runner.run(
+            OsStr::new(&words[0]),
+            &words[1..],
+            &self.cwd,
+            &self.env,
+            Limits { time: options.timeout.map(duration), cpu: None },
+        )?;
         self.restore(state)?;
         let read = if is_reporting { read_run(&report, &self.copy.dir)? } else { None };
         let (failed, ran) = read.unzip();

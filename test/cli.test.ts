@@ -169,6 +169,23 @@ describe.concurrent("karaburi", () => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test("judges the other test files when one does not end without the change", async ({ expect }) => {
+    using repo = new Repo({ ...base, "src/count.ts": "export const count = (n: number) => {\n  while (n < 0) {}\n  return n;\n};\n" });
+    repo.commit({
+      "src/count.ts": "export const count = (n: number) => Math.max(0, n);\n",
+      "src/count.test.ts": `import { count } from "./count.ts";\n${IMPORTS}test("ends", () => {\n  expect(count(-1)).toBe(0);\n});\n`,
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
+    });
+    const { status, stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", ends: "inconclusive" });
+    const { tests } = JSON.parse(stdout) as Json;
+    expect(tests.find(({ name }) => name === "ends")!.reason).toBe("src/count.test.ts did not end in time without the change");
+    expect(stderr).toContain("they do not end that way, so one file after another");
+    expect(status).toBe(0);
+    expect(repo.processes()).toEqual([]);
+  });
+
   test("says once for a file how many of its tests it could not judge", async ({ expect }) => {
     using repo = new Repo(base);
     const sub = `import { expect, test } from "vitest";\nimport { sub } from "./sub.ts";\ntest.each([1, 2, 3])("subtracts %i", (n) => {\n  expect(sub(n, n)).toBe(0);\n});\n`;

@@ -2,12 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 
-use crate::child::Runner;
+use crate::child::{Limits, Runner};
 use crate::errors::{Error, Result};
 use crate::paths::{find_up, name_in, text};
 use crate::task::cores;
@@ -30,6 +29,7 @@ impl TestResult {
     }
 }
 
+#[derive(Default)]
 pub struct Report {
     pub tests: Vec<TestResult>,
     /// Why each test file that ran no test did not load.
@@ -38,6 +38,16 @@ pub struct Report {
     pub failed: IndexSet<String>,
     /// How long each test file took, in milliseconds.
     pub took: HashMap<String, f64>,
+}
+
+impl Report {
+    /// Add what another run says of other files.
+    pub fn extend(&mut self, other: Self) {
+        self.tests.extend(other.tests);
+        self.load_errors.extend(other.load_errors);
+        self.failed.extend(other.failed);
+        self.took.extend(other.took);
+    }
 }
 
 /// A test that failed, or a test file that did not load, which has no line and no name.
@@ -110,15 +120,8 @@ pub fn is_vitest(word: &str) -> bool {
 }
 
 /// Run test files, given and reported relative to `root`, which is a copy, with the Vitest nearest
-/// `cwd`. None when it runs out of the time it is given.
-pub fn run_vitest(
-    runner: &Runner,
-    root: &Path,
-    cwd: &Path,
-    files: &[String],
-    args: &[String],
-    timeout: Option<Duration>,
-) -> Result<Option<Report>> {
+/// `cwd`. None when it goes over the limits.
+pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String], limits: Limits) -> Result<Option<Report>> {
     let bin = find_up(cwd, "node_modules/.bin/vitest")
         .ok_or_else(|| Error::exit(format!("no node_modules/.bin/vitest in {} or above it", cwd.display())))?;
     let out = root.join(".git/karaburi-vitest.json");
@@ -127,7 +130,7 @@ pub fn run_vitest(
     words.extend(files.iter().map(|name| text(&root.join(name))));
     words.extend(["--reporter=json".to_owned(), format!("--outputFile={}", out.display()), "--includeTaskLocation".to_owned()]);
     words.extend(judging(args));
-    let run = runner.run(bin.as_os_str(), &words, cwd, &[], timeout)?;
+    let run = runner.run(bin.as_os_str(), &words, cwd, &[], limits)?;
     if run.timed_out {
         return Ok(None);
     }
@@ -169,7 +172,7 @@ pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     // Going by the source alone, Vitest 5 tells one name for all rows of a table.
     words.extend([format!("--json={}", out.display()), "--no-static-parse".to_owned(), NO_TYPE_CHECK.to_owned()]);
     words.extend_from_slice(args);
-    runner.run(bin.as_os_str(), &words, cwd, &[], None)?;
+    runner.run(bin.as_os_str(), &words, cwd, &[], Limits::default())?;
     let listed = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
     Ok(listed.map(|listed| by_file(root, listed)))
 }

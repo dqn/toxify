@@ -123,7 +123,7 @@ impl Runner {
         Started::new(child, own, Arc::clone(&self.0))
     }
 
-    pub fn run(&self, program: &OsStr, args: &[String], cwd: &Path, env: &Env, timeout: Option<Duration>) -> Result<Output> {
+    pub fn run(&self, program: &OsStr, args: &[String], cwd: &Path, env: &Env, limits: Limits) -> Result<Output> {
         self.0.check()?;
         let mut command = grouped(program, args, cwd, env);
         let (mut child, mut reader) = {
@@ -148,17 +148,12 @@ impl Runner {
             let _ = reader.read_to_end(&mut output);
             output
         });
-        let in_time = timeout.map(|timeout| ended.recv_timeout(timeout));
-        let timed_out = matches!(in_time, Some(Err(RecvTimeoutError::Timeout)));
-        let status = match in_time {
-            Some(Ok(status)) => status,
-            _ => {
-                if timed_out {
-                    kill(group, SIGKILL);
-                }
-                ended.recv().map_err(|_| Error::exit("lost a process"))?
-            }
-        };
+        let status = receive(&ended, group, limits);
+        let timed_out = matches!(status, Err(RecvTimeoutError::Timeout));
+        let status = status.or_else(|_| {
+            kill(group, SIGKILL);
+            ended.recv().map_err(|_| Error::exit("lost a process"))
+        })?;
         let output = reading.join().unwrap_or_default();
         self.0.groups.lock().unwrap().remove(&group);
         self.0.check()?;
@@ -184,7 +179,7 @@ fn grouped(program: &OsStr, args: &[String], cwd: &Path, env: &Env) -> Command {
     command
 }
 
-/// How long an answer may take, and how long all processes of the program may compute for it.
+/// How long an answer or a command may take, and how long all processes of the program may compute for it.
 #[derive(Clone, Copy, Default)]
 pub struct Limits {
     pub time: Option<Duration>,
@@ -213,6 +208,36 @@ fn computed(group: u32) -> Option<Duration> {
         })
         .collect();
     (!seconds.is_empty()).then(|| Duration::from_secs_f64(seconds.iter().sum()))
+}
+
+/// What a program of the group sends, or `Timeout` once it is over the limits.
+fn receive<T>(events: &Receiver<T>, group: u32, limits: Limits) -> std::result::Result<T, RecvTimeoutError> {
+    let started = Instant::now();
+    let mut before = None;
+    loop {
+        let left = limits.time.map(|time| time.saturating_sub(started.elapsed()));
+        let wait = match (left, limits.cpu) {
+            (Some(left), Some(_)) => Some(left.min(LOOK)),
+            (left, None) => left,
+            (None, Some(_)) => Some(LOOK),
+        };
+        let event = match wait {
+            Some(wait) => events.recv_timeout(wait),
+            None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        if !matches!(event, Err(RecvTimeoutError::Timeout)) {
+            return event;
+        }
+        let is_late = limits.time.is_some_and(|time| started.elapsed() >= time);
+        let is_far_over = |cpu: Duration| {
+            let now = computed(group);
+            before = before.or(now);
+            now.zip(before).is_some_and(|(now, before)| now.saturating_sub(before) > cpu)
+        };
+        if is_late || limits.cpu.is_some_and(is_far_over) {
+            return event;
+        }
+    }
 }
 
 enum Event {
@@ -277,39 +302,16 @@ impl Started {
             return Ok(Answer::Ended);
         }
         self.send(message);
-        let started = Instant::now();
-        let mut before = None;
-        loop {
-            let left = limits.time.map(|time| time.saturating_sub(started.elapsed()));
-            let wait = match (left, limits.cpu) {
-                (Some(left), Some(_)) => Some(left.min(LOOK)),
-                (left, None) => left,
-                (None, Some(_)) => Some(LOOK),
-            };
-            let event = match wait {
-                Some(wait) => events.recv_timeout(wait),
-                None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
-            match event {
-                Ok(Event::Reply(line)) => {
-                    return serde_json::from_str(&line).map(Answer::Reply).map_err(|error| Error::exit(format!("a wrong answer: {error}")));
-                }
-                Ok(Event::Ended) | Err(RecvTimeoutError::Disconnected) => return Ok(Answer::Ended),
-                Err(RecvTimeoutError::Timeout) => {}
+        match receive(&events, self.group, limits) {
+            Ok(Event::Reply(line)) => {
+                serde_json::from_str(&line).map(Answer::Reply).map_err(|error| Error::exit(format!("a wrong answer: {error}")))
             }
-            let is_late = limits.time.is_some_and(|time| started.elapsed() >= time);
-            if is_late || limits.cpu.is_some_and(|cpu| self.computed_for(&mut before) > cpu) {
+            Ok(Event::Ended) | Err(RecvTimeoutError::Disconnected) => Ok(Answer::Ended),
+            Err(RecvTimeoutError::Timeout) => {
                 self.stop();
-                return Ok(Answer::Timeout);
+                Ok(Answer::Timeout)
             }
         }
-    }
-
-    /// How long it has computed since the first time this was asked.
-    fn computed_for(&self, before: &mut Option<Duration>) -> Duration {
-        let now = computed(self.group);
-        *before = before.or(now);
-        now.zip(*before).map_or(Duration::ZERO, |(now, before)| now.saturating_sub(before))
     }
 
     /// Say something that it does not answer. What it does then comes before the next answer.
@@ -409,7 +411,18 @@ mod tests {
     #[test]
     fn stops_a_command_that_runs_for_too_long_and_what_it_started() {
         let args = ["-c", "echo started; sleep 30 & sleep 30"].map(str::to_owned);
-        let run = Runner::new().unwrap().run(OsStr::new("sh"), &args, Path::new("/"), &[], Some(Duration::from_millis(500))).unwrap();
+        let limits = Limits { time: Some(Duration::from_millis(500)), cpu: None };
+        let run = Runner::new().unwrap().run(OsStr::new("sh"), &args, Path::new("/"), &[], limits).unwrap();
         assert_eq!((run.status, run.output.as_str(), run.timed_out), (None, "started\n", true));
+    }
+
+    #[test]
+    fn stops_a_command_that_computes_for_too_long_and_not_one_that_waits() {
+        let run = |script: &str| {
+            let limits = Limits { time: None, cpu: Some(Duration::from_millis(300)) };
+            Runner::new().unwrap().run(OsStr::new("sh"), &["-c".into(), script.into()], Path::new("/"), &[], limits).unwrap()
+        };
+        assert!(run("while :; do :; done").timed_out);
+        assert_eq!((run("sleep 2").status, run("sleep 2").timed_out), (Some(0), false));
     }
 }
