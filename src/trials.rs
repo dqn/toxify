@@ -138,109 +138,93 @@ pub struct Wanted<'a> {
 /// The lines that are not blank. The verdict of each that is not skipped is still to come. A line
 /// around the change has its parts tried only if it cannot be removed.
 pub fn trials_in(file: &str, text: &str, wanted: &Wanted) -> Vec<Arc<Trial>> {
-    let all: Vec<&str> = text.split('\n').collect();
-    let empty = empty_lines(file, &all);
-    let original: Arc<str> = text.into();
-    let named = Names::new(file, text);
-    let to_try: Lines =
-        wanted.lines.union(&wanted.around).copied().filter(|line| all.get(line - 1).is_some_and(|text| !trim(text).is_empty())).collect();
-    let code: Lines = to_try.difference(&empty).copied().collect();
+    let source = Source::new(file, text);
+    let is_blank = |line: usize| source.lines.get(line - 1).is_none_or(|text| trim(text).is_empty());
+    let to_try: Lines = wanted.lines.union(&wanted.around).copied().filter(|line| !is_blank(*line)).collect();
+    let code: Lines = to_try.difference(&source.empty).copied().collect();
+    let needed = source.needed_to_parse(&code);
     let found = if wanted.with_variants { variants(file, text, &code) } else { Vec::new() };
     let mut by_line = group_by(found, |variant| variant.line);
 
-    let removals: HashMap<usize, Edit> = code.iter().map(|line| (*line, without(&all, &named.starts, *line))).collect();
-    let checked: Vec<usize> = if parses(file, text) == Some(true) { code.iter().copied().collect() } else { Vec::new() };
-    let parsing = parses_with(file, text, &checked.iter().map(|line| &removals[line]).collect::<Vec<_>>());
-    let needed: HashSet<usize> = checked.into_iter().zip(parsing).filter(|(_, parses)| !parses).map(|(line, _)| line).collect();
-
     let trial = |line: usize| {
         let is_around = wanted.around.contains(&line);
-        let entry = |change: Option<(&Variant, Change)>| Line {
-            id: named.id(line, change.as_ref().map(|(variant, _)| *variant)),
-            file: file.to_owned(),
-            line,
-            text: trim(all[line - 1]).to_owned(),
-            unchanged: is_around,
-            moved: wanted.moved.is_some_and(|moved| moved.contains(&line)),
-            change: change.map(|(_, change)| change),
-        };
+        let is_moved = wanted.moved.is_some_and(|moved| moved.contains(&line));
+        let entry = |variant: Option<&Variant>| Line { unchanged: is_around, moved: is_moved, ..source.entry(line, variant) };
         let is_skipped = !code.contains(&line) || needed.contains(&line);
         let parts = by_line.swap_remove(&line).filter(|_| !is_around || is_skipped).unwrap_or_default();
-        let part = |variant: Variant| {
-            let change = Change { from: variant.from.clone(), to: variant.to.clone() };
-            Arc::new(Trial::new(entry(Some((&variant, change))), &original, variant.edit, Verdict::Killed))
-        };
-        let edit = removals.get(&line).cloned().unwrap_or_else(|| without(&all, &named.starts, line));
-        let mut trial = Trial::new(entry(None), &original, edit, if is_skipped { Verdict::Skipped } else { Verdict::Killed });
-        trial.variants = parts.into_iter().map(part).collect();
-        Arc::new(trial)
+        let part = |variant: Variant| Arc::new(Trial::new(entry(Some(&variant)), &source.text, variant.edit, Verdict::Killed));
+        let verdict = if is_skipped { Verdict::Skipped } else { Verdict::Killed };
+        let whole = Trial::new(entry(None), &source.text, source.without(line), verdict);
+        Arc::new(Trial { variants: parts.into_iter().map(part).collect(), ..whole })
     };
-    to_try.iter().copied().map(trial).collect()
+    to_try.into_iter().map(trial).collect()
 }
 
 /// The changes the replacements make to the lines that hold code.
 pub fn replacements_in(file: &str, text: &str, wanted: &Lines, replacements: &[Replacement]) -> Vec<Arc<Trial>> {
-    let all: Vec<&str> = text.split('\n').collect();
-    let empty = empty_lines(file, &all);
-    let original: Arc<str> = text.into();
-    let named = Names::new(file, text);
+    let source = Source::new(file, text);
     let is_checked = parses(file, text) == Some(true);
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for replacement in replacements {
         for variant in replaced(text, wanted, replacement) {
-            let line = variant.line;
-            if empty.contains(&line) || !variant.edit.result(text).is_some_and(|result| seen.insert(result)) {
+            if source.empty.contains(&variant.line) || !variant.edit.result(text).is_some_and(|result| seen.insert(result)) {
                 continue;
             }
-            let id = named.id(line, Some(&variant));
-            let change = Change { from: variant.from, to: variant.to };
+            let entry = source.entry(variant.line, Some(&variant));
             let is_broken = is_checked && !parses_with(file, text, &[&variant.edit])[0];
-            if is_broken {
-                log(format!("not tried, the file does not parse with it: {file}:{line} {}", summary(&change)));
+            if let Some(change) = entry.change.as_ref().filter(|_| is_broken) {
+                log(format!("not tried, the file does not parse with it: {file}:{} {}", entry.line, summary(change)));
             }
-            let entry = Line {
-                id,
-                file: file.to_owned(),
-                line,
-                text: trim(all[line - 1]).to_owned(),
-                unchanged: false,
-                moved: false,
-                change: Some(change),
-            };
-            let mut trial = Trial::new(entry, &original, variant.edit, if is_broken { Verdict::Skipped } else { Verdict::Killed });
-            trial.given = Some(replacement.given.clone());
-            found.push(Arc::new(trial));
+            let verdict = if is_broken { Verdict::Skipped } else { Verdict::Killed };
+            let given = Some(replacement.given.clone());
+            found.push(Arc::new(Trial { given, ..Trial::new(entry, &source.text, variant.edit, verdict) }));
         }
     }
     found.sort_by_key(|trial| trial.line.line);
     found
 }
 
-/// Gives the ID of the removal of a line, or of a change on it.
-struct Names<'a> {
+/// A file to try things in.
+struct Source<'a> {
     file: &'a str,
-    text: &'a str,
-    all: Vec<&'a str>,
+    text: Arc<str>,
+    lines: Vec<&'a str>,
+    /// The offset each line starts at.
     starts: Vec<usize>,
     /// How many lines before each have the same text.
     repeated: Vec<usize>,
+    /// The lines that hold no code.
+    empty: Lines,
 }
 
-impl<'a> Names<'a> {
+impl<'a> Source<'a> {
     fn new(file: &'a str, text: &'a str) -> Self {
-        let all: Vec<&str> = text.split('\n').collect();
+        let lines: Vec<&str> = text.split('\n').collect();
         let mut seen = HashMap::new();
-        let repeated = all.iter().map(|line| {
+        let repeated = lines.iter().map(|line| {
             let count = seen.entry(trim(line)).or_insert(0);
             *count += 1;
             *count - 1
         });
-        Self { file, text, repeated: repeated.collect(), starts: line_starts(text), all }
+        Self { file, text: text.into(), starts: line_starts(text), repeated: repeated.collect(), empty: empty_lines(file, &lines), lines }
+    }
+
+    /// A line, or a change on it.
+    fn entry(&self, line: usize, variant: Option<&Variant>) -> Line {
+        Line {
+            id: self.id(line, variant),
+            file: self.file.to_owned(),
+            line,
+            text: trim(self.lines[line - 1]).to_owned(),
+            unchanged: false,
+            moved: false,
+            change: variant.map(|Variant { from, to, .. }| Change { from: from.clone(), to: to.clone() }),
+        }
     }
 
     fn id(&self, line: usize, variant: Option<&Variant>) -> String {
-        let code = self.all[line - 1];
+        let code = self.lines[line - 1];
         let repeated = self.repeated[line - 1];
         let place = match variant {
             None => serde_json::to_string(&(self.file, trim(code), repeated)),
@@ -255,12 +239,28 @@ impl<'a> Names<'a> {
 
     /// How far the first difference is from the start of the line, in UTF-16 code units.
     fn units_to(&self, line: usize, edit: &Edit) -> isize {
-        let (start, at) = (self.starts[line - 1], edit.first_difference(self.text));
+        let (start, at) = (self.starts[line - 1], edit.first_difference(&self.text));
         let units = |text: &str| text.encode_utf16().count() as isize;
         let far = if at < start { -units(&self.text[at..start]) } else { units(&self.text[start..at]) };
         let first = |text: &str| text[at..].chars().next().filter(|c| c.len_utf16() == 2).map(|c| c.encode_utf16(&mut [0; 2])[0]);
         // Characters outside the BMP can share their first unit.
-        far + isize::from(first(self.text).is_some_and(|unit| first(&edit.apply(self.text)) == Some(unit)))
+        far + isize::from(first(&self.text).is_some_and(|unit| first(&edit.apply(&self.text)) == Some(unit)))
+    }
+
+    /// Leaves a line empty, so that the others keep their numbers.
+    fn without(&self, line: usize) -> Edit {
+        let (start, code) = (self.starts[line - 1], self.lines[line - 1]);
+        Edit::new(start, start + code.strip_suffix('\r').unwrap_or(code).len(), "")
+    }
+
+    /// Which of the lines the file does not parse without, if it parses with them.
+    fn needed_to_parse(&self, lines: &Lines) -> Lines {
+        if parses(self.file, &self.text) != Some(true) {
+            return Lines::new();
+        }
+        let removals: Vec<Edit> = lines.iter().map(|line| self.without(*line)).collect();
+        let parsing = parses_with(self.file, &self.text, &removals.iter().collect::<Vec<_>>());
+        lines.iter().zip(parsing).filter(|(_, parses)| !parses).map(|(line, _)| *line).collect()
     }
 }
 
@@ -270,9 +270,8 @@ pub fn each_of(trials: &[Arc<Trial>]) -> Vec<Arc<Trial>> {
         if trial.variants.is_empty() {
             return Arc::clone(trial);
         }
-        let mut own = Trial::new(trial.line.clone(), &trial.original, trial.edit.clone(), trial.verdict());
-        own.given.clone_from(&trial.given);
-        Arc::new(own)
+        let own = Trial::new(trial.line.clone(), &trial.original, trial.edit.clone(), trial.verdict());
+        Arc::new(Trial { given: trial.given.clone(), ..own })
     };
     trials
         .iter()
@@ -297,12 +296,6 @@ pub fn chosen(trials: &[Arc<Trial>], ids: &[String], label: &str) -> Result<Vec<
         };
     }
     Ok(each.into_iter().filter(|trial| wanted.contains(&address(trial))).collect())
-}
-
-/// Leaves a line empty, so that the others keep their numbers.
-fn without(all: &[&str], starts: &[usize], line: usize) -> Edit {
-    let (start, code) = (starts[line - 1], all[line - 1]);
-    Edit::new(start, start + code.strip_suffix('\r').unwrap_or(code).len(), "")
 }
 
 #[cfg(test)]
