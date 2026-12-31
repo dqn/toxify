@@ -374,7 +374,7 @@ impl Attempts {
         let runs = at_once(&parts, |(bench, tests)| {
             let options = RunOptions { timeout, every_failure: true, ..self.share() };
             let run = bench.probe(&self.vitest(Some(tests.clone())), &in_files, &options)?;
-            Ok(run.and_then(std::result::Result::ok).map(|run| (tests.clone(), run)))
+            Ok(run.done().map(|run| (tests.clone(), run)))
         })?;
         let is_complete = runs.iter().all(Option::is_some);
         let reports: Vec<(Vec<String>, Probed)> = runs.into_iter().flatten().collect();

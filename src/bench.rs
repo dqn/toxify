@@ -16,9 +16,9 @@ use crate::describe::{short, summary};
 use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
-use crate::probe::probed;
+use crate::probe::{Probe, probed};
 use crate::text::{group_by, pattern};
-use crate::trials::{Trial, Verdict, address};
+use crate::trials::{Line, Trial, Verdict, address};
 use crate::vitest::{Failure, read_run, reporting_to, run_vitest};
 
 type Words = dyn Fn(&Copy) -> Vec<String> + Send + Sync;
@@ -89,10 +89,29 @@ pub struct Probed {
     pub reached: Reached,
 }
 
-/// What came of a run that can be stopped. It is None where the command cannot run that way.
-pub type Outcome<T> = Option<std::result::Result<T, TimedOut>>;
+/// What came of a run that can be stopped.
+pub enum Ran<T> {
+    Done(T),
+    TimedOut,
+    /// The command cannot run that way.
+    Impossible,
+}
 
-pub struct TimedOut;
+impl<T> Ran<T> {
+    pub fn done(self) -> Option<T> {
+        match self {
+            Self::Done(result) => Some(result),
+            Self::TimedOut | Self::Impossible => None,
+        }
+    }
+}
+
+impl Ran<Report> {
+    /// The report of a run in which nothing failed.
+    fn passed(self) -> Option<Report> {
+        self.done().filter(|report| report.reply.passed)
+    }
+}
 
 /// What the benches of a run have in common.
 pub struct Shared {
@@ -124,8 +143,8 @@ pattern! {
     TIMED_OUT = r"timed out in \d+ms";
 }
 
-fn ran_out_of_time(failed: Option<&[Failure]>) -> bool {
-    failed.is_some_and(|failed| !failed.is_empty() && failed.iter().all(|failure| TIMED_OUT.is_match(&failure.message)))
+fn ran_out_of_time(failed: &[Failure]) -> bool {
+    !failed.is_empty() && failed.iter().all(|failure| TIMED_OUT.is_match(&failure.message))
 }
 
 fn ms_since(started: Instant) -> f64 {
@@ -134,6 +153,23 @@ fn ms_since(started: Instant) -> f64 {
 
 fn duration(ms: f64) -> Duration {
     Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX)
+}
+
+/// What a run in a new process says of the trial.
+fn judged_by(run: Run, trial: &Trial) -> Judged {
+    if run.timed_out {
+        return Judged::new(Verdict::Timeout);
+    }
+    if run.status == Some(0) {
+        return Judged::new(Verdict::Survived);
+    }
+    if let Some(error) = build_error(&run.output) {
+        let Line { file, line, change, .. } = &trial.line;
+        let change = change.as_ref().map(|change| format!(" {}", summary(change))).unwrap_or_default();
+        let broken = Some(format!("{file}:{line}{change} ({})", short(error)));
+        return Judged { broken, ..Judged::new(Verdict::Skipped) };
+    }
+    Judged { failed: run.failed, ..Judged::new(Verdict::Killed) }
 }
 
 /// What a Vitest that stays noticed, and with which test files, unless those passed in it later.
@@ -152,6 +188,22 @@ struct State {
     written: IndexSet<String>,
     noticed: Vec<Noticed>,
     is_closed: bool,
+}
+
+impl State {
+    fn close_kept(&mut self) {
+        if let Some((_, vitest)) = self.kept.take() {
+            vitest.close();
+        }
+    }
+}
+
+/// The trials in a file, with the calls that note which tests reach them, unless it does not parse.
+struct Probing<'a> {
+    file: &'a str,
+    trials: Vec<&'a Arc<Trial>>,
+    text: String,
+    probe: Option<Probe>,
 }
 
 /// A copy to try things in, one at a time.
@@ -178,7 +230,7 @@ impl Bench {
     pub fn close(&self) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.is_closed = true;
-        state.kept.take().inspect(|(_, vitest)| vitest.close());
+        state.close_kept();
     }
 
     /// Start the Vitest that stays, if the command can run in one, before there is something to run.
@@ -190,16 +242,15 @@ impl Bench {
     pub fn before(&self, command: &Command, options: &RunOptions) -> Result<Before> {
         let mut state = self.state.lock().unwrap();
         let kept = self.run_kept(&mut state, command, options)?;
-        if let Some(Ok(Report { reply, ms })) = &kept
-            && reply.passed
-        {
-            self.shared.known.lock().unwrap().passing.extend(reply.took.keys().cloned());
+        let could_keep = !matches!(kept, Ran::Impossible);
+        if let Some(Report { reply, ms }) = kept.passed() {
+            self.shared.known.lock().unwrap().passing.extend(reply.took.into_keys());
             let run = Run { status: Some(0), output: String::new(), timed_out: false, failed: Some(Vec::new()), ran: Some(reply.ran) };
-            return Ok(Before { run, took: *ms, kept: true });
+            return Ok(Before { run, took: ms, kept: true });
         }
         let started = Instant::now();
         let run = self.run(&mut state, command, options)?;
-        if kept.is_some() && run.status == Some(0) {
+        if could_keep && run.status == Some(0) {
             self.keep_no_more(&mut state);
         }
         Ok(Before { run, took: ms_since(started), kept: false })
@@ -208,15 +259,11 @@ impl Bench {
     /// Run it once more in the Vitest that stays, which shows whether it can stay, and whether it sees
     /// changes to the files of the trials. Returns how long that took.
     pub fn again(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Option<f64>> {
-        if let Some(Ok(probe)) = self.probe(command, trials, options)?
-            && probe.reply.passed
-        {
-            return Ok(Some(probe.ms));
+        if let Some(probed) = self.probe(command, trials, options)?.done().filter(|probed| probed.reply.passed) {
+            return Ok(Some(probed.ms));
         }
         let mut state = self.state.lock().unwrap();
-        if let Some(Ok(plain)) = self.run_kept(&mut state, command, options)?
-            && plain.reply.passed
-        {
+        if let Some(plain) = self.run_kept(&mut state, command, options)?.passed() {
             return Ok(Some(plain.ms));
         }
         self.keep_no_more(&mut state);
@@ -230,51 +277,55 @@ impl Bench {
     }
 
     /// Run the command without a change, apart from calls in the files of the trials that note which
-    /// tests reach them. None when it names no test files and cannot run in a Vitest that stays.
-    pub fn probe(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Outcome<Probed>> {
+    /// tests reach them. It is impossible when it names no test files and cannot run in a Vitest that
+    /// stays.
+    pub fn probe(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Ran<Probed>> {
         let mut state = self.state.lock().unwrap();
         let out = self.copy.dir.join(".git/karaburi-reached");
-        let by_file = group_by(trials, |trial| trial.line.file.as_str()).into_iter().map(|(name, in_file)| {
-            let text = self.copy.read(name)?;
-            let probe = probed(name, &text, &in_file.iter().map(|trial| trial.at).collect::<Vec<_>>(), &out);
-            Ok((name, in_file, text, probe))
+        let files = group_by(trials, |trial| trial.line.file.as_str()).into_iter().map(|(file, trials)| {
+            let text = self.copy.read(file)?;
+            let probe = probed(file, &text, &trials.iter().map(|trial| trial.at).collect::<Vec<_>>(), &out);
+            Ok(Probing { file, trials, text, probe })
         });
-        let by_file = by_file.collect::<Result<Vec<_>>>()?;
-        let probing = (|| {
-            for (name, _, _, probe) in &by_file {
-                if let Some(probe) = probe {
-                    self.write(&mut state, name, &probe.text)?;
-                }
-            }
-            let run = match self.run_kept(&mut state, command, options)? {
-                Some(run) => Some(run),
-                None => self.report(command, options)?,
-            };
-            let Report { reply, ms } = match run {
-                Some(Ok(report)) => report,
-                Some(Err(timed_out)) => return Ok(Some(Err(timed_out))),
-                None => return Ok(None),
-            };
-            let mut known = self.shared.known.lock().unwrap();
-            if reply.repeats {
-                known.passing.extend(reply.took.keys().filter(|name| !reply.failing.contains(name)).cloned());
-            }
-            let mut reached = Reached::new();
-            for (name, in_file, _, probe) in &by_file {
-                if reply.repeats && probe.as_ref().is_some_and(|probe| probe.loaded()) {
-                    known.sure.insert((*name).to_owned());
-                }
-                let by_trial = probe.as_ref().map_or_else(|| vec![None; in_file.len()], |probe| probe.reached());
-                let names = |tests: HashSet<String>| tests.iter().map(|test| name_in(&self.copy.dir, test)).collect();
-                reached.extend(in_file.iter().zip(by_trial).map(|(trial, tests)| (address(trial), tests.map(names))));
-            }
-            Ok(Some(Ok(Probed { reply, ms, reached })))
-        })();
-        for (name, _, text, _) in &by_file {
-            self.write(&mut state, name, text)?;
+        let files = files.collect::<Result<Vec<_>>>()?;
+        let probed = self.run_probes(&mut state, &files, command, options);
+        for Probing { file, text, .. } in &files {
+            self.write(&mut state, file, text)?;
         }
         let _ = fs::remove_file(out);
-        probing
+        probed
+    }
+
+    /// Leaves the calls in the files.
+    fn run_probes(&self, state: &mut State, files: &[Probing], command: &Command, options: &RunOptions) -> Result<Ran<Probed>> {
+        for Probing { file, probe, .. } in files {
+            if let Some(probe) = probe {
+                self.write(state, file, &probe.text)?;
+            }
+        }
+        let ran = match self.run_kept(state, command, options)? {
+            Ran::Impossible => self.report(command, options)?,
+            ran => ran,
+        };
+        let Report { reply, ms } = match ran {
+            Ran::Done(report) => report,
+            Ran::TimedOut => return Ok(Ran::TimedOut),
+            Ran::Impossible => return Ok(Ran::Impossible),
+        };
+        let mut known = self.shared.known.lock().unwrap();
+        if reply.repeats {
+            known.passing.extend(reply.took.keys().filter(|name| !reply.failing.contains(name)).cloned());
+        }
+        let mut reached = Reached::new();
+        for Probing { file, trials, probe, .. } in files {
+            if reply.repeats && probe.as_ref().is_some_and(Probe::loaded) {
+                known.sure.insert((*file).to_owned());
+            }
+            let by_trial = probe.as_ref().map_or_else(|| vec![None; trials.len()], Probe::reached);
+            let names = |tests: HashSet<String>| tests.iter().map(|test| name_in(&self.copy.dir, test)).collect();
+            reached.extend(trials.iter().zip(by_trial).map(|(trial, tests)| (address(trial), tests.map(names))));
+        }
+        Ok(Ran::Done(Probed { reply, ms, reached }))
     }
 
     /// What the tests say of the trial.
@@ -299,22 +350,17 @@ impl Bench {
         options: &RunOptions,
     ) -> Result<Judged> {
         let file = &trial.line.file;
-        let (is_sure, is_afresh) = {
-            let mut known = self.shared.known.lock().unwrap();
-            (known.sure.contains(file), known.afresh.shift_remove(&address(trial)).is_some())
-        };
-        let is_worth = is_sure || (!options.is_likely_to_pass && options.cost.unwrap_or(0.0) < WORTH_KEEPING);
-        let kept = if !is_afresh && is_worth { self.run_kept(state, command, options)? } else { None };
+        let kept = if self.is_for_kept(trial, options) { self.run_kept(state, command, options)? } else { Ran::Impossible };
         let kept = match kept {
-            Some(Err(TimedOut)) => return Ok(Judged::new(Verdict::Timeout)),
-            Some(Ok(report)) => Some(report.reply),
-            None => None,
+            Ran::Done(report) => Some(report.reply),
+            Ran::TimedOut => return Ok(Judged::new(Verdict::Timeout)),
+            Ran::Impossible => None,
         };
         // Otherwise a new Vitest can notice more, such as a change to what the config loads.
         if kept.as_ref().is_some_and(|kept| kept.passed && kept.repeats) && self.shared.known.lock().unwrap().sure.contains(file) {
             return Ok(Judged::new(Verdict::Survived));
         }
-        let is_time_out = ran_out_of_time(kept.as_ref().map(|kept| kept.failed.as_slice()));
+        let is_time_out = kept.as_ref().is_some_and(|kept| ran_out_of_time(&kept.failed));
         if let Some(kept) = kept
             && !kept.passed
             && !is_time_out
@@ -333,21 +379,19 @@ impl Bench {
         }
         let mut run = self.run(state, command, options)?;
         // A test under load can run out of time once.
-        if !is_time_out && ran_out_of_time(run.failed.as_deref()) {
+        if !is_time_out && run.failed.as_deref().is_some_and(ran_out_of_time) {
             run = self.run(state, command, options)?;
         }
-        if run.timed_out {
-            return Ok(Judged::new(Verdict::Timeout));
-        }
-        if run.status == Some(0) {
-            return Ok(Judged::new(Verdict::Survived));
-        }
-        if let Some(error) = build_error(&run.output) {
-            let change = trial.line.change.as_ref().map(|change| format!(" {}", summary(change))).unwrap_or_default();
-            let broken = Some(format!("{file}:{}{change} ({})", trial.line.line, short(error)));
-            return Ok(Judged { broken, ..Judged::new(Verdict::Skipped) });
-        }
-        Ok(Judged { failed: run.failed, ..Judged::new(Verdict::Killed) })
+        Ok(judged_by(run, trial))
+    }
+
+    /// Whether to run the tests for the trial in the Vitest that stays first. One to judge afresh is
+    /// so only once.
+    fn is_for_kept(&self, trial: &Arc<Trial>, options: &RunOptions) -> bool {
+        let mut known = self.shared.known.lock().unwrap();
+        let is_afresh = known.afresh.shift_remove(&address(trial)).is_some();
+        let is_sure = known.sure.contains(&trial.line.file);
+        !is_afresh && (is_sure || (!options.is_likely_to_pass && options.cost.unwrap_or(0.0) < WORTH_KEEPING))
     }
 
     /// Make sure that what the Vitest that stays noticed is not due to an earlier run in it: its tests
@@ -358,7 +402,7 @@ impl Bench {
         let tests: IndexSet<&String> = state.noticed.iter().flat_map(|one| &one.tests).collect();
         let command = Command { tests: Some(tests.into_iter().cloned().collect()), ..last.command.clone() };
         let options = last.options.clone();
-        if !matches!(self.run_kept(&mut state, &command, &options)?, Some(Ok(report)) if report.reply.passed) {
+        if self.run_kept(&mut state, &command, &options)?.passed().is_none() {
             self.keep_no_more(&mut state);
         }
         Ok(())
@@ -403,11 +447,12 @@ impl Bench {
         }
         self.write(state, file, text)?;
         let kept = self.run_kept(state, &Command { tests: Some(unknown.clone()), ..command.clone() }, options)?;
-        if matches!(&kept, Some(Ok(report)) if report.reply.passed) {
+        let is_done = matches!(kept, Ran::Done(_));
+        if kept.passed().is_some() {
             self.shared.known.lock().unwrap().passing.extend(unknown);
             return Ok(true);
         }
-        if matches!(kept, Some(Ok(_))) {
+        if is_done {
             self.keep_no_more(state);
         }
         self.write(state, file, mutated)?;
@@ -419,7 +464,7 @@ impl Bench {
             log("starting Vitest for each run, since the tests fail in one that keeps running");
         }
         self.doubt_noticed(state);
-        state.kept.take().inspect(|(_, vitest)| vitest.close());
+        state.close_kept();
     }
 
     /// None when the command cannot run in a Vitest that stays.
@@ -427,7 +472,7 @@ impl Bench {
         let keeps = self.shared.keeps.load(Ordering::SeqCst) && !state.is_closed;
         let Some(args) = keeps.then(|| vitest_arguments(&self.words(command, options.workers))).flatten() else { return Ok(None) };
         if state.kept.as_ref().is_some_and(|(own, _)| *own != args) {
-            state.kept.take().inspect(|(_, vitest)| vitest.close());
+            state.close_kept();
         }
         if state.kept.is_none() {
             state.written.clear();
@@ -437,15 +482,15 @@ impl Bench {
         Ok(state.kept.as_ref().map(|(_, vitest)| vitest))
     }
 
-    /// Run the test files in a new Vitest, or None for a command that names none.
-    fn report(&self, command: &Command, options: &RunOptions) -> Result<Outcome<Report>> {
-        let Some(tests) = &command.tests else { return Ok(None) };
+    /// Run the test files in a new Vitest, which is impossible for a command that names none.
+    fn report(&self, command: &Command, options: &RunOptions) -> Result<Ran<Report>> {
+        let Some(tests) = &command.tests else { return Ok(Ran::Impossible) };
         let started = Instant::now();
         let args: Vec<String> = options.workers.map(|workers| format!("--maxWorkers={workers}")).into_iter().collect();
         let report = run_vitest(&self.shared.runner, &self.copy.dir, &self.cwd, tests, &args, options.timeout.map(duration))?;
         let ms = ms_since(started);
         self.copy.restore()?;
-        let Some(report) = report else { return Ok(Some(Err(TimedOut))) };
+        let Some(report) = report else { return Ok(Ran::TimedOut) };
         let reply = Reply {
             passed: report.failed.is_empty(),
             took: report.took,
@@ -454,17 +499,17 @@ impl Bench {
             ran: report.tests.len(),
             repeats: false,
         };
-        Ok(Some(Ok(Report { reply, ms })))
+        Ok(Ran::Done(Report { reply, ms }))
     }
 
-    fn run_kept(&self, state: &mut State, command: &Command, options: &RunOptions) -> Result<Outcome<Report>> {
+    fn run_kept(&self, state: &mut State, command: &Command, options: &RunOptions) -> Result<Ran<Report>> {
         if self.open(state, command, options)?.is_none() {
-            return Ok(None);
+            return Ok(Ran::Impossible);
         }
         let changed = state.written.drain(..).collect();
         let request = RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure };
         let limits = Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration) };
-        let Some((_, vitest)) = &state.kept else { return Ok(None) };
+        let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let started = Instant::now();
         let answer = vitest.run(&request, limits)?;
         let ms = ms_since(started);
@@ -474,16 +519,16 @@ impl Bench {
                 if reply.passed {
                     state.noticed.retain(|one| !one.tests.iter().all(|name| reply.took.contains_key(name)));
                 }
-                Ok(Some(Ok(Report { reply, ms })))
+                Ok(Ran::Done(Report { reply, ms }))
             }
             stopped => {
                 state.kept = None;
                 self.doubt_noticed(state);
                 if matches!(stopped, Answer::Timeout) {
-                    return Ok(Some(Err(TimedOut)));
+                    return Ok(Ran::TimedOut);
                 }
                 self.shared.keeps.store(false, Ordering::SeqCst);
-                Ok(None)
+                Ok(Ran::Impossible)
             }
         }
     }
