@@ -22,27 +22,39 @@ const NONE: [&str; 0] = [];
 fn changes_each_condition() {
     assert_eq!(
         changes("if (a === c && b) {}\nconst e = d ? f : g;\n"),
-        [
-            "1: a === c && b -> true",
-            "1: a === c && b -> false",
-            "1: a === c && b -> a === c",
-            "1: a === c && b -> b",
-            "1: && -> ||",
-            "1: === -> !==",
-            "2: d -> true",
-            "2: d -> false",
-        ]
+        ["1: a === c && b -> false", "1: a === c && b -> a === c", "1: a === c && b -> b", "2: d -> true", "2: d -> false",]
     );
 }
 
 #[test]
-fn cuts_a_default_value_to_either_side() {
-    assert_eq!(changes("const a = b ?? c;\n"), ["1: b ?? c -> b", "1: b ?? c -> c"]);
+fn settles_both_sides_of_a_logical_operator_the_way_no_side_alone_does() {
+    assert_eq!(changes("if (a || b) {}\n"), ["1: a || b -> true", "1: a || b -> a", "1: a || b -> b"]);
+    assert_eq!(
+        changes("const a = b === c && d !== e;\n"),
+        ["1: b === c && d !== e -> false", "1: b === c && d !== e -> b === c", "1: b === c && d !== e -> d !== e"]
+    );
+    // The outer one settles the inner one too.
+    assert_eq!(changes("if (a && b && c) {}\n").iter().filter(|change| change.ends_with("-> false")).count(), 1);
+}
+
+#[test]
+fn cuts_a_default_value_to_either_side_and_changes_what_it_is_for() {
+    assert_eq!(changes("const a = b ?? c;\n"), ["1: b ?? c -> b", "1: b ?? c -> c", "1: ?? -> ||"]);
+    assert_eq!(changes("const a = b || c;\n"), ["1: b || c -> b", "1: b || c -> c", "1: || -> ??"]);
+    // Both give the same for these.
+    for same in ["\"\"", "0", "false", "null", "undefined"] {
+        assert!(
+            !changes(&format!("const a = b ?? {same}, c = d || {same};\n"))
+                .iter()
+                .any(|change| change.contains("?? ->") || change.contains("|| ->"))
+        );
+    }
 }
 
 #[test]
 fn does_not_make_a_loop_endless() {
-    assert_eq!(changes("while (a && b) {}\nfor (; c; ) {}\n"), ["1: a && b -> a", "1: a && b -> b", "1: && -> ||"]);
+    assert_eq!(changes("while (a && b) {}\nfor (; c; ) {}\n"), ["1: a && b -> a", "1: a && b -> b"]);
+    assert_eq!(changes("while (!a) {}\nwhile (a !== b) {}\n"), ["1: !a -> a", "2: !== -> ==="]);
 }
 
 #[test]
@@ -56,7 +68,7 @@ fn replaces_each_argument_by_the_next_one_of_its_kind() {
 #[test]
 fn takes_arguments_that_estree_names_alike_for_one_kind() {
     assert_eq!(changes("f(a.b, c[d]);\n"), ["1: a.b -> c[d]", "1: c[d] -> a.b"]);
-    assert_eq!(changes("f(null, 1n, /a/);\n"), ["1: null -> 1n", "1: 1n -> /a/", "1: /a/ -> 1n"]);
+    assert_eq!(changes("f(null, 1n, /a/);\n"), ["1: null -> 1n", "1: 1n -> /a/", "1: /a/ -> 1n", "1: 1n -> 2n"]);
 }
 
 #[test]
@@ -66,6 +78,8 @@ fn replaces_a_method_call_by_what_it_is_called_on() {
         ["1: b.filter(c).slice(d) -> b.filter(c)", "1: b.filter(c) -> b", "2: e.trim() -> e"]
     );
     assert_eq!(changes("d = f(a);\nd = a[b](c);\nd = new a.B(c);\n"), NONE);
+    // Nothing takes a namespace or a class for the result of the call.
+    assert_eq!(changes("d = Object.keys(a);\nd = JSON.parse(b);\n"), NONE);
 }
 
 #[test]
@@ -79,7 +93,20 @@ fn removes_each_element_of_an_array_other_than_one_on_a_line_of_its_own() {
     assert_eq!(changes("const a = [b, ...c, d];\n"), ["1: b,  -> ", "1: ...c,  -> ", "1: , d -> "]);
     assert_eq!(changes("const a = [\n  b,\n  c, d,\n  e\n];\n"), ["3: c,  -> ", "3: d,\n   -> "]);
     assert_eq!(changes("const a = [b,], [c] = d, e = [, f];\n"), ["1: b, -> "]);
+    assert_eq!(changes("const a = [];\n"), ["1: [] -> [undefined]"]);
     assert_eq!(changes("const a = [b, c, , d];\n"), ["1: b,  -> ", "1: , c -> "]);
+}
+
+#[test]
+fn does_not_copy_what_is_copied() {
+    assert_eq!(changes("const a = [...b];\n"), ["1: [...b] -> b", "1: ...b -> "]);
+    assert_eq!(changes("const a = { ...b };\n"), ["1: { ...b } -> b", "1:  ...b  -> "]);
+}
+
+#[test]
+fn replaces_only_the_first_match_of_a_regex() {
+    let found = changes("a.replace(/b/g, c);\na.matchAll(/b/g);\nd = /b/g;\n");
+    assert_eq!(found, ["1: /b/g -> /b/"]);
 }
 
 #[test]
@@ -108,9 +135,28 @@ fn does_not_wait_for_a_promise() {
 fn empties_what_a_function_returns() {
     assert_eq!(changes("function a() { return b.c; }\n"), ["1: b.c -> undefined"]);
     assert_eq!(changes("const a = () => b(c);\nconst d = () => [e];\n"), ["1: b(c) -> undefined", "2: [e] -> []"]);
-    assert_eq!(changes("const a = (b) => b.has(c);\n"), ["1: b.has(c) -> true", "1: b.has(c) -> false", "1: b.has(c) -> b"]);
+    assert_eq!(changes("const a = (b) => b.has(c);\n"), ["1: b.has(c) -> true", "1: b.has(c) -> false"]);
     assert_eq!(changes("const a = (b) => b in c;\n"), ["1: b in c -> true", "1: b in c -> false"]);
     assert_eq!(changes("() => {};\n() => undefined;\n() => null;\nfunction a() { return; }\nconst b = () => ({});\n"), NONE);
+}
+
+#[test]
+fn empties_what_a_function_returns_going_by_its_type() {
+    for (kind, empty) in [
+        ("string", "\"\""),
+        ("number", "0"),
+        ("b.C[]", "[]"),
+        ("Array<b.C>", "[]"),
+        ("string | undefined", "undefined"),
+        ("b.C", "undefined"),
+    ] {
+        assert_eq!(changes(&format!("function a(): {kind} {{ return b; }}\n")), [format!("1: b -> {empty}")]);
+        assert_eq!(changes(&format!("const a = (): {kind} => b;\n")), [format!("1: b -> {empty}")]);
+        assert_eq!(changes(&format!("const a = async (): Promise<{kind}> => b;\n")), [format!("1: b -> {empty}")]);
+    }
+    assert_eq!(changes("function a(): boolean { return b; }\n"), ["1: b -> true", "1: b -> false"]);
+    // The type of the function around it is not its own.
+    assert_eq!(changes("function a(): string { return b(() => c); }\n"), ["1: b(() => c) -> \"\"", "1: c -> undefined"]);
 }
 
 #[test]
@@ -119,12 +165,28 @@ fn changes_numbers_and_booleans() {
         changes("const a = 10, b = false, c = 0x1f, d = 0.5;\n"),
         ["1: 10 -> 11", "1: false -> true", "1: 0x1f -> 32", "1: 0.5 -> 1.5"]
     );
-    assert_eq!(changes("const a = 1n, b = 1e300, c = null;\n"), NONE);
+    assert_eq!(changes("const a = 1n, b = 1e300, c = null;\n"), ["1: 1n -> 2n"]);
 }
 
 #[test]
 fn moves_the_boundary_of_a_comparison() {
     assert_eq!(changes("while (b < c) {}\nwhile (b >= c) {}\n"), ["1: < -> <=", "2: >= -> >"]);
+}
+
+#[test]
+fn moves_a_comparison_as_little_as_each_test_of_it_can_tell() {
+    assert_eq!(changes("const a = b > c;\n"), ["1: b > c -> false", "1: > -> >=", "1: > -> !="]);
+    assert_eq!(changes("if (b <= c) {}\n"), ["1: b <= c -> true", "1: <= -> <", "1: <= -> =="]);
+    assert_eq!(changes("const a = b === 1;\n"), ["1: b === 1 -> false", "1: === -> <=", "1: === -> >="]);
+    assert_eq!(changes("const a = b !== 1;\n"), ["1: b !== 1 -> true", "1: !== -> <", "1: !== -> >"]);
+    // A count is never less than nothing.
+    assert_eq!(changes("const a = b.length > 0;\n"), ["1: b.length > 0 -> true", "1: b.length > 0 -> false", "1: 0 -> 1"]);
+    assert_eq!(changes("const a = b.size === 0;\n"), ["1: b.size === 0 -> true", "1: b.size === 0 -> false"]);
+}
+
+#[test]
+fn leaves_what_an_equality_compares_with_to_the_change_of_its_result() {
+    assert_eq!(changes("const a = b === \"c\";\n"), ["1: b === \"c\" -> true", "1: b === \"c\" -> false"]);
 }
 
 #[test]
@@ -134,13 +196,11 @@ fn settles_a_comparison_whose_result_goes_into_something_else() {
         [
             "1: (b === c) !== (d < e) -> true",
             "1: (b === c) !== (d < e) -> false",
-            "1: !== -> ===",
             "1: b === c -> true",
             "1: b === c -> false",
-            "1: === -> !==",
-            "1: d < e -> true",
             "1: d < e -> false",
             "1: < -> <=",
+            "1: < -> !=",
         ]
     );
     assert_eq!(changes("f(a in b);\n"), ["1: a in b -> true", "1: a in b -> false"]);
@@ -148,10 +208,7 @@ fn settles_a_comparison_whose_result_goes_into_something_else() {
 
 #[test]
 fn does_not_settle_what_a_cut_settles_or_what_a_loop_waits_for() {
-    assert_eq!(
-        changes("const a = (b === c) && d;\n"),
-        ["1: (b === c) && d -> (b === c)", "1: (b === c) && d -> d", "1: && -> ||", "1: === -> !=="]
-    );
+    assert_eq!(changes("const a = (b === c) && d;\n"), ["1: (b === c) && d -> (b === c)", "1: (b === c) && d -> d"]);
     assert_eq!(changes("while (a < b) {}\ndo {} while (a < b);\nfor (; a < b; ) {}\n"), ["1: < -> <=", "2: < -> <=", "3: < -> <="]);
 }
 
@@ -166,8 +223,33 @@ fn changes_arithmetic_other_than_the_joining_of_strings() {
 }
 
 #[test]
-fn drops_a_negation_other_than_that_of_a_whole_condition() {
-    assert_eq!(changes("const a = !b;\nif (!c) {}\n"), ["1: !b -> b", "2: !c -> true", "2: !c -> false"]);
+fn changes_how_bits_are_put_together() {
+    assert_eq!(
+        changes("const a = b & c, d = b ^ c, e = b << c, f = b >>> c;\n"),
+        ["1: & -> |", "1: ^ -> |", "1: << -> >>", "1: >>> -> >>"]
+    );
+    assert_eq!(
+        changes("a |= b;\na ^= b;\na >>= b;\na %= b;\na **= b;\n"),
+        ["1: |= -> &=", "2: ^= -> |=", "3: >>= -> <<=", "4: %= -> *=", "5: **= -> *="]
+    );
+}
+
+#[test]
+fn drops_what_is_joined_to_a_string() {
+    assert_eq!(changes("const a = \"b\" + c;\n"), ["1: \"b\" + c -> \"b\"", "1: \"b\" -> \"\""]);
+    assert_eq!(changes("const a = b + \"c\";\n"), ["1: \"c\" -> \"\""]);
+}
+
+#[test]
+fn gives_a_number_before_or_after_it_changes() {
+    assert_eq!(changes("const a = b++;\nc(--d);\n"), ["1: b++ -> ++b", "1: ++ -> --", "2: --d -> d--", "2: -- -> ++"]);
+}
+
+#[test]
+fn settles_a_negation_unless_something_else_does() {
+    assert_eq!(changes("const a = !b;\nif (!c) {}\n"), ["1: !b -> true", "1: !b -> false", "2: !c -> true", "2: !c -> false"]);
+    assert_eq!(changes("const a = !!b;\n"), ["1: !!b -> true", "1: !!b -> false"]);
+    assert_eq!(changes("const a = b && !c;\n"), ["1: b && !c -> b", "1: b && !c -> !c"]);
 }
 
 #[test]
@@ -182,11 +264,15 @@ fn swaps_a_method_for_its_counterpart() {
         changes("const a = b.startsWith(c), d = Math.min(e), f = b.some(g);\n"),
         ["1: startsWith -> endsWith", "1: min -> max", "1: some -> every"]
     );
+    assert_eq!(changes("const a = Math.floor(b);\n"), ["1: floor -> ceil"]);
 }
 
 #[test]
-fn empties_strings() {
-    assert_eq!(changes("const a = \"b\", c = `d${e}`, f = '', g = ``;\n"), ["1: \"b\" -> \"\"", "1: `d${e}` -> ``"]);
+fn empties_strings_and_fills_empty_ones() {
+    assert_eq!(
+        changes("const a = \"b\", c = `d${e}`, f = '', g = ``;\n"),
+        ["1: \"b\" -> \"\"", "1: `d${e}` -> ``", "1: '' -> \"karaburi\""]
+    );
 }
 
 #[test]
@@ -215,13 +301,13 @@ fn leaves_alone_strings_that_name_something_are_types_or_are_for_people_to_read(
 #[test]
 fn gives_the_whole_text_of_each_with_only_the_change_in_it() {
     let text = "/* 空振り 🏏 */ if (a == b) {}\r\nstop();\r\n";
-    let expected = [("a == b", "true"), ("a == b", "false"), ("==", "!=")].map(|(from, to)| text.replacen(from, to, 1));
+    let expected = [("a == b", "true"), ("a == b", "false")].map(|(from, to)| text.replacen(from, to, 1));
     assert_eq!(texts(text, "a.js", 1), expected);
 }
 
 #[test]
 fn swaps_the_operator_not_one_in_a_comment_beside_it() {
-    assert_eq!(texts("a /* && */ // &&\n  && b;\n", "a.ts", 2), ["a /* && */ // &&\n  || b;\n"]);
+    assert_eq!(texts("a /* * */ // *\n  * b;\n", "a.ts", 2), ["a /* * */ // *\n  / b;\n"]);
 }
 
 #[test]
@@ -235,8 +321,8 @@ fn keeps_to_the_lines_it_is_given_going_by_where_the_change_starts() {
 fn leaves_out_a_change_that_changes_nothing_repeats_another_or_does_not_parse() {
     assert_eq!(changes("if (true) {}\n"), ["1: true -> false"]);
     assert_eq!(changes("if (a && a) go();\n").iter().filter(|change| change.ends_with("-> a")).count(), 1);
-    assert!(changes("a ?? (b || c);\n").contains(&"1: || -> &&".to_owned()));
-    assert_eq!(changes("a || function () {};\n"), ["1: a || function () {} -> a", "1: || -> &&"]);
+    assert!(!changes("a || (b && c) || d;\n").iter().any(|change| change.starts_with("1: || -> ??")));
+    assert_eq!(changes("a || function () {};\n"), ["1: a || function () {} -> a", "1: || -> ??"]);
     assert_eq!(changes("f(...a, ...b);\n"), ["1: ...a -> ...b", "1: ...b -> ...a"]);
 }
 

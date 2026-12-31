@@ -1,12 +1,13 @@
 use std::collections::HashSet;
-use std::mem::{Discriminant, discriminant};
+use std::mem::{Discriminant, discriminant, replace};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::number::ToJsString;
-use oxc_syntax::operator::{UnaryOperator, UpdateOperator};
+use oxc_syntax::operator::{LogicalOperator, UnaryOperator, UpdateOperator};
+use oxc_syntax::scope::ScopeFlags;
 
 use crate::edit::Edit;
 use crate::regex_cut::shorter_regexes;
@@ -31,20 +32,22 @@ fn other_operator(operator: &str) -> Option<&'static str> {
         "!==" => "===",
         "==" => "!=",
         "!=" => "==",
-        "&&" => "||",
-        "||" => "&&",
-        "<" => "<=",
-        "<=" => "<",
-        ">" => ">=",
-        ">=" => ">",
         "+" => "-",
         "-" => "+",
         "*" => "/",
         "/" | "%" | "**" => "*",
+        "&" | "^" => "|",
+        "|" => "&",
+        "<<" | ">>>" => ">>",
+        ">>" => "<<",
         "+=" => "-=",
         "-=" => "+=",
         "*=" => "/=",
-        "/=" => "*=",
+        "/=" | "%=" | "**=" => "*=",
+        "&=" | "^=" => "|=",
+        "|=" => "&=",
+        "<<=" | ">>>=" => ">>=",
+        ">>=" => "<<=",
         "&&=" | "||=" | "??=" => "=",
         _ => return None,
     })
@@ -58,11 +61,20 @@ fn counterpart(method: &str) -> Option<&'static str> {
         "endsWith" => "startsWith",
         "min" => "max",
         "max" => "min",
+        "floor" => "ceil",
+        "ceil" => "floor",
+        "toUpperCase" => "toLowerCase",
+        "toLowerCase" => "toUpperCase",
+        "padStart" => "padEnd",
+        "padEnd" => "padStart",
+        "trimStart" => "trimEnd",
+        "trimEnd" => "trimStart",
         _ => return None,
     })
 }
 
 const CONDITIONS: [&str; 10] = ["===", "!==", "==", "!=", "<", "<=", ">", ">=", "in", "instanceof"];
+const EITHER: [&str; 2] = ["true", "false"];
 const PREDICATES: [&str; 7] = ["some", "every", "startsWith", "endsWith", "includes", "has", "test"];
 
 pattern! {
@@ -85,8 +97,10 @@ pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
         found: Vec::new(),
         seen: HashSet::new(),
         fixed: HashSet::new(),
+        tested: HashSet::new(),
         settled: HashSet::new(),
-        unsettled: HashSet::new(),
+        awaited: HashSet::new(),
+        returned: Returned::Unknown,
         statements: HashSet::new(),
     };
     finder.visit_program(&program);
@@ -104,10 +118,14 @@ struct Finder<'t> {
     seen: HashSet<(usize, usize, Vec<u8>)>,
     /// Strings that name something for the language, and parts of messages.
     fixed: HashSet<Span>,
-    /// Whole conditions.
+    /// Conditions and their parts, of which it only matters whether they hold.
+    tested: HashSet<Span>,
+    /// Parts of an expression that a change of the whole makes true and false.
     settled: HashSet<Span>,
-    /// Comparisons not to settle: parts that a cut settles, and what a loop waits for.
-    unsettled: HashSet<Span>,
+    /// What a loop waits for.
+    awaited: HashSet<Span>,
+    /// What the function around returns.
+    returned: Returned,
     /// Expressions that are statements: their value is not used.
     statements: HashSet<Span>,
 }
@@ -167,9 +185,31 @@ impl<'t> Finder<'t> {
         }
     }
 
-    fn settle(&mut self, test: Span) {
-        self.replace(test, "true");
-        self.replace(test, "false");
+    fn settle(&mut self, value: Span, results: &[&str]) {
+        for result in results {
+            self.replace(value, result);
+        }
+    }
+
+    /// Settle an expression, unless a change of what it is a part of does, or a loop waits for it.
+    fn settle_alone(&mut self, value: Span, results: &[&str]) {
+        if !self.settled.contains(&value) && !self.awaited.contains(&value) {
+            self.settle(value, results);
+        }
+    }
+
+    /// Note a condition, and settle one that is not settled as the expression that it is.
+    fn test(&mut self, test: &Expression) {
+        let span = bare(test);
+        self.tested.insert(span);
+        if matches!(results_of(test), Some(results) if results == EITHER) {
+            self.settle(span, &EITHER);
+        }
+    }
+
+    fn await_loop(&mut self, test: &Expression) {
+        self.tested.insert(bare(test));
+        self.awaited.insert(bare(test));
     }
 
     fn exchange(&mut self, arguments: &[Argument]) {
@@ -204,34 +244,49 @@ impl<'t> Finder<'t> {
         }
     }
 
+    /// Change what a function returns to what is the least of its kind.
     fn empty(&mut self, value: &Expression) {
+        let value = value.without_parentheses();
         let span = value.span();
-        match value {
-            Expression::ArrayExpression(array) => {
-                if !array.elements.is_empty() {
-                    self.replace(span, "[]");
-                }
-            }
-            value if is_condition(value) => self.settle(span),
-            Expression::AwaitExpression(_)
-            | Expression::CallExpression(_)
-            | Expression::ChainExpression(_)
-            | Expression::NewExpression(_)
-            | Expression::Identifier(_)
-            | Expression::ComputedMemberExpression(_)
-            | Expression::StaticMemberExpression(_)
-            | Expression::PrivateFieldExpression(_)
-                if self.code(span) != "undefined" =>
-            {
-                self.replace(span, "undefined");
-            }
-            _ => {}
-        }
+        let empty = match value {
+            Expression::ArrayExpression(array) if array.elements.is_empty() => return,
+            Expression::ArrayExpression(_) => "[]",
+            value if is_condition(value) => return self.settle(span, results_of(value).unwrap_or(&EITHER)),
+            Expression::ConditionalExpression(_)
+            | Expression::StringLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_) => return,
+            _ => match self.returned {
+                Returned::Text => "\"\"",
+                Returned::Number => "0",
+                Returned::List => "[]",
+                Returned::Condition => return self.settle(span, results_of(value).unwrap_or(&EITHER)),
+                Returned::Unknown if is_result(value) && self.code(span) != "undefined" => "undefined",
+                Returned::Unknown => return,
+            },
+        };
+        self.replace(span, empty);
+    }
+
+    /// Visit a function, which has a return type of its own.
+    fn within(&mut self, kind: Option<&TSTypeAnnotation>, is_async: bool, visit: impl FnOnce(&mut Self)) {
+        let returned = kind.map_or(Returned::Unknown, |kind| returned_by(&kind.type_annotation, is_async));
+        let around = replace(&mut self.returned, returned);
+        visit(self);
+        self.returned = around;
     }
 
     fn empty_string(&mut self, span: Span, content: &str, quotes: &str) {
         if !content.is_empty() && !self.fixed.contains(&span) && !is_prose(content) {
             self.replace(span, quotes);
+        }
+    }
+
+    /// Have a regex match once where it matches each time.
+    fn replace_once(&mut self, regex: Span) {
+        if let Some((pattern, flags)) = self.code(regex).rsplit_once('/').filter(|(_, flags)| flags.contains('g')) {
+            self.replace(regex, &format!("{pattern}/{}", flags.replace('g', "")));
         }
     }
 
@@ -348,23 +403,32 @@ impl<'a> Visit<'a> for Finder<'_> {
         walk::walk_return_statement(self, node);
     }
 
+    fn visit_function(&mut self, node: &Function<'a>, flags: ScopeFlags) {
+        self.within(node.return_type.as_deref(), node.r#async, |finder| walk::walk_function(finder, node, flags));
+    }
+
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
-        if let Some(value) = node.body.as_expression() {
-            self.empty(value);
-        }
-        walk::walk_arrow_function_expression(self, node);
+        self.within(node.return_type.as_deref(), node.r#async, |finder| {
+            if let Some(value) = node.body.as_expression() {
+                finder.empty(value);
+            }
+            walk::walk_arrow_function_expression(finder, node);
+        });
     }
 
     fn visit_if_statement(&mut self, node: &IfStatement<'a>) {
-        self.settled.insert(node.test.span());
-        self.settle(node.test.span());
+        self.test(&node.test);
         walk::walk_if_statement(self, node);
     }
 
     fn visit_conditional_expression(&mut self, node: &ConditionalExpression<'a>) {
-        let test = node.test.span();
-        self.settled.insert(test);
+        let test = bare(&node.test);
+        self.tested.insert(test);
+        let results = results_of(&node.test).unwrap_or(&EITHER);
         for (to, side) in [("true", &node.consequent), ("false", &node.alternate)] {
+            if !results.contains(&to) {
+                continue;
+            }
             let count = self.found.len();
             self.replace(test, to);
             let alike = self.only(node.span, side.span());
@@ -374,53 +438,92 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_while_statement(&mut self, node: &WhileStatement<'a>) {
-        self.unsettled.insert(bare(&node.test));
+        self.await_loop(&node.test);
         walk::walk_while_statement(self, node);
     }
 
     fn visit_do_while_statement(&mut self, node: &DoWhileStatement<'a>) {
-        self.unsettled.insert(bare(&node.test));
+        self.await_loop(&node.test);
         walk::walk_do_while_statement(self, node);
     }
 
     fn visit_for_statement(&mut self, node: &ForStatement<'a>) {
-        self.unsettled.extend(node.test.as_ref().map(bare));
+        node.test.iter().for_each(|test| self.await_loop(test));
         self.fixed.extend(node.update.as_ref().map(GetSpan::span));
         walk::walk_for_statement(self, node);
     }
 
     fn visit_array_expression(&mut self, node: &ArrayExpression<'a>) {
+        match node.elements.as_slice() {
+            [] => self.replace(node.span, "[undefined]"),
+            [ArrayExpressionElement::SpreadElement(all)] => self.replace(node.span, self.code(all.argument.span())),
+            _ => {}
+        }
         let parts = node.elements.iter().map(|element| (!element.is_elision()).then(|| element.span()));
         self.remove_each(node.span, &parts.collect::<Vec<_>>());
         walk::walk_array_expression(self, node);
     }
 
     fn visit_object_expression(&mut self, node: &ObjectExpression<'a>) {
+        if let [ObjectPropertyKind::SpreadProperty(all)] = node.properties.as_slice() {
+            self.replace(node.span, self.code(all.argument.span()));
+        }
         self.remove_each(node.span, &node.properties.iter().map(|property| Some(property.span())).collect::<Vec<_>>());
         walk::walk_object_expression(self, node);
     }
 
     fn visit_logical_expression(&mut self, node: &LogicalExpression<'a>) {
         let (left, right) = (node.left.span(), node.right.span());
-        self.unsettled.extend([bare(&node.left), bare(&node.right)]);
+        let is_tested = self.tested.contains(&node.span);
+        if is_tested || (is_condition(&node.left) && is_condition(&node.right)) {
+            self.settle_alone(node.span, results_of_logical(node.operator));
+        }
         self.replace(node.span, self.code(left));
         self.replace(node.span, self.code(right));
-        self.swap(node.operator.as_str(), left, right);
+        if is_tested {
+            self.tested.extend([bare(&node.left), bare(&node.right)]);
+        } else if !is_condition(&node.left) && !is_nothing(&node.right) {
+            match node.operator {
+                LogicalOperator::Coalesce => self.replace_between(left.end, right.start, "??", "||"),
+                LogicalOperator::Or => self.replace_between(left.end, right.start, "||", "??"),
+                LogicalOperator::And => {}
+            }
+        }
+        if node.operator != LogicalOperator::Coalesce {
+            self.settled.extend([bare(&node.left), bare(&node.right)]);
+        }
         walk::walk_logical_expression(self, node);
     }
 
     fn visit_binary_expression(&mut self, node: &BinaryExpression<'a>) {
         let (left, right) = (node.left.span(), node.right.span());
-        if is_typeof(&node.left) || is_typeof(&node.right) {
-            self.fixed.extend([left, right]);
-        }
-        if CONDITIONS.contains(&node.operator.as_str()) && !self.unsettled.contains(&node.span) {
-            self.settle(node.span);
-        }
-        if node.operator.as_str() != "+" || !(is_text(&node.left) || is_text(&node.right)) {
-            self.swap(node.operator.as_str(), left, right);
+        let operator = node.operator.as_str();
+        if let Some((results, operators)) = moves_of(node) {
+            self.settle_alone(node.span, results);
+            if node.operator.is_equality() {
+                // The changes of the result do what another value to compare with does.
+                self.fixed.extend([bare(&node.left), bare(&node.right)]);
+            }
+            if !self.awaited.contains(&node.span) {
+                operators.iter().for_each(|other| self.replace_between(left.end, right.start, operator, other));
+            } else if node.operator.is_equality() {
+                self.swap(operator, left, right);
+            } else if let Some(boundary) = operators.first() {
+                self.replace_between(left.end, right.start, operator, boundary);
+            }
+        } else if operator != "+" || !(is_text(&node.left) || is_text(&node.right)) {
+            self.swap(operator, left, right);
+        } else if self.fixed.contains(&node.span) {
+            self.fixed.extend([bare(&node.left), bare(&node.right)]);
+        } else if !matches!(node.right, Expression::StringLiteral(_) | Expression::TemplateLiteral(_)) && !has_prose(&node.left) {
+            self.replace(node.span, self.code(left));
         }
         walk::walk_binary_expression(self, node);
+    }
+
+    fn visit_private_in_expression(&mut self, node: &PrivateInExpression<'a>) {
+        self.settle_alone(node.span, &EITHER);
+        walk::walk_private_in_expression(self, node);
     }
 
     fn visit_assignment_expression(&mut self, node: &AssignmentExpression<'a>) {
@@ -434,6 +537,11 @@ impl<'a> Visit<'a> for Finder<'_> {
         if !self.fixed.contains(&node.span) {
             let other = if node.operator == UpdateOperator::Increment { "--" } else { "++" };
             let argument = node.argument.span();
+            if !self.statements.contains(&node.span) {
+                let (operator, code) = (node.operator.as_str(), self.code(argument));
+                let other = if node.prefix { format!("{code}{operator}") } else { format!("{operator}{code}") };
+                self.replace(node.span, &other);
+            }
             let (start, end) = if node.prefix { (node.span.start, argument.start) } else { (argument.end, node.span.end) };
             self.replace_between(start, end, node.operator.as_str(), other);
         }
@@ -442,12 +550,23 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_unary_expression(&mut self, node: &UnaryExpression<'a>) {
         let argument = node.argument.span();
-        let is_sign = matches!(
-            node.operator,
-            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus | UnaryOperator::BitwiseNot | UnaryOperator::LogicalNot
-        );
-        if is_sign && !self.settled.contains(&node.span) && !self.fixed.contains(&argument) {
-            self.replace(node.span, self.code(argument));
+        match node.operator {
+            UnaryOperator::LogicalNot => {
+                if self.awaited.contains(&node.span) {
+                    self.replace(node.span, self.code(argument));
+                }
+                self.settle_alone(node.span, &EITHER);
+                self.tested.insert(bare(&node.argument));
+                self.settled.insert(bare(&node.argument));
+            }
+            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus | UnaryOperator::BitwiseNot if !self.fixed.contains(&argument) => {
+                if self.fixed.contains(&node.span) {
+                    self.fixed.insert(argument);
+                } else {
+                    self.replace(node.span, self.code(argument));
+                }
+            }
+            _ => {}
         }
         walk::walk_unary_expression(self, node);
     }
@@ -486,8 +605,13 @@ impl<'a> Visit<'a> for Finder<'_> {
         if let Some((object, property, name)) = method_of(&node.callee) {
             if let Some(other) = counterpart(name) {
                 self.replace(property, other);
-            } else if !self.statements.contains(&node.span) {
+            } else if PREDICATES.contains(&name) {
+                self.settle_alone(node.span, &EITHER);
+            } else if !self.statements.contains(&node.span) && !is_namespace(self.code(object)) {
                 self.replace(node.span, self.code(object));
+            }
+            if let ("replace", Some(Argument::RegExpLiteral(regex))) = (name, node.arguments.first()) {
+                self.replace_once(regex.span);
             }
         }
         self.exchange(&node.arguments);
@@ -506,7 +630,18 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_string_literal(&mut self, node: &StringLiteral<'a>) {
+        if node.value.is_empty() && !self.fixed.contains(&node.span) {
+            self.replace(node.span, "\"karaburi\"");
+        }
         self.empty_string(node.span, &node.value.display().to_string(), "\"\"");
+    }
+
+    fn visit_big_int_literal(&mut self, node: &BigIntLiteral<'a>) {
+        if let Some(next) =
+            node.value.parse::<i128>().ok().and_then(|value| value.checked_add(1)).filter(|_| !self.fixed.contains(&node.span))
+        {
+            self.replace(node.span, &format!("{next}n"));
+        }
     }
 
     fn visit_boolean_literal(&mut self, node: &BooleanLiteral) {
@@ -543,18 +678,131 @@ fn method_of<'e>(callee: &'e Expression) -> Option<(Span, Span, &'e str)> {
     }
 }
 
+/// Whether a name is one of what only has the methods, such as `Object`.
+fn is_namespace(code: &str) -> bool {
+    code.starts_with(|first: char| first.is_ascii_uppercase()) && code.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn is_condition(value: &Expression) -> bool {
-    match value {
+    match value.without_parentheses() {
         Expression::BinaryExpression(binary) => CONDITIONS.contains(&binary.operator.as_str()),
         Expression::PrivateInExpression(_) => true,
         Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::LogicalNot,
+        Expression::LogicalExpression(logical) => is_condition(&logical.left) && is_condition(&logical.right),
         Expression::CallExpression(call) => method_of(&call.callee).is_some_and(|(_, _, name)| PREDICATES.contains(&name)),
         _ => false,
     }
 }
 
-fn is_typeof(value: &Expression) -> bool {
-    matches!(value, Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::Typeof)
+/// Whether a value comes from somewhere else, and so can be none.
+fn is_result(value: &Expression) -> bool {
+    matches!(
+        value,
+        Expression::AwaitExpression(_)
+            | Expression::CallExpression(_)
+            | Expression::ChainExpression(_)
+            | Expression::NewExpression(_)
+            | Expression::Identifier(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::PrivateFieldExpression(_)
+    )
+}
+
+/// Whether `||` and `??` most likely do the same with this on the right.
+fn is_nothing(value: &Expression) -> bool {
+    match value.without_parentheses() {
+        Expression::NullLiteral(_) | Expression::ArrayExpression(_) | Expression::ObjectExpression(_) => true,
+        Expression::BooleanLiteral(literal) => !literal.value,
+        Expression::NumericLiteral(literal) => literal.value == 0.0,
+        Expression::StringLiteral(literal) => literal.value.is_empty(),
+        Expression::Identifier(name) => name.name == "undefined",
+        _ => false,
+    }
+}
+
+fn results_of_logical(operator: LogicalOperator) -> &'static [&'static str] {
+    match operator {
+        LogicalOperator::And => &["false"],
+        LogicalOperator::Or => &["true"],
+        LogicalOperator::Coalesce => &EITHER,
+    }
+}
+
+/// The results to try of an expression that is changed in other ways too, which tell the rest.
+fn results_of(value: &Expression) -> Option<&'static [&'static str]> {
+    match value.without_parentheses() {
+        Expression::LogicalExpression(logical) => Some(results_of_logical(logical.operator)),
+        Expression::BinaryExpression(binary) => Some(moves_of(binary).map_or(&EITHER[..], |(results, _)| results)),
+        _ => Some(&EITHER),
+    }
+}
+
+/// The results and the other operators that find what any change of a comparison does, or None for
+/// another operator. Of a relation, the first of them moves the boundary.
+fn moves_of(node: &BinaryExpression) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    let operator = node.operator.as_str();
+    let is_of_nothing = (is_count(&node.left) && is_zero(&node.right) && operator != "<")
+        || (is_zero(&node.left) && is_count(&node.right) && operator != ">");
+    let is_of_numbers = [&node.left, &node.right].into_iter().any(|side| is_count(side) || is_number(side));
+    Some(match operator {
+        ">" | "<" | "===" | "==" | "!==" | "!=" if is_of_nothing => (&EITHER, &[]),
+        ">" => (&["false"], &[">=", "!="]),
+        "<" => (&["false"], &["<=", "!="]),
+        ">=" => (&["true"], &[">", "=="]),
+        "<=" => (&["true"], &["<", "=="]),
+        "===" | "==" if is_of_numbers => (&["false"], &["<=", ">="]),
+        "!==" | "!=" if is_of_numbers => (&["true"], &["<", ">"]),
+        other if CONDITIONS.contains(&other) => (&EITHER, &[]),
+        _ => return None,
+    })
+}
+
+fn is_number(value: &Expression) -> bool {
+    match value.without_parentheses() {
+        Expression::NumericLiteral(_) => true,
+        Expression::UnaryExpression(unary) => unary.operator == UnaryOperator::UnaryNegation && is_number(&unary.argument),
+        _ => false,
+    }
+}
+
+fn is_zero(value: &Expression) -> bool {
+    matches!(value.without_parentheses(), Expression::NumericLiteral(literal) if literal.value == 0.0)
+}
+
+/// Whether a value counts something, and so is never below 0.
+fn is_count(value: &Expression) -> bool {
+    matches!(value.without_parentheses(), Expression::StaticMemberExpression(member) if !member.optional && matches!(member.property.name.as_str(), "length" | "size"))
+}
+
+/// What a function returns, going by its type.
+#[derive(Clone, Copy)]
+enum Returned {
+    Text,
+    Number,
+    List,
+    Condition,
+    Unknown,
+}
+
+fn returned_by(kind: &TSType, is_async: bool) -> Returned {
+    match kind {
+        TSType::TSStringKeyword(_) => Returned::Text,
+        TSType::TSNumberKeyword(_) => Returned::Number,
+        TSType::TSBooleanKeyword(_) | TSType::TSTypePredicate(_) => Returned::Condition,
+        TSType::TSArrayType(_) => Returned::List,
+        TSType::TSTypeOperatorType(of) => returned_by(&of.type_annotation, is_async),
+        TSType::TSParenthesizedType(of) => returned_by(&of.type_annotation, is_async),
+        TSType::TSTypeReference(named) => match &named.type_name {
+            TSTypeName::IdentifierReference(name) if matches!(name.name.as_str(), "Array" | "ReadonlyArray") => Returned::List,
+            TSTypeName::IdentifierReference(name) if is_async && name.name == "Promise" => {
+                let of = named.type_arguments.as_ref().and_then(|arguments| arguments.params.first());
+                of.map_or(Returned::Unknown, |of| returned_by(of, false))
+            }
+            _ => Returned::Unknown,
+        },
+        _ => Returned::Unknown,
+    }
 }
 
 /// Whether an expression joins strings, going by what it is written with.
@@ -563,6 +811,19 @@ fn is_text(value: &Expression) -> bool {
         Expression::TemplateLiteral(_) | Expression::StringLiteral(_) => true,
         Expression::ParenthesizedExpression(inner) => is_text(&inner.expression),
         Expression::BinaryExpression(binary) => binary.operator.as_str() == "+" && (is_text(&binary.left) || is_text(&binary.right)),
+        _ => false,
+    }
+}
+
+/// Whether joined strings are for people to read.
+fn has_prose(value: &Expression) -> bool {
+    match value {
+        Expression::StringLiteral(text) => is_prose(&text.value.display().to_string()),
+        Expression::TemplateLiteral(text) => {
+            is_prose(&text.quasis.iter().map(|quasi| quasi.value.raw.as_str()).collect::<Vec<_>>().join("x"))
+        }
+        Expression::ParenthesizedExpression(inner) => has_prose(&inner.expression),
+        Expression::BinaryExpression(binary) => has_prose(&binary.left) || has_prose(&binary.right),
         _ => false,
     }
 }

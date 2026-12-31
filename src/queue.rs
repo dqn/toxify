@@ -3,6 +3,8 @@ use std::sync::{Condvar, Mutex};
 
 struct State<T> {
     items: VecDeque<T>,
+    /// What to do once there is nothing else.
+    later: VecDeque<T>,
     /// How many were taken and are not done.
     open: usize,
     is_stopped: bool,
@@ -16,25 +18,34 @@ pub struct Queue<T> {
 
 impl<T> Queue<T> {
     pub fn new(items: impl IntoIterator<Item = T>) -> Self {
-        let state = State { items: items.into_iter().collect(), open: 0, is_stopped: false };
+        Self::with_later(items, [])
+    }
+
+    pub fn with_later(items: impl IntoIterator<Item = T>, later: impl IntoIterator<Item = T>) -> Self {
+        let state = State { items: items.into_iter().collect(), later: later.into_iter().collect(), open: 0, is_stopped: false };
         Self { state: Mutex::new(state), changed: Condvar::new() }
     }
 
     /// The next one, or None when all are done. It waits while one that is not done can add others.
     pub fn take(&self) -> Option<T> {
-        let waits = |state: &mut State<T>| !state.is_stopped && state.items.is_empty() && state.open > 0;
+        let waits = |state: &mut State<T>| !state.is_stopped && state.items.is_empty() && state.later.is_empty() && state.open > 0;
         let mut state = self.changed.wait_while(self.state.lock().unwrap(), waits).unwrap();
         if state.is_stopped {
             return None;
         }
-        let item = state.items.pop_front()?;
+        let item = state.items.pop_front().or_else(|| state.later.pop_front())?;
         state.open += 1;
         Some(item)
     }
 
     pub fn done(&self, more: impl IntoIterator<Item = T>) {
+        self.done_with_later(more, []);
+    }
+
+    pub fn done_with_later(&self, more: impl IntoIterator<Item = T>, later: impl IntoIterator<Item = T>) {
         let mut state = self.state.lock().unwrap();
         state.items.extend(more);
+        state.later.extend(later);
         state.open -= 1;
         self.changed.notify_all();
     }
@@ -68,6 +79,14 @@ mod tests {
             taken.sort_unstable();
             assert_eq!(taken, [None, Some("b")]);
         });
+    }
+
+    #[test]
+    fn leaves_what_is_for_later_to_the_end() {
+        let queue = Queue::with_later(["a"], ["later"]);
+        assert_eq!(queue.take(), Some("a"));
+        queue.done_with_later(["b"], ["last"]);
+        assert_eq!([queue.take(), queue.take(), queue.take()], [Some("b"), Some("later"), Some("last")]);
     }
 
     #[test]

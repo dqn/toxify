@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,7 @@ pub struct TypeError {
 }
 
 pattern! {
+    UNDECLARED = r"^error TS(4\d\d\d|9\d\d\d|2742|2527|2883|7056):";
     ERROR = r"(?m)^(.+?)\((\d+),\d+\): (error TS\d+: .*)$";
 }
 
@@ -119,6 +121,88 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec
         }));
     }
     Ok(errors)
+}
+
+/// Whether each text of a file has an error that the file does not have as it is: true, false, or None
+/// where other files can get one. Each is a file of its own beside the one it stands for, so that one
+/// run of tsc checks them all.
+pub fn errors_of_each(
+    runner: &Runner,
+    root: &Path,
+    compiler: &Compiler,
+    file: &str,
+    original: &str,
+    texts: &[&str],
+) -> Result<Vec<Option<bool>>> {
+    let path = Path::new(file);
+    let (Some(stem), Some(end), Some(directory)) = (path.file_stem(), path.extension(), path.parent()) else {
+        return Ok(vec![None; texts.len()]);
+    };
+    let (stem, end) = (stem.to_string_lossy(), end.to_string_lossy());
+    let name = |index: usize| format!("{stem}.karaburi-{index}");
+    let named = |index: usize| root.join(directory).join(format!("{}.{end}", name(index)));
+    // The first one shows what is wrong without a change.
+    let all: Vec<&str> = [original].into_iter().chain(texts.iter().copied()).collect();
+    let out = root.join(".git/karaburi-declarations");
+    let _ = fs::remove_dir_all(&out);
+    let files: Vec<PathBuf> = (0..all.len()).map(named).collect();
+    let (config, mut contents) = config_for(&compiler.base, &files.iter().map(|file| text(file)).collect::<Vec<_>>());
+    let options = contents["compilerOptions"].as_object_mut().expect("the options are an object");
+    let more =
+        json!({ "noEmit": false, "declaration": true, "emitDeclarationOnly": true, "declarationMap": false, "noEmitOnError": false });
+    options.extend(more.as_object().expect("it is an object").clone());
+    options.insert("outDir".to_owned(), json!(out));
+    options.insert("declarationDir".to_owned(), json!(out));
+    options.insert("rootDir".to_owned(), json!(root));
+    let run = || {
+        for (file, text) in files.iter().zip(&all) {
+            fs::write(file, text)?;
+        }
+        fs::write(&config, contents.to_string())?;
+        let args = ["-p".to_owned(), text(&config), "--pretty".to_owned(), "false".to_owned()];
+        runner.run(compiler.tsc.as_os_str(), &args, root, &[], Limits::default())
+    };
+    let ran = run();
+    files.iter().for_each(|file| drop(fs::remove_file(file)));
+    let ran = ran?;
+
+    let own = |text: &str, index: usize| text.replace(&name(index), &stem);
+    let indices: HashMap<PathBuf, usize> = files.iter().cloned().enumerate().map(|(index, file)| (file, index)).collect();
+    let mut errors: Vec<HashSet<(String, String)>> = vec![HashSet::new(); all.len()];
+    for found in ERROR.captures_iter(&ran.output) {
+        if let Some(index) = indices.get(&root.join(&found[1])) {
+            errors[*index].insert((found[2].to_owned(), own(&found[3], *index)));
+        }
+    }
+    let ending = match &*end {
+        "mts" => "d.mts",
+        "cts" => "d.cts",
+        _ => "d.ts",
+    };
+    let declared =
+        |index: usize| fs::read_to_string(out.join(directory).join(format!("{}.{ending}", name(index)))).ok().map(|text| own(&text, index));
+    // tsc checks nothing else once a file does not parse.
+    let is_syntax = |errors: &HashSet<(String, String)>| errors.iter().any(|(_, message)| message.starts_with("error TS1"));
+    if errors[1..].iter().any(is_syntax) && !is_syntax(&errors[0]) {
+        let rest: Vec<&str> = texts.iter().zip(&errors[1..]).filter(|(_, errors)| !is_syntax(errors)).map(|(text, _)| *text).collect();
+        let mut others = errors_of_each(runner, root, compiler, file, original, &rest)?.into_iter();
+        return Ok(errors[1..].iter().map(|errors| if is_syntax(errors) { Some(true) } else { others.next().flatten() }).collect());
+    }
+    let before = declared(0);
+    let result = (1..all.len()).map(|index| {
+        let mut new = errors[index].difference(&errors[0]).peekable();
+        if new.peek().is_none() {
+            // Nobody else can tell it from the original.
+            return (before.is_some() && declared(index) == before).then_some(false);
+        }
+        // What cannot be declared is an error only here, and a change can move the lines after it.
+        let count = |errors: &HashSet<(String, String)>, message: &str| errors.iter().filter(|(_, other)| other == message).count();
+        let is_more = |message: &str| count(&errors[index], message) > count(&errors[0], message);
+        new.any(|(_, message)| !UNDECLARED.is_match(message) && is_more(message)).then_some(true)
+    });
+    let result = result.collect();
+    let _ = fs::remove_dir_all(&out);
+    Ok(result)
 }
 
 #[cfg(test)]

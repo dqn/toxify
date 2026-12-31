@@ -192,8 +192,8 @@ test("all", async () => {
       const { stdout } = await repo.run(["lines", "--json", "--whole-lines", ...options, "src/a.ts:1-36", "--", "vitest", "run", "src/a.test.ts"]);
       return { found: new Set(linesOf(stdout).map(([, verdict]) => verdict)), starts: starts(repo) };
     };
-    expect(await run()).toEqual({ found: new Set(["killed"]), starts: 3 });
-    expect(await run("--jobs", "2")).toEqual({ found: new Set(["killed"]), starts: 2 });
+    expect(await run()).toEqual({ found: new Set(["killed"]), starts: 2 });
+    expect(await run("--jobs", "1", "--skip", "src/a.ts:6-36")).toEqual({ found: new Set(["killed"]), starts: 1 });
   });
 
   test("leaves no process when it is stopped", async ({ expect }) => {

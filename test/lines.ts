@@ -1,3 +1,6 @@
+export const TSCONFIG =
+  '{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}\n';
+
 export const base = {
   "src/add.ts": "export const add = (a: number, b: number) => a + b;\n",
   "src/add.test.ts": `import { expect, test } from "vitest";\nimport { add } from "./add.ts";\ntest("adds", () => {\n  expect(add(1, 2)).toBe(3);\n});\n`,

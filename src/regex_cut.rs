@@ -5,8 +5,11 @@ use crate::text::pattern;
 
 pattern! {
     // Escapes and classes match as one, so that nothing inside them counts.
-    TOKEN = r"\\.|\[(?:\\.|[^\]\\])*\]|\((?:\?(?:[:=!]|<[=!]|<[^>]*>))?|[)|^$]";
+    TOKEN = r"\\.|\[(?:\\.|[^\]\\])*\]|\((?:\?(?:[:=!]|<[=!]|<[^>]*>))?|[)|^$]|(?:[*+?]|\{\d+(?:,\d*)?\})\??";
 }
+
+/// The class of every character.
+const ANY: &str = "[^]";
 
 struct Group {
     start: usize,
@@ -15,8 +18,9 @@ struct Group {
     looks_around: bool,
 }
 
-/// A regex literal without one part of it at a time: an assertion (`^`, `$`, `\b`, `\B`, a lookaround),
-/// an alternative, or a flag that changes what it matches. Only those that are still valid.
+/// A regex literal with one part of it changed at a time. An assertion (`^`, `$`, `\b`, `\B`, a
+/// lookaround), an alternative, or a flag that changes what it matches goes, what can be missing has to
+/// be there, and a class matches anything. Only those that are still valid.
 pub fn shorter_regexes(literal: &str) -> Vec<String> {
     let end = literal.rfind('/').unwrap_or(literal.len());
     let (pattern, flags) = (literal.get(1..end).unwrap_or_default(), literal.get(end + 1..).unwrap_or_default());
@@ -26,13 +30,13 @@ pub fn shorter_regexes(literal: &str) -> Vec<String> {
             found.push(format!("/{pattern}/{flags}"));
         }
     };
-    let mut cut = |from: usize, to: usize| add(&[&pattern[..from], &pattern[to..]].concat(), flags);
-    let cut_alternatives = |cut: &mut dyn FnMut(usize, usize), group: &Group, end: usize| {
+    let mut put = |from: usize, to: usize, with: &str| add(&[&pattern[..from], with, &pattern[to..]].concat(), flags);
+    let cut_alternatives = |put: &mut dyn FnMut(usize, usize, &str), group: &Group, end: usize| {
         if let Some(first) = group.bars.first() {
-            cut(group.content, first + 1);
+            put(group.content, first + 1, "");
         }
         for (index, bar) in group.bars.iter().enumerate() {
-            cut(*bar, group.bars.get(index + 1).copied().unwrap_or(end));
+            put(*bar, group.bars.get(index + 1).copied().unwrap_or(end), "");
         }
     };
 
@@ -40,14 +44,18 @@ pub fn shorter_regexes(literal: &str) -> Vec<String> {
     for token in TOKEN.find_iter(pattern) {
         let at = token.start();
         match token.as_str() {
-            "^" | "$" | "\\b" | "\\B" => cut(at, token.end()),
+            "^" | "$" | "\\b" | "\\B" => put(at, token.end(), ""),
+            optional if optional.starts_with('?') => put(at, token.end(), ""),
+            any if any.starts_with('*') => put(at, at + 1, "+"),
+            "\\d" | "\\D" | "\\w" | "\\W" | "\\s" | "\\S" => put(at, token.end(), ANY),
+            class if class.starts_with('[') && class != ANY => put(at, token.end(), ANY),
             "|" => open.last_mut().expect("the whole is open").bars.push(at),
             ")" if open.len() > 1 => {
                 let group = open.pop().expect("a group is open");
                 if group.looks_around {
-                    cut(group.start, at + 1);
+                    put(group.start, at + 1, "");
                 }
-                cut_alternatives(&mut cut, &group, at);
+                cut_alternatives(&mut put, &group, at);
             }
             opening if opening.starts_with('(') => {
                 open.push(Group { start: at, content: token.end(), bars: Vec::new(), looks_around: opening.contains(['=', '!']) });
@@ -55,7 +63,7 @@ pub fn shorter_regexes(literal: &str) -> Vec<String> {
             _ => {}
         }
     }
-    cut_alternatives(&mut cut, &open[0], pattern.len());
+    cut_alternatives(&mut put, &open[0], pattern.len());
     for flag in flags.chars().filter(|flag| "ims".contains(*flag)) {
         add(pattern, &flags.replacen(flag, "", 1));
     }
@@ -80,10 +88,14 @@ mod tests {
             ("/x(?<n>a|b)/", &["/x(?<n>b)/", "/x(?<n>a)/"]),
             ("/a(?=b)(?<!c)/", &["/a(?<!c)/", "/a(?=b)/"]),
             ("/a/gims", &["/a/gms", "/a/gis", "/a/gim"]),
-            (r"/[$^|(]\$\|\^\(/", &[]),
-            ("/[]|]a/", &["/]a/", "/[]/"]),
-            (r"/[\]$]/", &[]),
+            (r"/[$^|(]\$\|\^\(/", &[r"/[^]\$\|\^\(/"]),
+            ("/[]|]a/", &["/[^]|]a/", "/]a/", "/[]/"]),
+            (r"/[\]$]/", &["/[^]/"]),
             ("/a+/gu", &[]),
+            ("/a?b*c??/", &["/ab*c??/", "/a?b+c??/", "/a?b*c/"]),
+            ("/a*?/", &["/a+?/"]),
+            (r"/\d\S\n/", &[r"/[^]\S\n/", r"/\d[^]\n/"]),
+            ("/[^]a{2}/", &[]),
         ] {
             assert_eq!(shorter_regexes(regex), cut, "{regex}");
         }

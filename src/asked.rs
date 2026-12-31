@@ -21,9 +21,8 @@ lists the lines it still passes without. In JavaScript and TypeScript it then ch
 the lines the command needs, such as a condition, an argument, or an await, one at a time, and lists
 the changes it still passes with.
 
-Without a command, it runs Vitest: first the tests the change adds or edits, and then, for what those
-do not notice, the other tests that import the file and run the line. It never runs a test in an e2e
-directory by itself.
+Without a command, it runs Vitest: the tests the change adds or edits, and those that use the changed
+code themselves or through one other module. It never runs a test in an e2e directory by itself.
 
 Without a commit or a range, the change is what the files in the checkout, committed or not, add
 since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
@@ -57,9 +56,11 @@ options:
   --budget <seconds>   stop before the runs when they would take longer, and name the batches
                        that would not
   --batch <k>/<n>      only try the k-th of n parts of the lines
-  --jobs <n>           try this many at once, each in a copy of its own (default: 2 with Vitest, or 3
-                       for a long run of a few test files, and otherwise 1)
-  --fresh              start Vitest anew for each run, instead of keeping one running in each copy
+  --jobs <n>           try this many of those that need a run of their own at once, each in a copy of
+                       its own (default: 2 or 3 with Vitest, when they take long, and otherwise 1)
+  --fresh              try each change in a run of its own, and start Vitest anew for each
+  --far                without a command, also try what survives with the tests that use the code only
+                       through several modules
   --json               print the result as JSON
   --github             also print a notice for GitHub Actions to show at each line that is listed
   -h, --help           print this help
@@ -87,6 +88,7 @@ const SPECS: &[Spec] = &[
     value("batch"),
     value("jobs"),
     flag("fresh"),
+    flag("far"),
     flag("json"),
     flag("github"),
     flag("help"),

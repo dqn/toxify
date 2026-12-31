@@ -186,6 +186,7 @@ impl Comparison<'_> {
             restored: self.restored.take(),
             tests: Some(files.to_vec()),
             every_failure: false,
+            workers: None,
         };
         let reply = match vitest.run(&request, limits)? {
             Answer::Reply(reply) => reply,

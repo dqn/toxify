@@ -150,23 +150,130 @@ async function specsOf(vitest, files) {
   return files.flatMap((file) => vitest.getModuleSpecifications(file));
 }
 
+const ownWorkers = new WeakMap();
+
+/** As many workers as a config has by itself, or fewer when others share the machine. */
+function workersOf(config, { workers }) {
+  if (!ownWorkers.has(config)) ownWorkers.set(config, config.maxWorkers);
+  const own = ownWorkers.get(config);
+  return workers === undefined ? own : Math.min(own ?? workers, workers);
+}
+
+/** Whether nothing but the test files can have loaded the changed files. */
+function isForTests(vitest, specs, early, changed) {
+  const hasSetup = [vitest.config, ...specs.map((spec) => spec.project.config)].some((config) => [config.globalSetup ?? []].flat().length > 0);
+  return !hasSetup && !changed.some((file) => early.has(file));
+}
+
 async function run({ vitest, tests, bail, early }, request) {
   const isHidden = invalidate(vitest, request);
-  for (const { config } of [vitest, ...vitest.projects]) config.bail = request.everyFailure ? 0 : bail;
+  for (const { config } of [vitest, ...vitest.projects]) Object.assign(config, { bail: request.everyFailure ? 0 : bail, maxWorkers: workersOf(config, request) });
   const specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
   process.exitCode = undefined;
   await vitest.runTestSpecifications(specs);
   const failing = [...ended].filter((module) => module.state() === "failed");
-  const hasSetup = [vitest.config, ...specs.map((spec) => spec.project.config)].some((config) => [config.globalSetup ?? []].flat().length > 0);
   return {
     passed: !process.exitCode,
     took: Object.fromEntries([...ended].map((module) => [module.moduleId, tookOf(module)])),
     failing: failing.map((module) => module.moduleId),
     failed: failuresOf(failing),
     ran: [...ended].flatMap((module) => [...module.children.allTests()]).filter((test) => /^(passed|failed)$/.test(test.result().state)).length,
-    repeats: !hasSetup && !request.changed.some((file) => early.has(file)),
+    repeats: isForTests(vitest, specs, early, request.changed),
     hidden: isHidden(),
   };
+}
+
+/** The file of each module, given with a file that asks for it, or null where that is not one of the
+ *  repository, or where the projects do not agree. */
+async function resolveAll({ vitest }, { resolve }) {
+  const aliases = new Set(vitest.projects.map(({ vite }) => JSON.stringify(vite.config.resolve.alias, (_, value) => (value instanceof RegExp ? String(value) : value))));
+  if (aliases.size > 1) return { files: null };
+  const { environments } = vitest.projects[0].vite;
+  const { pluginContainer } = environments.ssr ?? Object.values(environments)[0];
+  const find = async ([name, from]) => {
+    const found = await pluginContainer.resolveId(name, from).catch(() => undefined);
+    const file = found?.external ? undefined : found?.id.split("?")[0];
+    return file && path.isAbsolute(file) && !file.includes("/node_modules/") ? file : null;
+  };
+  return { files: await Promise.all(resolve.map(find)) };
+}
+
+/** Whether the plugins make the same code of each text as of the one that the file has. */
+async function alikeOf({ vitest }, { alike: file, text, texts }) {
+  const containers = vitest.projects.map(({ vite }) => (vite.environments.ssr ?? Object.values(vite.environments)[0]).pluginContainer);
+  const codes = (text) => Promise.all(containers.map(async (container) => (await container.transform(text, file)).code));
+  try {
+    // One that reads the file by itself does not get to see the text here.
+    for (const container of containers) if (await container.load(file)) return texts.map(() => false);
+    const before = JSON.stringify(await codes(text));
+    return await Promise.all(texts.map(async (text) => JSON.stringify(await codes(text).catch(() => undefined)) === before));
+  } catch {
+    return texts.map(() => false);
+  }
+}
+
+/** Which of the files are test files, or null when every test file loads one of them. */
+function testsAmong({ vitest }, { among }) {
+  const setups = vitest.projects.flatMap(({ config }) => [config.setupFiles, config.globalSetup].flat().filter(Boolean));
+  if (setups.some((file) => among.includes(path.resolve(file)))) return { files: null };
+  return { files: among.filter((file) => vitest.projects.some((project) => project.matchesTestGlob(file))) };
+}
+
+/** End this process once a test has gone on for too long with a change on, which nothing in its worker
+ *  can end. The function it returns stops watching. */
+function watch(log, patience) {
+  const files = new Map();
+  let [size, rest] = [0, ""];
+  const look = () => {
+    const now = Date.now();
+    if (fs.statSync(log).size > size) {
+      const added = fs.readFileSync(log).subarray(size);
+      size += added.length;
+      const lines = (rest + added.toString()).split("\n");
+      rest = lines.pop();
+      for (const [kind, name, number] of lines.map((line) => JSON.parse(line))) {
+        // Several workers can run the same file then, each with another change.
+        const file = patience ? `${name} ${number}` : name;
+        const before = files.get(file);
+        files.set(file, { kind, name, number, since: now, took: kind === "test" ? number : (before?.took ?? 0) });
+      }
+    }
+    const isLate = ({ kind, since, took }) => kind === "try" && now - since > (patience || 5000 + 10 * took);
+    const late = [...files.values()].filter(isLate);
+    for (const { name, number } of late) fs.appendFileSync(log, `${JSON.stringify(["late", name, number])}\n`);
+    if (late.length > 0) process.exit(1);
+  };
+  const timer = setInterval(look, 500);
+  return () => clearInterval(timer);
+}
+
+/** Run the tests with the runner of karaburi, which turns on one change after another. */
+async function sweep({ vitest, tests, early }, request) {
+  const isHidden = invalidate(vitest, request);
+  const configs = [vitest.config, ...vitest.projects.map((project) => project.config)];
+  const index = path.join(path.dirname(createRequire(path.join(process.cwd(), "-")).resolve("vitest/node")), "index.js");
+  const { TestRunner } = await import(pathToFileURL(index).href);
+  if (!TestRunner?.getTestFn || configs.some((config) => config.runner || /^vm/.test(String(config.pool)))) return { tests: null };
+  const source = fs.readFileSync(request.sweep, "utf8");
+  if (source.includes('"VITEST"')) fs.writeFileSync(request.sweep, source.replace('"VITEST"', JSON.stringify(index)));
+  const specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
+  const before = configs.map(({ runner, bail, isolate }) => ({ runner, bail, isolate }));
+  for (const config of configs) Object.assign(config, { runner: request.sweep, bail: 0, maxWorkers: workersOf(config, request) });
+  // With a change on from the start, each test file is the first one in its worker.
+  if (request.patience) for (const config of configs) config.isolate = true;
+  // The order of the files is that in which they most likely notice something.
+  if (request.patience) vitest.getSequencer = () => ({ sort: async (files) => files, shard: async (files) => files });
+  const stop = watch(request.log, request.patience);
+  try {
+    await vitest.runTestSpecifications(specs);
+  } finally {
+    stop();
+    delete vitest.getSequencer;
+    configs.forEach((config, at) => Object.assign(config, before[at]));
+  }
+  process.exitCode = undefined;
+  if (isHidden()) return { tests: null };
+  return { tests: [...new Set(specs.map((spec) => spec.moduleId))], repeats: isForTests(vitest, specs, early, request.changed) };
 }
 
 /** The names of the tests in the files as they are, or null when it cannot tell. */
@@ -205,6 +312,10 @@ async function answer(request) {
   if (request === "close") await vitest?.vitest.close();
   if (request === "close" || !vitest) return undefined;
   if ("related" in request) return related(vitest, request);
+  if ("sweep" in request) return sweep(vitest, request);
+  if ("resolve" in request) return resolveAll(vitest, request);
+  if ("alike" in request) return alikeOf(vitest, request);
+  if ("among" in request) return testsAmong(vitest, request);
   return "list" in request ? list(vitest, request) : run(vitest, request);
 }
 

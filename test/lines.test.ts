@@ -1,11 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
-import { base, changes, CLAMPS, GUARDED, verdicts } from "./lines.ts";
+import { base, changes, CLAMPS, GUARDED, TSCONFIG, verdicts } from "./lines.ts";
 import { Repo } from "./repo.ts";
-
-const TSCONFIG =
-  '{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}\n';
 
 const withoutIds = (stdout: string) => stdout.replace(/ \[[0-9a-f]{8}\]$/gm, "");
 
@@ -478,7 +475,7 @@ export const other = () => {
     expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:1": "skipped", "src/add.ts:2": "survived", "src/add.ts:6": "killed" });
     expect(Object.keys(verdicts(json.stdout))).not.toContain("src/add.ts:10");
     expect(changes(json.stdout)).toEqual({
-      "4: b > 1e15 -> true": "killed",
+      "4: > -> !=": "killed",
       "4: b > 1e15 -> false": "survived",
       "4: > -> >=": "survived",
       "4: 1e15 -> 1000000000000001": "survived",
@@ -547,10 +544,9 @@ export const other = () => {
     expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:2": "skipped", "src/add.ts:5": "survived", "src/add.ts:6": "killed" });
     expect(changes(json.stdout)).toEqual({
       "1: true -> false": "killed",
-      "2: && -> ||": "killed",
+      "2: > -> !=": "killed",
       "2: strict && a > 1e15 -> strict": "killed",
       "2: strict && a > 1e15 -> a > 1e15": "survived",
-      "2: strict && a > 1e15 -> true": "killed",
       "2: strict && a > 1e15 -> false": "killed",
       "2: > -> >=": "survived",
       "2: 1e15 -> 1000000000000001": "survived",
@@ -573,7 +569,7 @@ export const other = () => {
         "     with `1e15` replaced by `1000000000000001`",
         "",
         "3 added line(s) tried: 2 needed, 1 not needed for the command to pass",
-        "13 change(s) inside a line: 9 noticed, 4 not noticed",
+        "12 change(s) inside a line: 8 noticed, 4 not noticed",
         "",
       ].join("\n"),
     );
@@ -598,7 +594,6 @@ export const other = () => {
     expect(changes(stdout)).toEqual({
       "3: unit !== undefined -> true": "killed",
       "3: unit !== undefined -> false": "survived",
-      "3: !== -> ===": "killed",
       "2: + -> -": "killed",
       "3: + -> -": "survived",
     });

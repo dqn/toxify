@@ -1,0 +1,497 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+use indexmap::IndexSet;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
+use oxc_span::GetSpan;
+
+use crate::paths::{normalize, text as path_text};
+use crate::syntax::parse;
+use crate::task::{cores, spread};
+
+/// What a module takes from another one.
+#[derive(Clone, Debug, PartialEq)]
+enum Taken {
+    Name(String),
+    All,
+}
+
+/// A statement of the top level.
+#[derive(Debug, Default)]
+struct Part {
+    start: usize,
+    end: usize,
+    declares: Vec<String>,
+    /// The names it uses, whether or not they are of the top level.
+    uses: HashSet<String>,
+    /// The modules it loads when it runs.
+    loads: Vec<String>,
+}
+
+/// What a module declares, and what that uses.
+#[derive(Debug, Default)]
+struct Module {
+    parts: Vec<Part>,
+    /// What each name is in which module.
+    imports: HashMap<String, (String, Taken)>,
+    /// The name in this module for each that it exports.
+    exports: HashMap<String, String>,
+    /// What it exports of others: the name here, or None for all of them.
+    passes_on: Vec<(Option<String>, String, Taken)>,
+    /// Every module that it loads.
+    loads: IndexSet<String>,
+    /// The modules that a test file puts something else in place of: the names, or None for all of them.
+    mocks: Vec<(String, Mocked)>,
+}
+
+/// Tells which files use a piece of code, going by the names in the modules of a repository. It takes
+/// what a declaration makes at load for what only those use who name it.
+pub struct Uses {
+    modules: HashMap<String, Module>,
+}
+
+/// A name that a module gives to others, or None for what it does when it loads.
+type Given = (String, Option<String>);
+
+/// The names that a mock puts something else in place of, or None for all of them.
+type Mocked = Option<HashSet<String>>;
+
+impl Uses {
+    /// Read the modules, given by their names in `root`.
+    pub fn read(root: &Path, files: &[String]) -> Self {
+        let mut own = Self { modules: HashMap::new() };
+        own.add(root, files);
+        own
+    }
+
+    pub fn has(&self, file: &str) -> bool {
+        self.modules.contains_key(file)
+    }
+
+    /// Read more modules.
+    pub fn add(&mut self, root: &Path, files: &[String]) {
+        let read = |file: &String| {
+            let text = std::fs::read_to_string(root.join(file)).ok();
+            // One that cannot be read uses nothing.
+            (file.clone(), text.and_then(|text| module_of(file, &text)).unwrap_or_default())
+        };
+        self.modules.extend(spread(files, cores(), read));
+    }
+
+    /// The modules to resolve, each with one that asks for it: those that a package has a name for look
+    /// the same from everywhere in it.
+    pub fn to_resolve(&self) -> Vec<(String, String)> {
+        let mut found: IndexSet<(String, String)> = IndexSet::new();
+        for (file, module) in &self.modules {
+            let named = module.loads.iter().filter(|name| !name.starts_with('.') && !name.starts_with("node:"));
+            found.extend(named.map(|name| (name.clone(), file.clone())));
+        }
+        found.into_iter().collect()
+    }
+
+    /// The files that use what is at any of the offsets of `file`, each with how many modules it is away,
+    /// where `resolved` has the file of each module that is not named by a path. None when it cannot tell.
+    pub fn of(&self, file: &str, offsets: &[usize], resolved: &HashMap<(String, String), String>) -> Option<HashMap<String, usize>> {
+        self.modules.get(file)?;
+        let mut importers: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (name, module) in &self.modules {
+            for load in &module.loads {
+                if let Some(target) = self.target(name, load, resolved) {
+                    importers.entry(target).or_default().push(name);
+                }
+            }
+        }
+        let mut found = self.follow(file, offsets, resolved, &importers, &HashMap::new());
+        let mocking: Vec<(&String, HashMap<&str, &Mocked>)> = found
+            .keys()
+            .map(|name| {
+                let mocks = self.modules[name].mocks.iter();
+                (name, mocks.filter_map(|(load, names)| Some((self.target(name, load, resolved)?, names))).collect())
+            })
+            .filter(|(_, mocks): &(_, HashMap<_, _>)| mocks.keys().any(|mocked| found.contains_key(*mocked)))
+            .collect();
+        let is_apart = |(name, mocks): &(&String, HashMap<_, _>)| {
+            let still = self.follow(file, offsets, resolved, &importers, mocks);
+            (!still.contains_key(*name)).then(|| (*name).clone())
+        };
+        let apart: Vec<String> = spread(&mocking, cores(), is_apart).into_iter().flatten().collect();
+        found.retain(|name, _| !apart.contains(name));
+        Some(found)
+    }
+
+    /// The files that use it, for a test file that has something else in place of the names in `mocks`.
+    fn follow(
+        &self,
+        file: &str,
+        offsets: &[usize],
+        resolved: &HashMap<(String, String), String>,
+        importers: &HashMap<&str, Vec<&str>>,
+        mocks: &HashMap<&str, &Mocked>,
+    ) -> HashMap<String, usize> {
+        let module = &self.modules[file];
+        let mut seen: HashSet<Given> = HashSet::new();
+        let mut found: HashMap<String, usize> = HashMap::from([(file.to_owned(), 0)]);
+        let mut open: VecDeque<Given> = VecDeque::new();
+        let first = |part: &Part| offsets.iter().any(|at| part.start <= *at && *at < part.end);
+        self.spread_in(file, module, module.parts.iter().map(first).collect(), HashSet::new(), &mut open);
+        while let Some(given) = open.pop_front() {
+            if !seen.insert(given.clone()) {
+                continue;
+            }
+            let (from, name) = given;
+            let is_mocked = |names: &Mocked| match (names, &name) {
+                (None, _) => true,
+                (Some(names), Some(name)) => names.contains(name),
+                (Some(_), None) => false,
+            };
+            if mocks.get(from.as_str()).is_some_and(|names| is_mocked(names)) {
+                continue;
+            }
+            let away = found[&from] + 1;
+            for importer in importers.get(from.as_str()).into_iter().flatten() {
+                let module = &self.modules[*importer];
+                let is_from = |load: &str| self.target(importer, load, resolved) == Some(from.as_str());
+                let Some(name) = &name else {
+                    // What the module does when it loads can change anything.
+                    found.entry((*importer).to_owned()).or_insert(away);
+                    open.push_back(((*importer).to_owned(), None));
+                    continue;
+                };
+                let takes = |taken: &Taken| *taken == Taken::All || *taken == Taken::Name(name.clone());
+                let named = module.imports.iter().filter(|(_, (load, taken))| takes(taken) && is_from(load));
+                let named: HashSet<String> = named.map(|(local, _)| local.clone()).collect();
+                let used: Vec<bool> = module.parts.iter().map(|part| part.loads.iter().any(|load| is_from(load))).collect();
+                for (own, load, taken) in &module.passes_on {
+                    if takes(taken) && is_from(load) {
+                        found.entry((*importer).to_owned()).or_insert(away);
+                        open.push_back(((*importer).to_owned(), Some(own.clone().unwrap_or_else(|| name.clone()))));
+                    }
+                }
+                if !named.is_empty() || used.contains(&true) {
+                    found.entry((*importer).to_owned()).or_insert(away);
+                    self.spread_in(importer, module, used, named, &mut open);
+                }
+            }
+        }
+        found
+    }
+
+    /// Find what of a module uses the names or is a part that does, and add what others get of that.
+    fn spread_in(&self, file: &str, module: &Module, mut used: Vec<bool>, mut names: HashSet<String>, open: &mut VecDeque<Given>) {
+        loop {
+            for (part, used) in module.parts.iter().zip(&used) {
+                if *used {
+                    names.extend(part.declares.iter().cloned());
+                }
+            }
+            let mut has_more = false;
+            for (part, used) in module.parts.iter().zip(&mut used) {
+                if !*used && !part.uses.is_disjoint(&names) {
+                    *used = true;
+                    has_more = true;
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        if module.parts.iter().zip(&used).any(|(part, used)| *used && part.declares.is_empty()) {
+            open.push_back((file.to_owned(), None));
+        }
+        let given = module.exports.iter().filter(|(_, local)| names.contains(*local));
+        open.extend(given.map(|(name, _)| (file.to_owned(), Some(name.clone()))));
+    }
+
+    /// The file that a module loads by a name.
+    fn target<'s>(&'s self, file: &str, load: &str, resolved: &'s HashMap<(String, String), String>) -> Option<&'s str> {
+        if !load.starts_with('.') {
+            return resolved.get(&(load.to_owned(), file.to_owned())).map(String::as_str);
+        }
+        let load = load.split(['?', '#']).next().unwrap_or(load);
+        let path = path_text(&normalize(&Path::new(file).parent()?.join(load)));
+        let known = |name: &str| self.modules.get_key_value(name).map(|(name, _)| name.as_str());
+        let bare = path.rsplit_once('.').filter(|(_, end)| matches!(*end, "js" | "mjs" | "cjs" | "jsx")).map(|(bare, _)| bare);
+        let endings = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "jsx"];
+        known(&path)
+            .or_else(|| endings.iter().find_map(|end| known(&format!("{path}.{end}"))))
+            .or_else(|| bare.and_then(|bare| endings.iter().find_map(|end| known(&format!("{bare}.{end}")))))
+            .or_else(|| endings.iter().find_map(|end| known(&format!("{path}/index.{end}"))))
+    }
+}
+
+fn text_of(literal: &StringLiteral) -> String {
+    literal.value.display().to_string()
+}
+
+fn module_of(file: &str, text: &str) -> Option<Module> {
+    let allocator = Allocator::default();
+    let program = parse(&allocator, file, text)?;
+    let mut module = Module::default();
+    for statement in &program.body {
+        read(statement, &mut module);
+    }
+    for part in &module.parts {
+        module.loads.extend(part.loads.iter().cloned());
+    }
+    let imported = module.imports.values().map(|(load, _)| load).chain(module.passes_on.iter().map(|(_, load, _)| load));
+    module.loads.extend(imported.cloned().collect::<Vec<_>>());
+    Some(module)
+}
+
+fn read(statement: &Statement, module: &mut Module) {
+    match statement {
+        Statement::ImportDeclaration(import) => {
+            let load = text_of(&import.source);
+            if import.import_kind.is_type() {
+                return;
+            }
+            module.loads.insert(load.clone());
+            for one in import.specifiers.iter().flatten() {
+                let (local, taken) = match one {
+                    ImportDeclarationSpecifier::ImportSpecifier(one) if one.import_kind.is_type() => continue,
+                    ImportDeclarationSpecifier::ImportSpecifier(one) => (&one.local, Taken::Name(one.imported.name().to_string())),
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(one) => (&one.local, Taken::Name("default".to_owned())),
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(one) => (&one.local, Taken::All),
+                };
+                module.imports.insert(local.name.to_string(), (load.clone(), taken));
+            }
+        }
+        Statement::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
+            let load = text_of(&export.source);
+            let own = export.exported.as_ref().map(|name| name.name().to_string());
+            module.passes_on.push((own, load, Taken::All));
+        }
+        Statement::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
+            for one in export.specifiers.iter().filter(|one| !one.export_kind.is_type()) {
+                let taken = Taken::Name(one.local.name().to_string());
+                module.passes_on.push((Some(one.exported.name().to_string()), text_of(&export.source), taken));
+            }
+        }
+        Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
+            for one in &export.specifiers {
+                module.exports.insert(one.exported.name().to_string(), one.local.name().to_string());
+            }
+        }
+        statement => {
+            let mut names = Names::default();
+            if let Some((load, mocked, factory)) = mock_of(statement) {
+                module.loads.insert(load.clone());
+                module.mocks.push((load, mocked));
+                factory.into_iter().for_each(|factory| names.visit_expression(factory));
+            } else {
+                names.visit_statement(statement);
+            }
+            let span = statement.span();
+            let declares = declared(statement, module);
+            let part = Part { start: span.start as usize, end: span.end as usize, declares, uses: names.uses, loads: names.loads };
+            module.parts.push(part);
+        }
+    }
+}
+
+/// What a call of `vi.mock` puts something else in place of, unless that cannot be told.
+fn mock_of<'s, 'a>(statement: &'s Statement<'a>) -> Option<(String, Mocked, Option<&'s Expression<'a>>)> {
+    let Statement::ExpressionStatement(statement) = statement else { return None };
+    let Expression::CallExpression(call) = &statement.expression else { return None };
+    let Expression::StaticMemberExpression(callee) = &call.callee else { return None };
+    if !matches!(&callee.object, Expression::Identifier(object) if matches!(object.name.as_str(), "vi" | "vitest"))
+        || callee.property.name != "mock"
+    {
+        return None;
+    }
+    let load = match call.arguments.first()?.as_expression()? {
+        Expression::ImportExpression(import) => &import.source,
+        other => other,
+    };
+    let Expression::StringLiteral(load) = load else { return None };
+    let load = text_of(load);
+    let Some(factory) = call.arguments.get(1) else { return Some((load, None, None)) };
+    let factory = factory.as_expression()?;
+    let Expression::ArrowFunctionExpression(function) = factory else { return None };
+    let Expression::ObjectExpression(object) = function.body.as_expression()?.without_parentheses() else { return None };
+    let mut names = HashSet::new();
+    let mut has_others = false;
+    for property in &object.properties {
+        match property {
+            ObjectPropertyKind::SpreadProperty(_) => has_others = true,
+            ObjectPropertyKind::ObjectProperty(property) => drop(names.insert(property.key.static_name()?.as_str()?.to_owned())),
+            _ => return None,
+        }
+    }
+    Some((load, has_others.then_some(names), Some(factory)))
+}
+
+/// The names that a statement declares, of which it notes the exported ones.
+fn declared(statement: &Statement, module: &mut Module) -> Vec<String> {
+    let of = |declaration: &Declaration| -> Vec<String> {
+        match declaration {
+            Declaration::VariableDeclaration(variables) => {
+                let mut bound = Bound::default();
+                variables.declarations.iter().for_each(|one| bound.visit_binding_pattern(&one.id));
+                bound.0
+            }
+            other => other.id().map(|id| id.name.to_string()).into_iter().collect(),
+        }
+    };
+    match statement {
+        Statement::ExportDeclaration(export) => {
+            let names = of(&export.declaration);
+            module.exports.extend(names.iter().map(|name| (name.clone(), name.clone())));
+            names
+        }
+        Statement::ExportDefaultDeclaration(export) => {
+            let own = match &export.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(function) => function.id.as_ref(),
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => class.id.as_ref(),
+                _ => None,
+            };
+            let own = own.map(|id| id.name.to_string());
+            module.exports.insert("default".to_owned(), "default".to_owned());
+            ["default".to_owned()].into_iter().chain(own).collect()
+        }
+        statement => statement.as_declaration().map(of).unwrap_or_default(),
+    }
+}
+
+#[derive(Default)]
+struct Bound(Vec<String>);
+
+impl<'a> Visit<'a> for Bound {
+    fn visit_binding_identifier(&mut self, node: &BindingIdentifier<'a>) {
+        self.0.push(node.name.to_string());
+    }
+
+    fn visit_expression(&mut self, _: &Expression<'a>) {}
+}
+
+/// The names that code uses, and the modules it loads.
+#[derive(Default)]
+struct Names {
+    uses: HashSet<String>,
+    loads: Vec<String>,
+}
+
+impl<'a> Visit<'a> for Names {
+    fn visit_identifier_reference(&mut self, node: &IdentifierReference<'a>) {
+        if !self.uses.contains(node.name.as_str()) {
+            self.uses.insert(node.name.to_string());
+        }
+    }
+
+    fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+
+    fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+
+    fn visit_import_expression(&mut self, node: &ImportExpression<'a>) {
+        self.load(&node.source);
+        walk::walk_import_expression(self, node);
+    }
+
+    /// Such as `vi.importActual("./a.ts")` and `new URL("./a.ts", import.meta.url)`.
+    fn visit_call_expression(&mut self, node: &CallExpression<'a>) {
+        node.arguments.first().and_then(Argument::as_expression).into_iter().for_each(|first| self.load(first));
+        walk::walk_call_expression(self, node);
+    }
+
+    fn visit_new_expression(&mut self, node: &NewExpression<'a>) {
+        node.arguments.first().and_then(Argument::as_expression).into_iter().for_each(|first| self.load(first));
+        walk::walk_new_expression(self, node);
+    }
+}
+
+impl Names {
+    fn load(&mut self, name: &Expression) {
+        if let Expression::StringLiteral(name) = name {
+            self.loads.extend(Some(text_of(name)).filter(|name| name.starts_with(['.', '#', '@', '~'])));
+        } else if let Expression::ImportExpression(import) = name {
+            // As in `vi.mock(import("./a.ts"))`.
+            self.load(&import.source);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// The files that use the code marked with `|` in `a.ts`.
+    fn using(files: &[(&str, &str)]) -> Vec<(String, usize)> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            fs::write(dir.path().join(name), text.replace('|', "")).unwrap();
+        }
+        let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let uses = Uses::read(dir.path(), &names);
+        let resolve = |(name, by): (String, String)| Some(((name.clone(), by), format!("{}.ts", name.strip_prefix("#/")?)));
+        let resolved = uses.to_resolve().into_iter().filter_map(resolve).collect();
+        let mut found: Vec<(String, usize)> = uses.of("a.ts", &[files[0].1.find('|').unwrap()], &resolved).unwrap().into_iter().collect();
+        found.sort();
+        found
+    }
+
+    fn away(files: &[(&str, usize)]) -> Vec<(String, usize)> {
+        files.iter().map(|(name, away)| ((*name).to_owned(), *away)).collect()
+    }
+
+    const A: &str = "export function f() { return |1; }\nexport const g = () => f() + 1;\nexport const other = 2;\ninterface I { f: 1 }\n";
+
+    #[test]
+    fn follows_the_names_through_the_modules() {
+        let found = using(&[
+            ("a.ts", A),
+            ("b.ts", "import { g as h } from \"./a.js\";\nconst own = () => h();\nexport { own as shared };\nexport const free = 1;\n"),
+            ("c.ts", "export * from \"./b\";\nexport { other } from \"./a.ts\";\n"),
+            ("d.ts", "import * as all from \"#/c\";\ntest(() => all.shared());\n"),
+            ("e.ts", "import { free, other } from \"./c.ts\";\ntest(() => free + other);\n"),
+            ("f.ts", "import type { g } from \"./a.ts\";\nimport { type f } from \"./a.ts\";\nlet x: typeof g;\ntest(() => x);\n"),
+            ("g.ts", "import \"./b.ts\";\ntest(() => 1);\n"),
+            ("h.ts", "test(async () => (await import(\"./b.ts\")).shared());\n"),
+            ("i.ts", "vi.mock(\"node:fs\");\nconst b = await vi.importActual(\"./b\");\n"),
+        ]);
+        assert_eq!(found, away(&[("a.ts", 0), ("b.ts", 1), ("c.ts", 2), ("d.ts", 3), ("h.ts", 2), ("i.ts", 2)]));
+    }
+
+    #[test]
+    fn takes_what_a_module_does_when_it_loads_for_what_each_that_loads_it_uses() {
+        let found = using(&[
+            ("a.ts", A),
+            ("b.ts", "import { f } from \"./a.ts\";\nregister(() => f());\nexport const free = 1;\n"),
+            ("c.ts", "import { free } from \"./b.ts\";\nexport const more = free;\n"),
+            ("d.ts", "import \"./c.ts\";\ntest(() => 1);\n"),
+            ("e.ts", "import { other } from \"./a.ts\";\ntest(() => other);\n"),
+        ]);
+        assert_eq!(found, away(&[("a.ts", 0), ("b.ts", 1), ("c.ts", 2), ("d.ts", 3)]));
+    }
+
+    #[test]
+    fn leaves_out_a_test_that_mocks_what_leads_to_the_code() {
+        let b = ("b.ts", "import { f, other } from \"./a.ts\";\nexport const b = () => f() + other;\nexport const c = () => f();\n");
+        let test = |mock: &'static str| {
+            let test: &'static str = format!("import {{ b }} from \"./b.ts\";\n{mock}\ntest(() => b());\n").leak();
+            using(&[("a.ts", A), b, ("d.ts", test)]).iter().any(|(name, _)| name == "d.ts")
+        };
+        assert!(test(""));
+        assert!(!test("vi.mock(\"./a.ts\");"));
+        assert!(!test("vi.mock(import(\"./a\"), () => ({ other: 1 }));"));
+        assert!(!test("vi.mock(\"./b.ts\", async (original) => ({ ...(await original()), b: vi.fn() }));"));
+        assert!(test("vi.mock(\"./b.ts\", async (original) => ({ ...(await original()), c: vi.fn() }));"));
+        assert!(test("vi.mock(\"./a.ts\", { spy: true });"));
+        assert!(test("vi.mock(\"./a.ts\", async () => {\n  const own = await make();\n  return own;\n});"));
+        assert!(test("vi.mock(\"./b.ts\", () => ({ b: () => all.f() }));\nimport * as all from \"./a.ts\";"));
+    }
+
+    #[test]
+    fn knows_default_exports_and_patterns() {
+        let found = using(&[
+            ("a.ts", "const { x, y: [z = 1] } = |make();\nexport default class K { m() { return z; } }\n"),
+            ("b.ts", "import K from \"./a.ts\";\nexport default () => new K();\n"),
+            ("c.ts", "export { default as made } from \"./b.ts\";\n"),
+            ("d.ts", "import { made } from \"./c.ts\";\ntest(made);\n"),
+        ]);
+        assert_eq!(found, away(&[("a.ts", 0), ("b.ts", 1), ("c.ts", 2), ("d.ts", 3)]));
+    }
+}

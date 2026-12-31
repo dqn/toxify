@@ -13,7 +13,7 @@ use crate::errors::{Error, Result};
 use crate::paths::text as path_text;
 use crate::syntax::imports;
 use crate::text::{group_by, pattern};
-use crate::typecheck::{TypeError, compiler_of, config_for, start_types, stays, type_errors};
+use crate::typecheck::{TypeError, compiler_of, config_for, errors_of_each, start_types, stays, type_errors};
 
 pattern! {
     TYPED = r"\.[cm]?tsx?$";
@@ -56,8 +56,13 @@ impl Types {
         thread::spawn(move || {
             let mut state = own.state.lock().unwrap();
             let first = files.iter().find(|file| TYPED.is_match(file) && own.staying(file).is_some());
-            if let Some(file) = first.filter(|_| !own.is_closing.load(Ordering::SeqCst)) {
+            if own.is_closing.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(file) = first {
                 let _ = own.ask(&mut state, file, None);
+            } else if let Some(file) = files.iter().find(|file| TYPED.is_match(file) && compiler_of(&own.copy.dir.join(file)).is_some()) {
+                let _ = own.as_it_is(&mut state, file);
             }
         });
     }
@@ -81,6 +86,31 @@ impl Types {
         }
         let known = self.as_it_is(&mut state, file)?;
         Ok(errors.iter().any(|error| !known.contains(error)))
+    }
+
+    /// The same for several texts of the file at once, or None for each that has to be checked by itself.
+    pub fn worse_among(&self, file: &str, texts: &[&str]) -> Result<Vec<Option<bool>>> {
+        let unknown = || Ok(vec![None; texts.len()]);
+        let Some(compiler) = compiler_of(&self.copy.dir.join(file)).filter(|_| TYPED.is_match(file)) else {
+            return Ok(vec![Some(false); texts.len()]);
+        };
+        // A TypeScript that stays reads little again for each.
+        if stays(&compiler.base) || texts.len() < 2 {
+            return unknown();
+        }
+        let mut state = self.state.lock().unwrap();
+        if self.is_closing.load(Ordering::SeqCst) {
+            return unknown();
+        }
+        let copy = self.own_copy(&mut state)?;
+        errors_of_each(&self.runner, &copy.dir, &compiler, file, &self.texts[file], texts)
+    }
+
+    fn own_copy(&self, state: &mut State) -> Result<Arc<Copy>> {
+        Ok(match &state.own {
+            Some(own) => Arc::clone(own),
+            None => Arc::clone(state.own.insert(self.copy.another()?)),
+        })
     }
 
     pub fn close(&self) {
@@ -143,10 +173,7 @@ impl Types {
     }
 
     fn run(&self, state: &mut State, file: &str, text: &str) -> Result<Errors> {
-        let copy = match &state.own {
-            Some(own) => Arc::clone(own),
-            None => Arc::clone(state.own.insert(self.copy.another()?)),
-        };
+        let copy = self.own_copy(state)?;
         copy.write(file, text, false)?;
         let errors = type_errors(&self.runner, &copy.dir, &self.with_importers(state, file));
         copy.write(file, &self.texts[file], false)?;
@@ -243,8 +270,19 @@ export const free = 1;
         // What the copy has on the disk does not matter, as a test can run there at the same time.
         copy.write("src/a.ts", "export {};\n", false).unwrap();
         let found = at_once(&CHANGES, |(from, to, _)| types.worsens("src/a.ts", &A.replacen(from, to, 1)));
+        let texts = CHANGES.map(|(from, to, _)| A.replacen(from, to, 1));
+        let at_once = types.worse_among("src/a.ts", &texts.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let left = fs::read_dir(copy.dir.join("src")).unwrap().count();
         types.close();
         copy.remove();
+        assert_eq!(left, 3);
+        for ((from, to, is_worse), found) in CHANGES.iter().zip(&at_once) {
+            assert!(found.is_none_or(|found| found == *is_worse), "{from} {to}");
+        }
+        if typescript == "typescript" {
+            // Whether other files get worse is left to a check of its own, where what they see changes.
+            assert_eq!(at_once.iter().filter(|found| found.is_none()).count(), 4, "{at_once:?}");
+        }
         assert_eq!(found.unwrap(), CHANGES.map(|(_, _, is_worse)| is_worse));
         log.exists()
     }

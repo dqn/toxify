@@ -1,20 +1,22 @@
-use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::batch::{Batch, split};
-use crate::bench::{Before, Bench, Command, Judged, Known, RunOptions, Shared};
+use crate::bench::{Before, Bench, Command, Judged, Known, Ran, RunOptions, Shared};
 use crate::child::Runner;
 use crate::copy::Copy;
 use crate::errors::{Error, Result, log};
+use crate::files::is_e2e;
 use crate::pool::{Joining, Pool, Trials};
 use crate::reach::Reach;
 use crate::related::{related_tests, without_e2e};
+use crate::sweep::{Noticed, Swept, leave_out, unnoticed};
 use crate::syntax::is_parsed;
-use crate::task::{Task, at_once};
+use crate::task::{Task, at_once, join_all};
 use crate::text::{distinct, tail};
 use crate::trials::{Trial, Verdict, address, each_of};
 use crate::types::Types;
@@ -30,6 +32,8 @@ pub struct Options {
     pub keep: bool,
     /// Whether to run the other tests after one fails.
     pub every_failure: bool,
+    /// Whether to also try what survives with the tests that use it from far away.
+    pub far: bool,
 }
 
 pub struct Scope<'a> {
@@ -52,15 +56,24 @@ const PASSING_SHARE: f64 = 1.0 / 3.0;
 /// What each run of Vitest costs besides the tests.
 const STARTUP: f64 = 1500.0;
 
+/// What a trial by itself costs besides the tests, in a Vitest that stays.
+const ALONE: f64 = 300.0;
+
+/// How long the tests have to go on for the type check to save more than it costs.
+const TAKES_LONG: Duration = Duration::from_secs(5);
+
 /// Whether a command runs Vitest, as it does when there is none.
 pub fn runs_vitest(command: &[String]) -> bool {
     command.is_empty() || reporting_to("", command).is_some()
 }
 
-/// How many copies the runs of a command, or of the tests it finds without one, are to have.
-pub fn copies_for(command: &[String], jobs: Option<usize>) -> usize {
-    jobs.unwrap_or(if runs_vitest(command) { *VITEST_JOBS } else { 1 })
-}
+/// How many modules away from the code the tests are that most likely notice a change to it: they use
+/// it themselves, or through one other module.
+const NEAR: usize = 2;
+
+/// Up to how many test files run at once before it is known what those that changed notice. A second
+/// run takes longer than some more files in the first.
+const AT_ONCE: usize = 6;
 
 /// Tries lines and changes in copies of the checkout, and notes in each trial what happens.
 pub struct Attempts {
@@ -73,18 +86,17 @@ pub struct Attempts {
 
 impl Attempts {
     /// `directory` is where to run, relative to the root of a copy. It removes the copies in the end.
-    pub fn new(runner: Arc<Runner>, copies: Vec<Task<Arc<Copy>>>, directory: PathBuf, options: Options) -> Self {
+    pub fn new(runner: Arc<Runner>, copy: Task<Arc<Copy>>, directory: PathBuf, options: Options) -> Self {
         let shared = Arc::new(Shared {
             runner,
             directory,
             is_vitest: options.is_vitest,
             keeps: AtomicBool::new(options.keep),
             known: Mutex::new(Known::default()),
-            jobs: AtomicUsize::new(copies.len()),
+            jobs: AtomicUsize::new(options.jobs.unwrap_or(if options.is_vitest { *VITEST_JOBS } else { 1 })),
             turns: RwLock::new(()),
         });
-        let bench = |copy| Self::bench(&shared, copy);
-        let benches = Mutex::new(copies.into_iter().map(bench).collect());
+        let benches = Mutex::new(vec![Self::bench(&shared, copy)]);
         let pool = Pool::new(Arc::clone(&shared));
         Self { options, shared, benches, pool, started: Instant::now() }
     }
@@ -98,13 +110,30 @@ impl Attempts {
         })
     }
 
+    /// The first of the benches, with more in copies of their own up to `jobs`.
+    fn ask_for(&self, jobs: usize) -> Vec<Task<Arc<Bench>>> {
+        let mut benches = self.benches.lock().unwrap();
+        while benches.len() < jobs {
+            let first = benches[0].clone();
+            benches.push(Self::bench(&self.shared, Task::spawn(move || first.wait()?.copy.another())));
+        }
+        benches[..jobs].to_vec()
+    }
+
     /// Start what most runs need, before it is known what there is to try. Without a command, for the
     /// tests it finds.
     pub fn prepare(&self, command: Option<&Command>) {
+        let finds_tests = command.is_none();
         let command = command.cloned().unwrap_or_else(|| self.vitest(None));
-        for bench in self.benches.lock().unwrap().iter() {
-            let (bench, command, share) = (bench.clone(), command.clone(), self.share());
-            thread::spawn(move || bench.wait().and_then(|bench| bench.prepare(&command, &share)));
+        // Without a Vitest that tries one after another, each run takes a copy at once.
+        let benches = self.ask_for(if self.can_sweep() { 1 } else { self.jobs() });
+        if finds_tests && self.can_sweep() {
+            let bench = benches[0].clone();
+            thread::spawn(move || bench.wait().and_then(|bench| bench.read_modules()));
+        }
+        for bench in benches {
+            let command = command.clone();
+            thread::spawn(move || bench.wait().and_then(|bench| bench.prepare(&command)));
         }
     }
 
@@ -149,6 +178,178 @@ impl Attempts {
     }
 
     fn with(&self, command: &Command, trials: Trials, scope: &Scope) -> Result<()> {
+        if let Some(swept) = self.sweep(command, &each_part(trials))?.done().filter(|(swept, _)| swept.failing.is_empty() && swept.ran > 0)
+        {
+            let (swept, mut found) = swept;
+            return self
+                .with_found(command, trials, &mut found, &swept, false)?
+                .map_or(Ok(()), |about| Err(self.too_long(trials, scope, about)));
+        }
+        self.with_each(command, trials, scope)
+    }
+
+    fn can_sweep(&self) -> bool {
+        self.shared.is_vitest && self.shared.keeps.load(Ordering::SeqCst)
+    }
+
+    /// Have the tests of a command try each change once in the workers that loaded them.
+    fn sweep(&self, command: &Command, each: Trials) -> Result<Ran<(Swept, Found)>> {
+        if each.is_empty() || !self.can_sweep() {
+            return Ok(Ran::Impossible);
+        }
+        let bench = self.first()?;
+        let (over, has_ended) = (Mutex::new(false), Condvar::new());
+        let swept = thread::scope(|scope| {
+            let checked = scope.spawn(|| self.leave_out_worse(&bench, each, (&over, &has_ended)));
+            let swept = bench.sweep(command, each, &self.sweeping(command));
+            *over.lock().unwrap() = true;
+            has_ended.notify_all();
+            join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()?;
+            swept
+        })?;
+        Ok(match swept {
+            Ran::Done(swept) => {
+                let found = each.iter().map(address).zip(swept.changes.iter().cloned()).collect();
+                Ran::Done((swept, found))
+            }
+            Ran::TimedOut => Ran::TimedOut,
+            Ran::Impossible => Ran::Impossible,
+        })
+    }
+
+    /// Once the tests take long, have them go on without what the type check finds wrong.
+    fn leave_out_worse(&self, bench: &Bench, each: Trials, (over, has_ended): (&Mutex<bool>, &Condvar)) -> Result<()> {
+        let is_over = has_ended.wait_timeout_while(over.lock().unwrap(), TAKES_LONG, |over| !*over).unwrap().0;
+        if *is_over || self.options.every_failure {
+            return Ok(());
+        }
+        drop(is_over);
+        let open: Vec<usize> = unnoticed(&bench.copy.dir).into_iter().filter(|index| *index < each.len()).collect();
+        self.pool.check_at_once(&open.iter().map(|index| Arc::clone(&each[*index])).collect::<Vec<_>>())?;
+        let worse: Vec<usize> = open.into_iter().filter(|index| self.is_worse(&each[*index])).collect();
+        // The next run has other changes.
+        let is_over = over.lock().unwrap();
+        if *is_over { Ok(()) } else { leave_out(&bench.copy.dir, &worse) }
+    }
+
+    /// Note what the tests said of the trials, after it is sure, and try those by themselves that need it.
+    /// `is_all` tells whether no other tests use them. When that would take longer than the budget, it
+    /// notes nothing, and returns how long.
+    fn with_found(&self, command: &Command, trials: Trials, found: &mut Found, swept: &Swept, is_all: bool) -> Result<Option<f64>> {
+        self.make_sure(command, trials, found, swept)?;
+        let found = &*found;
+        let cost = |tests: &[String]| ALONE + tests.iter().map(|name| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
+        let alone = |trial: &Arc<Trial>| match found.get(&address(trial)) {
+            Some(Noticed::Alone(tests) | Noticed::Unsure(tests)) if !self.is_worse(trial) => Some(tests),
+            _ => None,
+        };
+        let judge = |bench: &Bench, trial: &Arc<Trial>| {
+            let tests = match &found[&address(trial)] {
+                Noticed::By(failed) => return Ok(Judged { failed: Some(failed.clone()), ..Judged::new(Verdict::Killed) }),
+                Noticed::Not { is_reached } => return Ok(Judged { uncovered: is_all && !is_reached, ..Judged::new(Verdict::Survived) }),
+                Noticed::Late => return Ok(Judged::new(Verdict::Timeout)),
+                Noticed::Alone(_) | Noticed::Unsure(_) => match alone(trial) {
+                    Some(tests) => tests.clone(),
+                    None => return Ok(Judged::new(Verdict::Survived)),
+                },
+            };
+            let cost = cost(&tests);
+            let options =
+                RunOptions { cost: Some(cost), timeout: Some(self.options.timeout.unwrap_or(cost * 3.0 + 10_000.0)), ..self.share() };
+            bench.judge(trial, &Command { tests: Some(tests), ..command.clone() }, &options)
+        };
+        // A part of a line is tried once a test noticed the line.
+        let parts = |trial: &Arc<Trial>| parts_in(trial, found);
+        let to_judge: Vec<_> =
+            trials.iter().flat_map(|trial| if is_whole(trial, found) { vec![Arc::clone(trial)] } else { parts(trial) }).collect();
+
+        let survives = |trial: &Arc<Trial>| matches!(found.get(&address(trial)), Some(Noticed::Not { .. }));
+        let runs: Vec<f64> = to_judge
+            .iter()
+            .flat_map(|trial| [Arc::clone(trial)].into_iter().chain(if survives(trial) { Vec::new() } else { parts(trial) }))
+            .filter_map(|trial| alone(&trial).map(|tests| cost(tests)))
+            .collect();
+        let about = runs.iter().sum::<f64>();
+        let jobs = if about > WORTH_ANOTHER { self.jobs().min(runs.len()) } else { 1 };
+        let about = about / jobs as f64;
+        if self.options.budget.is_some_and(|budget| self.elapsed() + about > budget) && !runs.is_empty() {
+            return Ok(Some(about));
+        }
+        if !runs.is_empty() {
+            log(format!("trying up to {} of them by themselves, about {}", runs.len(), seconds(about)));
+        }
+        let joining: Vec<Joining> = self.ask_for(jobs).into_iter().map(|bench| Task::spawn(move || bench.wait().map(Some))).collect();
+        self.pool.judge_each(&joining, &to_judge, &judge, &parts, &|trial| alone(trial).is_some())?;
+        self.pool.log_broken();
+        Ok(None)
+    }
+
+    /// Whether the type check is known to find it wrong, so that it needs no run of its own.
+    fn is_worse(&self, trial: &Arc<Trial>) -> bool {
+        !self.options.every_failure && self.pool.is_known_worse(trial)
+    }
+
+    /// Check the types of what the tests pass with, and have them load again with what they cannot be sure
+    /// of otherwise.
+    fn make_sure(&self, command: &Command, trials: Trials, found: &mut Found, swept: &Swept) -> Result<()> {
+        let each = |found: &Found| {
+            trials
+                .iter()
+                .flat_map(|trial| is_whole(trial, found).then(|| Arc::clone(trial)).into_iter().chain(parts_in(trial, found)))
+                .collect::<Vec<_>>()
+        };
+        let mut to_check = each(found);
+        to_check.retain(|trial| !matches!(found[&address(trial)], Noticed::By(_) | Noticed::Late));
+        let mut to_load = self.to_load(trials, found);
+        let pairs = to_load.iter().map(|trial| if let Noticed::Unsure(tests) = &found[&address(trial)] { tests.len() } else { 0 });
+        // A few load as fast as one, while the types are checked.
+        if pairs.sum::<usize>() <= *WORKERS {
+            thread::scope(|scope| {
+                let checked = scope.spawn(|| self.pool.check_at_once(&to_check));
+                self.load(command, &to_load, found, swept)?;
+                join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()
+            })?;
+        } else {
+            self.pool.check_at_once(&to_check)?;
+            to_load = self.to_load(trials, found);
+            self.load(command, &to_load, found, swept)?;
+        }
+        // The parts of the lines that turned out to be noticed.
+        self.load(command, &self.to_load(trials, found), found, swept)
+    }
+
+    /// What the tests have to load again with: the parts of a line only once something noticed the line.
+    fn to_load(&self, trials: Trials, found: &Found) -> Vec<Arc<Trial>> {
+        let of = |trial: &Arc<Trial>| {
+            let is_open = is_whole(trial, found) && !self.is_worse(trial);
+            match found.get(&address(trial)).filter(|_| is_open) {
+                Some(Noticed::Unsure(_)) => vec![Arc::clone(trial)],
+                Some(Noticed::Not { .. }) => Vec::new(),
+                _ => parts_in(trial, found),
+            }
+        };
+        let is_unsure = |trial: &Arc<Trial>| matches!(found.get(&address(trial)), Some(Noticed::Unsure(_))) && !self.is_worse(trial);
+        trials.iter().flat_map(of).filter(is_unsure).collect()
+    }
+
+    fn load(&self, command: &Command, trials: Trials, found: &mut Found, swept: &Swept) -> Result<()> {
+        if trials.is_empty() {
+            return Ok(());
+        }
+        log(format!("making sure of {} of them, with test files that load again", trials.len()));
+        let known = trials.iter().map(|trial| found[&address(trial)].clone()).collect();
+        let loaded = self.first()?.load(command, trials, known, swept, &self.sweeping(command))?;
+        found.extend(trials.iter().map(address).zip(loaded));
+        Ok(())
+    }
+
+    fn sweeping(&self, command: &Command) -> RunOptions {
+        let timeout = self.options.budget.map(|budget| (budget - self.elapsed()).max(1.0));
+        let bails = (command.words)(Path::new("")).iter().any(|word| word.starts_with("--bail"));
+        RunOptions { timeout, every_failure: !bails, ..RunOptions::default() }
+    }
+
+    fn with_each(&self, command: &Command, trials: Trials, scope: &Scope) -> Result<()> {
         let runs = trials.iter().map(|trial| trial.runs()).sum();
         let (benches, before) = self.run_before(command, runs)?;
         let first = longest(&before);
@@ -194,7 +395,7 @@ impl Attempts {
                 .iter()
                 .flat_map(|trial| if trial.verdict() == Verdict::Skipped { trial.variants.clone() } else { vec![Arc::clone(trial)] })
                 .collect();
-            self.pool.judge_each(&joining, &to_judge, &judge, &|trial| trial.variants.clone())
+            self.pool.judge_each(&joining, &to_judge, &judge, &|trial| trial.variants.clone(), &|_| true)
         })?;
         self.pool.log_broken();
         Ok(())
@@ -266,8 +467,14 @@ impl Attempts {
         if first + about <= budget {
             return Ok(took);
         }
+        Err(self.too_long(pace.trials, scope, about))
+    }
+
+    fn too_long(&self, trials: Trials, scope: &Scope, about: f64) -> Error {
+        let budget = self.options.budget.unwrap_or(f64::MAX);
+        let runs: usize = trials.iter().map(|trial| trial.runs()).sum();
         // Leaves room for runs that take longer than the first one.
-        let most = (0.8 * budget * pace.runs as f64 / about).floor() - 1.0;
+        let most = (0.8 * budget * runs as f64 / about).floor() - 1.0;
         let advice = match split(scope.to_try, |trial| trial.runs(), scope.batch, most) {
             Some(batches) => {
                 let named: Vec<String> = batches.iter().map(|name| format!("--batch {name}")).collect();
@@ -275,8 +482,8 @@ impl Attempts {
             }
             None => "name a command that runs only the tests for these lines, or raise it".to_owned(),
         };
-        let (tried, about) = (count(pace.trials), seconds(about));
-        Err(Error::exit(format!("{tried}, about {about}, over the budget of {}s; {advice}", budget / 1000.0)))
+        let (tried, about) = (count(trials), seconds(about));
+        Error::exit(format!("{tried}, about {about}, over the budget of {}s; {advice}", budget / 1000.0))
     }
 
     fn is_worth_another(&self, pace: &Pace, took: f64) -> bool {
@@ -284,13 +491,109 @@ impl Attempts {
         self.options.jobs.is_none() && pace.is_kept && pace.at_a_time > 1 && are_few && self.estimate(pace, took) > WORTH_ANOTHER
     }
 
-    /// Try them with `tests`, and then what those do not notice with every other test that imports the
-    /// file and runs the line.
+    /// Try them with `tests`, and what those do not notice with the other tests that use the code.
     pub fn with_tests(&self, tests: &[String], trials: Trials, scope: &Scope) -> Result<()> {
         self.begin(trials, scope)?;
+        if self.with_using(tests, trials, scope)? {
+            return Ok(());
+        }
         if !tests.is_empty() {
             self.with(&self.vitest(Some(tests.to_vec())), trials, scope)?;
         }
+        self.with_importing(tests, trials)
+    }
+
+    /// Try them with `tests` and the others that use the code, going by the names in the modules. Returns
+    /// whether that can be told, and the tests can try one change after another at once.
+    fn with_using(&self, tests: &[String], trials: Trials, scope: &Scope) -> Result<bool> {
+        let each = each_part(trials);
+        if each.is_empty() || !self.can_sweep() || !each.iter().all(|trial| is_parsed(&trial.line.file)) {
+            return Ok(false);
+        }
+        let Some(using) = self.using(tests, &each)? else { return Ok(false) };
+        if tests.is_empty() && using.near.is_empty() {
+            return Ok(false);
+        }
+        // With a budget, what the changed tests say is there before the others can take too long.
+        let is_at_once = tests.is_empty() || (tests.len() + using.near.len() <= AT_ONCE && self.options.budget.is_none());
+        let (first, others) = if is_at_once { ([tests, &using.near].concat(), using.near.len()) } else { (tests.to_vec(), 0) };
+        let more = if tests.is_empty() || others == 0 { String::new() } else { format!(", {others} of them for using the code") };
+        log(format!("trying {} with {} test file(s){more}", count(trials), first.len()));
+        let command = self.vitest(Some(first));
+        let Ran::Done((swept, mut found)) = self.sweep(&command, &each)? else { return Ok(false) };
+        // One that changed has to pass.
+        if swept.ran == 0 || swept.failing.iter().any(|name| tests.contains(name)) {
+            return Ok(false);
+        }
+        let is_all = is_at_once && using.far.is_empty();
+        self.log_failing(&swept);
+        if let Some(about) = self.with_found(&command, trials, &mut found, &swept, is_all)? {
+            return Err(self.too_long(trials, scope, about));
+        }
+        let mut far = using.far;
+        if !is_at_once {
+            let open = open_after(tests, trials, &found);
+            if !open.is_empty()
+                && let Some(using) = self.using(tests, &open)?
+                && !using.near.is_empty()
+            {
+                log(format!("trying {} of them again with the {} test file(s) that use them", open.len(), using.near.len()));
+                let command = self.vitest(Some(using.near));
+                let is_over = match self.sweep(&command, &open)? {
+                    Ran::Done((swept, second)) => {
+                        self.log_failing(&swept);
+                        // What passed with the first tests by itself is not to be tried with them again.
+                        let passed = open.iter().filter(|trial| trial.verdict() == Verdict::Survived).map(address);
+                        let first: Found =
+                            found.into_iter().chain(passed.map(|trial| (trial, Noticed::Not { is_reached: true }))).collect();
+                        let mut found: Found =
+                            second.into_iter().map(|(trial, noticed)| (trial, together(first.get(&trial), noticed))).collect();
+                        let is_all = using.far.is_empty();
+                        let is_over = self.with_found(&command, trials, &mut found, &swept, is_all)?.is_some();
+                        if is_over {
+                            let unsure = found.values_mut().filter(|noticed| matches!(noticed, Noticed::Unsure(_) | Noticed::Alone(_)));
+                            unsure.for_each(|noticed| *noticed = Noticed::Not { is_reached: true });
+                            self.with_found(&command, trials, &mut found, &swept, is_all)?;
+                        }
+                        is_over
+                    }
+                    Ran::TimedOut => true,
+                    Ran::Impossible => return Ok(false),
+                };
+                if is_over {
+                    let budget = self.options.budget.unwrap_or_default() / 1000.0;
+                    log(format!("not tried with the other tests that use them, over the budget of {budget}s"));
+                    return Ok(true);
+                }
+                far = using.far;
+            }
+        }
+        if !far.is_empty() && each.iter().any(|trial| trial.verdict() == Verdict::Survived) {
+            log(format!("not tried with {} test file(s) that use them only through several modules; --far tries those too", far.len()));
+        }
+        Ok(true)
+    }
+
+    fn log_failing(&self, swept: &Swept) {
+        if !swept.failing.is_empty() {
+            log(format!("left out, failing without a change: {}", swept.failing.join(", ")));
+        }
+    }
+
+    /// The test files other than `tests` that use the code of any of the trials. None when that cannot be
+    /// told.
+    fn using(&self, tests: &[String], trials: Trials) -> Result<Option<Using>> {
+        let Some(using) = self.first()?.using(&self.vitest(None), trials)? else { return Ok(None) };
+        let others: Vec<(String, usize)> = using.into_iter().filter(|(name, _)| !tests.contains(name) && !is_e2e(name)).collect();
+        // Without others, the nearest ones have to do.
+        let nearest = others.iter().map(|(_, away)| *away).min().filter(|_| tests.is_empty()).unwrap_or(0);
+        let (near, far): (Vec<_>, Vec<_>) = others.into_iter().partition(|(_, away)| self.options.far || *away <= nearest.max(NEAR));
+        let names = |some: Vec<(String, usize)>| some.into_iter().map(|(name, _)| name).collect();
+        Ok(Some(Using { near: names(near), far: names(far) }))
+    }
+
+    /// Try what is open after `tests` with every other test that imports the file and runs the line.
+    fn with_importing(&self, tests: &[String], trials: Trials) -> Result<()> {
         let each: Vec<Arc<Trial>> = trials.iter().flat_map(|trial| [trial].into_iter().chain(&trial.variants)).cloned().collect();
         let open: Vec<&Arc<Trial>> = each.iter().filter(|trial| is_open(trial, tests)).collect();
         let files = distinct(open.iter().map(|trial| &trial.line.file).filter(|name| is_parsed(name)));
@@ -359,17 +662,23 @@ impl Attempts {
         let to_judge: Vec<_> =
             trials.iter().flat_map(|trial| if is_open(trial, tests) { vec![Arc::clone(trial)] } else { parts(trial) }).collect();
         let joining: Vec<Joining> = benches.into_iter().map(|bench| Task::ready(Some(bench))).collect();
-        self.pool.judge_each(&joining, &to_judge, &judge, &|trial| {
-            untried.lock().unwrap().extend(trial.variants.iter().map(address));
-            trial.variants.clone()
-        })
+        self.pool.judge_each(
+            &joining,
+            &to_judge,
+            &judge,
+            &|trial| {
+                untried.lock().unwrap().extend(trial.variants.iter().map(address));
+                trial.variants.clone()
+            },
+            &|_| true,
+        )
     }
 
     /// The test files that import any of the files, or None when this Vitest cannot tell.
     fn importing(&self, files: &[String]) -> Result<Option<Vec<String>>> {
         let benches = self.open(self.jobs())?;
         let parts: Vec<_> = benches.iter().enumerate().collect();
-        let found = at_once(&parts, |(index, bench)| bench.related(&self.vitest(None), files, (*index, benches.len()), &self.share()))?;
+        let found = at_once(&parts, |(index, bench)| bench.related(&self.vitest(None), files, (*index, benches.len())))?;
         let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() else {
             return related_tests(&self.shared.runner, &benches[0].copy, &benches[0].cwd, files);
         };
@@ -424,8 +733,7 @@ impl Attempts {
     }
 
     fn open(&self, jobs: usize) -> Result<Vec<Arc<Bench>>> {
-        let benches: Vec<_> = self.benches.lock().unwrap().iter().take(jobs).cloned().collect();
-        let opened: Vec<_> = benches.iter().map(Task::wait).collect();
+        let opened: Vec<_> = self.ask_for(jobs).iter().map(Task::wait).collect();
         opened.into_iter().collect()
     }
 
@@ -437,6 +745,57 @@ impl Attempts {
         let bench = bench.wait()?;
         let before = bench.before(command, &self.share(), false)?;
         Ok((before.run.status == Some(0)).then_some(bench))
+    }
+}
+
+/// What tests said of each trial, by its address.
+type Found = HashMap<usize, Noticed>;
+
+/// Whether a line, or a change without one, is itself to be tried, and not only the parts of it.
+fn is_whole(trial: &Arc<Trial>, found: &Found) -> bool {
+    trial.verdict() != Verdict::Skipped && found.contains_key(&address(trial))
+}
+
+fn parts_in(trial: &Arc<Trial>, found: &Found) -> Vec<Arc<Trial>> {
+    trial.variants.iter().filter(|part| found.contains_key(&address(part))).cloned().collect()
+}
+
+/// The test files that use the code of some trials.
+struct Using {
+    near: Vec<String>,
+    /// Those that use it only through several modules.
+    far: Vec<String>,
+}
+
+/// What is to be tried with other tests than `tests`, which said this.
+fn open_after(tests: &[String], trials: Trials, found: &Found) -> Vec<Arc<Trial>> {
+    // The parts of a line that no test had noticed before are open too.
+    let parts = trials.iter().flat_map(|trial| trial.variants.iter().filter(|part| is_open(trial, tests) || is_open(part, tests)));
+    let open = trials.iter().filter(|trial| is_open(trial, tests)).chain(parts);
+    open.filter(|trial| !matches!(found.get(&address(trial)), Some(Noticed::By(_) | Noticed::Late))).cloned().collect()
+}
+
+fn each_part(trials: Trials) -> Vec<Arc<Trial>> {
+    trials
+        .iter()
+        .flat_map(|trial| [trial].into_iter().chain(&trial.variants))
+        .filter(|trial| trial.verdict() != Verdict::Skipped)
+        .cloned()
+        .collect()
+}
+
+/// What two sets of tests say of the same trial.
+fn together(one: Option<&Noticed>, other: Noticed) -> Noticed {
+    match (one, other) {
+        (None, other) | (_, other @ (Noticed::By(_) | Noticed::Late)) => other,
+        (Some(one @ (Noticed::By(_) | Noticed::Late)), _) => one.clone(),
+        (Some(Noticed::Unsure(tests)), Noticed::Unsure(others)) => Noticed::Unsure([tests.as_slice(), &others].concat()),
+        (Some(Noticed::Unsure(tests) | Noticed::Alone(tests)), Noticed::Unsure(others) | Noticed::Alone(others)) => {
+            Noticed::Alone([tests.as_slice(), &others].concat())
+        }
+        (Some(one @ (Noticed::Unsure(_) | Noticed::Alone(_))), _) => one.clone(),
+        (_, other @ (Noticed::Unsure(_) | Noticed::Alone(_))) => other,
+        (Some(Noticed::Not { is_reached: one }), Noticed::Not { is_reached: other }) => Noticed::Not { is_reached: *one || other },
     }
 }
 

@@ -32,7 +32,7 @@ describe.concurrent("karaburi lines without a command", () => {
       "src/half.ts:4": "skipped",
       "src/half.ts:5": "survived",
     });
-    expect(changes(stdout)).toMatchObject({ "2: < -> <=": "survived", "2: n < 0 -> true": "killed", "2: n < 0 -> false": "killed", "2: -half(-n) -> half(-n)": "killed" });
+    expect(changes(stdout)).toMatchObject({ "2: < -> <=": "survived", "2: < -> !=": "killed", "2: n < 0 -> false": "killed", "2: -half(-n) -> half(-n)": "killed" });
     const { lines } = JSON.parse(stdout) as { lines: { line: number; uncovered?: true; failed?: { file: string }[] }[] };
     expect(lines.find(({ line }) => line === 2)!.failed).toMatchObject([{ file: "src/old.test.ts" }]);
     expect(lines.filter(({ uncovered }) => uncovered).map(({ line }) => line)).toEqual([]);
@@ -71,9 +71,9 @@ describe.concurrent("karaburi lines without a command", () => {
     using repo = new Repo({ ...files, "src/old.test.ts": files["src/old.test.ts"].replace("  expect", "  await new Promise((resolve) => setTimeout(resolve, 3000));\n  expect").replace("() =>", "async () =>") });
     const more = Array.from({ length: 15 }, (_, index) => `export const unused${index} = ${index};\n`).join("");
     repo.commit({ "src/half.ts": HALF + more, "src/half.test.ts": testOf("expect(half(4)).toBe(2);") });
-    const { stdout, stderr } = await repo.run(["lines", "--whole-lines", "--json", "--budget", "20", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["lines", "--whole-lines", "--json", "--budget", "8", "HEAD"]);
     expect(verdicts(stdout)).toMatchObject({ "src/half.ts:2": "survived", "src/half.ts:3": "killed" });
-    expect(stderr).toMatch(/not tried with every test that imports src\/half\.ts, .*over the budget of 20s/);
+    expect(stderr).toContain("not tried with the other tests that use them, over the budget of 8s");
   });
 });
 
@@ -141,7 +141,9 @@ test("writes", async () => {
 
   // The first two runs are without a change.
   test.for([["from the start", 0, 100], ["later", 2, 300]] as const)("does not take that for noticing a change, %s", async ([, after, ms], { expect }) => {
-    using repo = new Repo({ ...files, "src/holds.test.ts": holds(after, ms) });
+    // With a runner of their own, the tests cannot try one change after another at once.
+    const own = { "vitest.config.ts": 'export default { test: { runner: "./runner.ts" } };\n', "runner.ts": 'export { TestRunner as default } from "vitest";\n' };
+    using repo = new Repo({ ...files, ...own, "src/holds.test.ts": holds(after, ms) });
     const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "--jobs", "2", "src/a.ts:1-7", "--", "vitest", "run"]);
     const unused = Object.fromEntries([2, 3, 4, 5, 6, 7].map((line) => [`src/a.ts:${line}`, "survived"]));
     expect(verdicts(stdout)).toEqual({ "src/a.ts:1": "killed", ...unused });

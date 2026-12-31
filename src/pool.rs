@@ -7,12 +7,15 @@ use crate::bench::{Bench, Judged, Shared, noticed_by};
 use crate::errors::{Result, log};
 use crate::queue::Queue;
 use crate::task::{Task, at_once, join_all};
+use crate::text::group_by;
 use crate::trials::{Trial, Verdict, address};
 use crate::types::Types;
 
 pub type Trials<'a> = &'a [Arc<Trial>];
 type Judge<'a> = dyn Fn(&Bench, &Arc<Trial>) -> Result<Judged> + Sync + 'a;
 type Next<'a> = dyn Fn(&Arc<Trial>) -> Vec<Arc<Trial>> + Sync + 'a;
+/// Whether a trial takes a run of its own, for which those that take none need not wait.
+type Runs<'a> = dyn Fn(&Arc<Trial>) -> bool + Sync + 'a;
 type JudgeAgain<'a> = dyn Fn(&[Joining], Vec<Arc<Trial>>) -> Result<()> + 'a;
 /// A bench that joins the others when it is ready, or not at all.
 pub type Joining = Task<Option<Arc<Bench>>>;
@@ -51,11 +54,44 @@ impl Pool {
         }
     }
 
+    /// Check many trials for types at once where that is possible, which takes little longer than one.
+    pub fn check_at_once(&self, trials: Trials) -> Result<()> {
+        let Some(types) = self.types.get() else { return Ok(()) };
+        let open: Vec<Arc<Trial>> = {
+            let known = self.worse.lock().unwrap();
+            trials.iter().filter(|trial| !known.contains_key(&address(trial))).cloned().collect()
+        };
+        for (file, trials) in group_by(open, |trial| trial.line.file.clone()) {
+            let own: Vec<String> = trials.iter().map(|trial| trial.mutated()).collect();
+            let alike: Vec<(usize, String)> =
+                trials.iter().enumerate().filter_map(|(index, trial)| Some((index, trial.mutated_alike()?))).collect();
+            let texts: Vec<&str> = own.iter().chain(alike.iter().map(|(_, text)| text)).map(String::as_str).collect();
+            let mut found = types.worse_among(&file, &texts)?;
+            let others = found.split_off(own.len());
+            for ((index, _), other) in alike.iter().zip(others) {
+                // Both ways to write it have to be wrong.
+                found[*index] = match (found[*index], other) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+            }
+            let known = trials.iter().zip(found).filter_map(|(trial, is_worse)| Some((address(trial), is_worse?)));
+            self.worse.lock().unwrap().extend(known);
+        }
+        Ok(())
+    }
+
+    /// Whether the type check is known to find something wrong with it.
+    pub fn is_known_worse(&self, trial: &Arc<Trial>) -> bool {
+        self.worse.lock().unwrap().get(&address(trial)) == Some(&true)
+    }
+
     /// Judge the trials, and then the parts of each that a test needs: a line reported as a whole
     /// needs a test before its parts are worth trying. Each bench joins when it is ready.
-    pub fn judge_each(&self, joining: &[Joining], trials: Trials, judge: &Judge, parts_of: &Next) -> Result<()> {
+    pub fn judge_each(&self, joining: &[Joining], trials: Trials, judge: &Judge, parts_of: &Next, runs: &Runs) -> Result<()> {
         self.shared.known.lock().unwrap().among_others.clear();
-        self.run(joining, trials, judge, &|trial| parts_or_skip(trial, parts_of))?;
+        self.run(joining, trials, judge, &|trial| parts_or_skip(trial, parts_of), runs)?;
         let own: HashSet<usize> = trials.iter().map(address).collect();
         let judge_again = |joining: &[Joining], doubtful: Vec<Arc<Trial>>| self.judge_again(joining, doubtful, &own, judge);
         self.confirm(joining, &judge_again)?;
@@ -99,21 +135,23 @@ impl Pool {
     fn judge_again(&self, joining: &[Joining], doubtful: Vec<Arc<Trial>>, lines: &HashSet<usize>, judge: &Judge) -> Result<()> {
         let none = |_: &Arc<Trial>| Vec::new();
         let (lines, parts): (Vec<_>, Vec<_>) = doubtful.into_iter().partition(|trial| lines.contains(&address(trial)));
-        self.run(joining, &lines, judge, &|trial| parts_or_skip(trial, &none))?;
+        self.run(joining, &lines, judge, &|trial| parts_or_skip(trial, &none), &|_| true)?;
         let parts: Vec<_> = parts.into_iter().filter(|trial| trial.verdict() != Verdict::Skipped).collect();
-        self.run(joining, &parts, judge, &none)
+        self.run(joining, &parts, judge, &none, &|_| true)
     }
 
     /// Judge the trials, each on the next bench that is free, and what `next` gives for each after it.
-    fn run(&self, joining: &[Joining], trials: Trials, judge: &Judge, next: &Next) -> Result<()> {
+    fn run(&self, joining: &[Joining], trials: Trials, judge: &Judge, next: &Next, runs: &Runs) -> Result<()> {
         if trials.is_empty() {
             return Ok(());
         }
-        let queue = &Queue::new(trials.iter().cloned());
+        let (later, first): (Vec<_>, Vec<_>) = trials.iter().cloned().partition(runs);
+        let queue = &Queue::with_later(first, later);
         let (sender, checks) = channel::<(Arc<Trial>, Judged)>();
         let settle = move |trial: &Arc<Trial>, judged: Judged| -> Result<()> {
             self.settle(trial, judged)?;
-            queue.done(next(trial));
+            let (later, more): (Vec<_>, Vec<_>) = next(trial).into_iter().partition(runs);
+            queue.done_with_later(more, later);
             Ok(())
         };
         let is_wanted = move |index: usize| index == 0 || self.shared.jobs() > 1;

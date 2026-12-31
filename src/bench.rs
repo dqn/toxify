@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -14,12 +15,16 @@ use crate::child::{Answer, Limits, Runner};
 use crate::copy::{Copy, temporary_in};
 use crate::describe::{short, summary};
 use crate::errors::{Result, log};
-use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, vitest_arguments};
+use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
 use crate::probe::{Probe, probed};
-use crate::text::{distinct, group_by, pattern};
+use crate::sweep::{self, Notes, Pair, Plan, Swept};
+use crate::switched::switched;
+use crate::syntax::is_parsed;
+use crate::text::{distinct, group_by};
 use crate::trials::{Line, Trial, Verdict, address};
-use crate::vitest::{Failure, read_run, reporting_to, run_vitest};
+use crate::uses::Uses;
+use crate::vitest::{Failure, WORKERS, ran_out_of_time, read_run, reporting_to, run_vitest};
 
 type Words = dyn Fn(&Path) -> Vec<String> + Send + Sync;
 
@@ -190,13 +195,8 @@ pub fn noticed_by(trial: &Trial) -> BTreeSet<String> {
 /// in a new one. That saves about half a second a run.
 const WORTH_KEEPING: f64 = 3000.0;
 
-pattern! {
-    TIMED_OUT = r"timed out in \d+ms";
-}
-
-fn ran_out_of_time(failed: &[Failure]) -> bool {
-    !failed.is_empty() && failed.iter().all(|failure| TIMED_OUT.is_match(&failure.message))
-}
+/// How many times to start over without the changes with which a test does not end.
+const MOST_LATE: usize = 5;
 
 fn ms_since(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
@@ -257,6 +257,49 @@ struct Probing<'a> {
     probe: Option<Probe>,
 }
 
+/// The files that have the code of every trial in them, with the place of each trial.
+struct Switching {
+    places: Vec<Option<usize>>,
+    files: Vec<SwitchedFile>,
+}
+
+struct SwitchedFile {
+    file: String,
+    /// What it is otherwise.
+    text: String,
+    places: Vec<usize>,
+}
+
+/// What test files load with that `swept` is not sure of.
+struct Loading<'a> {
+    plan: Plan,
+    /// The place of each trial.
+    places: &'a [Option<usize>],
+    command: &'a Command,
+    swept: &'a Swept,
+    options: &'a RunOptions,
+}
+
+/// The changes and test files to load with them. Those files come first whose tests reach the most.
+fn pairs_of(found: &[sweep::Noticed], reached: &HashMap<String, usize>) -> Vec<Pair> {
+    let mut pairs: Vec<(usize, Pair)> = Vec::new();
+    for (index, noticed) in found.iter().enumerate() {
+        let sweep::Noticed::Unsure(tests) = noticed else { continue };
+        let mut tests = tests.clone();
+        tests.sort_by_key(|name| Reverse(reached.get(name).copied().unwrap_or(0)));
+        pairs.extend(tests.into_iter().enumerate().map(|(rank, name)| (rank, (index + 1, name))));
+    }
+    pairs.sort_by_key(|(rank, _)| *rank);
+    pairs.into_iter().map(|(_, pair)| pair).collect()
+}
+
+/// What the modules of the copy use of each other.
+struct Modules {
+    uses: Uses,
+    /// The file of each module, given with a file that asks for it, where that is one of the repository.
+    resolved: HashMap<(String, String), Option<String>>,
+}
+
 /// A copy to try things in, one at a time.
 pub struct Bench {
     pub copy: Arc<Copy>,
@@ -264,6 +307,7 @@ pub struct Bench {
     shared: Arc<Shared>,
     env: Vec<(String, String)>,
     state: Mutex<State>,
+    modules: Mutex<Option<Modules>>,
 }
 
 impl Bench {
@@ -276,7 +320,7 @@ impl Bench {
         let bin = find_up(&cwd, "node_modules/.bin");
         let env = bin.map(|bin| ("PATH".to_owned(), format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default())));
         let env = env.into_iter().chain([temporary_in(&copy.dir)]).collect();
-        Ok(Self { copy, cwd, shared, env, state: Mutex::default() })
+        Ok(Self { copy, cwd, shared, env, state: Mutex::default(), modules: Mutex::default() })
     }
 
     pub fn close(&self) {
@@ -286,8 +330,8 @@ impl Bench {
     }
 
     /// Start the Vitest that stays, if the command can run in one, before there is something to run.
-    pub fn prepare(&self, command: &Command, options: &RunOptions) -> Result<()> {
-        self.open(&mut self.state.lock().unwrap(), command, options).map(drop)
+    pub fn prepare(&self, command: &Command) -> Result<()> {
+        self.open(&mut self.state.lock().unwrap(), command).map(drop)
     }
 
     /// Run the command without a change, and tell how long that takes. Unless it is alone, it does not
@@ -344,9 +388,65 @@ impl Bench {
     }
 
     /// The test files of a part that import any of the files, or None when this Vitest cannot tell.
-    pub fn related(&self, command: &Command, files: &[String], part: (usize, usize), options: &RunOptions) -> Result<Option<Vec<String>>> {
+    pub fn related(&self, command: &Command, files: &[String], part: (usize, usize)) -> Result<Option<Vec<String>>> {
         let mut state = self.state.lock().unwrap();
-        self.open(&mut state, command, options)?.map_or(Ok(None), |vitest| vitest.related(files, part))
+        self.open(&mut state, command)?.map_or(Ok(None), |vitest| vitest.related(files, part))
+    }
+
+    /// Read the modules of the copy, before it is known what of them changes.
+    pub fn read_modules(&self) -> Result<()> {
+        self.modules_in(&mut self.modules.lock().unwrap()).map(drop)
+    }
+
+    fn modules_in<'m>(&self, modules: &'m mut Option<Modules>) -> Result<&'m mut Modules> {
+        Ok(match modules {
+            Some(modules) => modules,
+            None => {
+                let tracked = self.copy.git.names(&["ls-files", "-z"])?;
+                let uses = Uses::read(&self.copy.dir, &tracked.into_iter().filter(|name| is_parsed(name)).collect::<Vec<_>>());
+                modules.insert(Modules { uses, resolved: HashMap::new() })
+            }
+        })
+    }
+
+    /// The test files that use the code of any of the trials, going by the names in the modules, each with
+    /// how many modules it is away. None when that cannot be told.
+    pub fn using(&self, command: &Command, trials: &[Arc<Trial>]) -> Result<Option<BTreeMap<String, usize>>> {
+        let mut modules = self.modules.lock().unwrap();
+        let Modules { uses, resolved } = self.modules_in(&mut modules)?;
+        let mut state = self.state.lock().unwrap();
+        let Some(vitest) = self.open(&mut state, command)? else { return Ok(None) };
+        let root = &self.copy.dir;
+        loop {
+            // A module that a package has a name for is the same from everywhere in the package.
+            let wanted: Vec<_> = uses.to_resolve().into_iter().filter(|module| !resolved.contains_key(module)).collect();
+            let directories: HashSet<&Path> = wanted.iter().filter_map(|(_, from)| Path::new(from).parent()).collect();
+            let packages: HashMap<_, _> =
+                directories.into_iter().map(|directory| (directory, find_up(&root.join(directory), "package.json"))).collect();
+            let package_of = |from: &str| Path::new(from).parent().and_then(|directory| packages.get(directory).cloned().flatten());
+            let alike = group_by(wanted.iter().cloned(), |(name, from)| (name.clone(), package_of(from)));
+            if alike.is_empty() {
+                break;
+            }
+            let modules: Vec<_> = alike.values().map(|same| same[0].clone()).collect();
+            let Some(files) = vitest.resolve(&modules)? else { return Ok(None) };
+            for (same, file) in alike.into_values().zip(files) {
+                resolved.extend(same.into_iter().map(|module| (module, file.clone())));
+            }
+            // What Git ignores can use the code too, such as generated files.
+            uses.add(root, &distinct(resolved.values().flatten().filter(|file| is_parsed(file) && !uses.has(file))));
+        }
+        let resolved = resolved.iter().filter_map(|(module, file)| Some((module.clone(), file.clone()?))).collect();
+        let mut found: BTreeMap<String, usize> = BTreeMap::new();
+        for (file, trials) in group_by(trials, |trial| trial.line.file.clone()) {
+            let offsets: Vec<usize> = trials.iter().map(|trial| trial.at).collect();
+            let Some(files) = uses.of(&file, &offsets, &resolved) else { return Ok(None) };
+            for (name, away) in files {
+                found.entry(name).and_modify(|least| *least = away.min(*least)).or_insert(away);
+            }
+        }
+        let tests = vitest.tests_among(&found.keys().cloned().collect::<Vec<_>>())?;
+        Ok(tests.map(|tests| tests.into_iter().map(|name| (name.clone(), found[&name])).collect()))
     }
 
     /// Run the command without a change, apart from calls in the files of the trials that note which
@@ -403,6 +503,176 @@ impl Bench {
             *before = before.take().zip(tests.clone()).map(|(before, tests)| &before | &tests);
         }
         Ok(Ran::Done(Probed { reply, ms, reached }))
+    }
+
+    /// Run the command once, where each test tries the changes that it reaches one after another in the
+    /// worker that loaded it. It is impossible when the command cannot run in a Vitest that stays.
+    pub fn sweep(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Ran<Swept>> {
+        let mut state = self.state.lock().unwrap();
+        let plan = Plan::new(&self.copy.dir)?;
+        let switching = self.switch(&mut state, &plan, trials)?;
+        let mut swept = self.sweep_switched(&mut state, &plan, &switching, command, options)?;
+        self.switch_back(&mut state, &switching)?;
+        if let Ran::Done(swept) = &mut swept {
+            self.find_alike(&state, trials, &switching.places, swept)?;
+        }
+        Ok(swept)
+    }
+
+    /// Put the code of each trial beside that of its file.
+    fn switch(&self, state: &mut State, plan: &Plan, trials: &[Arc<Trial>]) -> Result<Switching> {
+        let mut switching = Switching { places: vec![None; trials.len()], files: Vec::new() };
+        let numbered: Vec<(usize, &Arc<Trial>)> = trials.iter().enumerate().collect();
+        for (file, trials) in group_by(numbered, |(_, trial)| trial.line.file.clone()) {
+            let text = self.copy.read(&file)?;
+            let edits: Vec<_> = trials.iter().map(|(_, trial)| &trial.edit).collect();
+            let ids: Vec<usize> = trials.iter().map(|(index, _)| index + 1).collect();
+            let first = switching.places.iter().flatten().max().copied().unwrap_or(0) + 1;
+            if let Some(found) = switched(&file, &text, &edits, &ids, first, plan.log()) {
+                trials.iter().zip(&found.places).for_each(|((index, _), place)| switching.places[*index] = *place);
+                self.write(state, &file, &found.text)?;
+                switching.files.push(SwitchedFile { file, text, places: found.places.into_iter().flatten().collect() });
+            }
+        }
+        Ok(switching)
+    }
+
+    fn switch_back(&self, state: &mut State, switching: &Switching) -> Result<()> {
+        switching.files.iter().try_for_each(|SwitchedFile { file, text, .. }| self.write(state, file, text))
+    }
+
+    fn sweep_switched(
+        &self,
+        state: &mut State,
+        plan: &Plan,
+        Switching { places, files }: &Switching,
+        command: &Command,
+        options: &RunOptions,
+    ) -> Result<Ran<Swept>> {
+        let root = &self.copy.dir;
+        let mut late: HashSet<usize> = HashSet::new();
+        loop {
+            let open: Vec<_> = places.iter().enumerate().map(|(index, place)| place.filter(|_| !late.contains(&(index + 1)))).collect();
+            plan.write(root, &open, options.every_failure, &[])?;
+            let ran = self.run_sweep(state, plan, 0, command, options)?;
+            let notes = Notes::read(root, &plan.read());
+            match ran {
+                Ran::Done(Sweep { tests, repeats }) => {
+                    let mut swept = notes.sum_up(&open, &tests, repeats);
+                    self.learn(files, &notes, &swept, repeats);
+                    late.iter().for_each(|id| swept.changes[id - 1] = sweep::Noticed::Late);
+                    return Ok(Ran::Done(swept));
+                }
+                Ran::Impossible if !notes.late.is_empty() && late.len() < MOST_LATE => late.extend(&notes.late),
+                Ran::Impossible => return Ok(Ran::Impossible),
+                Ran::TimedOut => return Ok(Ran::TimedOut),
+            }
+        }
+    }
+
+    /// Load the test files that `swept` is not sure of again with each trial on from the start, each in a
+    /// worker of its own. Returns what comes of each, where `found` is what is known.
+    pub fn load(
+        &self,
+        command: &Command,
+        trials: &[Arc<Trial>],
+        mut found: Vec<sweep::Noticed>,
+        swept: &Swept,
+        options: &RunOptions,
+    ) -> Result<Vec<sweep::Noticed>> {
+        let mut state = self.state.lock().unwrap();
+        let plan = Plan::new(&self.copy.dir)?;
+        let switching = self.switch(&mut state, &plan, trials)?;
+        let loading = Loading { plan, places: &switching.places, command, swept, options };
+        let unsure = found.clone();
+        while self.load_with(&mut state, &loading, *WORKERS, &mut found)? {}
+
+        // A test file can also fail for running beside itself, such as when it needs a port. So what
+        // failed has to fail again while nothing else runs.
+        let failed = |(before, now): (&sweep::Noticed, &sweep::Noticed)| match (before, now) {
+            (sweep::Noticed::Unsure(_), sweep::Noticed::By(failures)) => {
+                sweep::Noticed::Unsure(distinct(failures.iter().map(|failure| &failure.file)))
+            }
+            _ => sweep::Noticed::Not { is_reached: true },
+        };
+        let mut again: Vec<_> = unsure.iter().zip(&found).map(failed).collect();
+        let doubtful: Vec<usize> = (0..again.len()).filter(|index| matches!(again[*index], sweep::Noticed::Unsure(_))).collect();
+        self.load_with(&mut state, &loading, 1, &mut again)?;
+        for index in doubtful {
+            found[index] = match (&again[index], &unsure[index]) {
+                (sweep::Noticed::Unsure(_) | sweep::Noticed::Alone(_) | sweep::Noticed::Not { .. }, sweep::Noticed::Unsure(tests)) => {
+                    sweep::Noticed::Alone(tests.clone())
+                }
+                (sure, _) => sure.clone(),
+            };
+        }
+        self.switch_back(&mut state, &switching)?;
+        Ok(found)
+    }
+
+    /// Load the test files that `found` is not sure of, and note there what comes of it. Returns whether
+    /// to do so again, without a trial that a test does not end with.
+    fn load_with(&self, state: &mut State, loading: &Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<bool> {
+        let Loading { plan, places, command, swept, options } = loading;
+        let pairs = pairs_of(found, &swept.reached);
+        if pairs.is_empty() {
+            return Ok(false);
+        }
+        plan.write(&self.copy.dir, places, options.every_failure, &pairs)?;
+        let took = pairs.iter().map(|(_, name)| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
+        let command = Command { tests: Some(pairs.into_iter().map(|(_, name)| name).collect()), ..(*command).clone() };
+        let options = RunOptions { workers: Some(workers), ..(*options).clone() };
+        let ran = self.run_sweep(state, plan, (took * 10.0) as usize + 15_000, &command, &options)?;
+        let loaded = Notes::read(&self.copy.dir, &plan.read());
+        loaded.add_loaded(found, places, matches!(ran, Ran::Done(_)));
+        Ok(matches!(ran, Ran::Impossible) && !loaded.late.is_empty())
+    }
+
+    /// Note what the run of the tests without a change tells for later ones.
+    fn learn(&self, files: &[SwitchedFile], notes: &Notes, swept: &Swept, repeats: bool) {
+        let mut known = self.shared.known.lock().unwrap();
+        known.passing.extend(swept.took.keys().filter(|name| !swept.failing.contains(name)).cloned());
+        if repeats {
+            let seen = files.iter().filter(|file| file.places.iter().any(|place| notes.reaches(*place)));
+            known.sure.extend(seen.map(|file| file.file.clone()));
+        }
+    }
+
+    /// No test can tell a change that leaves the code as it is, such as one to a type.
+    fn find_alike(&self, state: &State, trials: &[Arc<Trial>], places: &[Option<usize>], swept: &mut Swept) -> Result<()> {
+        let Some((_, vitest)) = &state.kept else { return Ok(()) };
+        let without_place: Vec<(usize, &Arc<Trial>)> = trials.iter().enumerate().filter(|(index, _)| places[*index].is_none()).collect();
+        for (file, trials) in group_by(without_place, |(_, trial)| trial.line.file.clone()) {
+            let texts: Vec<String> = trials.iter().map(|(_, trial)| trial.mutated()).collect();
+            let alike = vitest.alike(&file, trials[0].1.original(), &texts)?;
+            for ((index, _), is_alike) in trials.iter().zip(alike) {
+                if is_alike && matches!(swept.changes[*index], sweep::Noticed::Alone(_)) {
+                    swept.changes[*index] = sweep::Noticed::Not { is_reached: true };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `patience` is how long a test file may take with a change on, in milliseconds, or 0 to go by what
+    /// it took.
+    fn run_sweep(&self, state: &mut State, plan: &Plan, patience: usize, command: &Command, options: &RunOptions) -> Result<Ran<Sweep>> {
+        if self.open(state, command)?.is_none() {
+            return Ok(Ran::Impossible);
+        }
+        let changed: Vec<String> = state.written.drain(..).collect();
+        let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
+        let limits = Limits { time: options.timeout.map(duration), cpu: None };
+        let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, (options.workers.unwrap_or(*WORKERS), patience), limits)?;
+        self.restore(state)?;
+        Ok(match answer {
+            Answer::Reply(Some(sweep)) => Ran::Done(sweep),
+            Answer::Reply(None) => Ran::Impossible,
+            stopped => {
+                state.kept = None;
+                if matches!(stopped, Answer::Timeout) { Ran::TimedOut } else { Ran::Impossible }
+            }
+        })
     }
 
     /// What the tests say of the trial.
@@ -552,9 +822,9 @@ impl Bench {
     }
 
     /// None when the command cannot run in a Vitest that stays.
-    fn open<'s>(&self, state: &'s mut State, command: &Command, options: &RunOptions) -> Result<Option<&'s KeptVitest>> {
+    fn open<'s>(&self, state: &'s mut State, command: &Command) -> Result<Option<&'s KeptVitest>> {
         let keeps = self.shared.keeps.load(Ordering::SeqCst) && !state.is_closed;
-        let Some(args) = keeps.then(|| vitest_arguments(&self.words(command, options.workers))).flatten() else { return Ok(None) };
+        let Some(args) = keeps.then(|| vitest_arguments(&(command.words)(&self.copy.dir))).flatten() else { return Ok(None) };
         if state.kept.as_ref().is_some_and(|(own, _)| *own != args) {
             state.close_kept();
         }
@@ -597,11 +867,13 @@ impl Bench {
     }
 
     fn run_kept(&self, state: &mut State, command: &Command, options: &RunOptions) -> Result<Ran<Report>> {
-        if self.open(state, command, options)?.is_none() {
+        if self.open(state, command)?.is_none() {
             return Ok(Ran::Impossible);
         }
         let changed = state.written.drain(..).collect();
-        let request = RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure, ..RunRequest::default() };
+        let workers = self.workers_for(command, options.workers);
+        let request =
+            RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure, workers, ..RunRequest::default() };
         let limits = Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration) };
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let started = Instant::now();
@@ -633,18 +905,18 @@ impl Bench {
         options.cost.map(|cost| 3000.0 + 3.0 * cost * options.workers.unwrap_or(usize::MAX).min(files) as f64)
     }
 
-    /// The words of the command, with a share of the workers for Vitest.
-    fn words(&self, command: &Command, workers: Option<usize>) -> Vec<String> {
-        let mut words = (command.words)(&self.copy.dir);
+    /// The share of the workers for a command that is Vitest, unless it says itself how many it takes.
+    fn workers_for(&self, command: &Command, workers: Option<usize>) -> Option<usize> {
+        let words = (command.words)(&self.copy.dir);
         let is_shared = reporting_to("", &words).is_some() && !words.iter().any(|word| word.starts_with("--maxWorkers"));
-        words.extend(workers.filter(|_| is_shared).map(|workers| format!("--maxWorkers={workers}")));
-        words
+        workers.filter(|_| is_shared)
     }
 
     fn run(&self, state: &mut State, command: &Command, options: &RunOptions) -> Result<Run> {
         let report = self.copy.dir.join(".git/karaburi-report.json");
         let _ = fs::remove_file(&report);
-        let mut words = self.words(command, options.workers);
+        let mut words = (command.words)(&self.copy.dir);
+        words.extend(self.workers_for(command, options.workers).map(|workers| format!("--maxWorkers={workers}")));
         words.extend(command.tests.iter().flatten().map(|name| text(&self.copy.dir.join(name))));
         let reporting = reporting_to(&text(&report), &words);
         let is_reporting = reporting.is_some();

@@ -92,11 +92,15 @@ karaburi lines --source .github HEAD -- node --test scripts/workflow.test.js
 karaburi lines src/add.ts:2,10-20    # these lines, changed or not
 ```
 
-Without a command, it first runs the tests the change adds or edits. What those do not notice, it
-tries again with the other tests that import the file, itself or through other files, and run that
-line. If there is none, the result says `(no test runs it)`. Tests that fail without a change are left
-out, and so are tests in an `e2e` directory, which can act on real services. When many tests import
-the file this takes minutes, so give it a `--budget`, or name a command.
+Without a command, it runs the tests the change adds or edits, and those that use the changed code
+themselves or through one other module, going by the names each module imports. When those are many,
+the others only try what the tests of the change do not notice. Tests that use the code through more
+modules seldom notice what nearer ones do not, so they are left out, and the output says how many there
+are: `--far` tries what survives with them too. If no test runs a line, the result says `(no test runs
+it)`. Tests that fail without a change are left out, and so are tests in an `e2e` directory, which can
+act on real services. Where it cannot tell what uses the code, or the tests cannot try one change after
+another (see below), it takes the tests that import the file instead, itself or through other files, and
+run the line. That can take minutes, so give it a `--budget`, or name a command.
 
 Unlike `karaburi`, it is for use while you work: without a commit or a range, it also tries what you
 have not committed, staged or not. `--since <commit>` takes the merge base with that commit instead
@@ -112,7 +116,7 @@ of the default branch. Given lines are those of the file as it is in your checko
      with `1e15` replaced by `1000000000000001` [f4e4157e]
 
 3 added line(s) tried: 2 needed, 1 not needed for the command to pass
-13 change(s) inside a line: 9 noticed, 4 not noticed
+12 change(s) inside a line: 8 noticed, 4 not noticed
 ```
 
 Here the tests never call `add` with `strict` off, nothing checks line 5, and no test is at either
@@ -131,22 +135,31 @@ These are the changes in JavaScript and TypeScript, one at a time:
 
 | Code | Changed to |
 | --- | --- |
-| `===`, `!==`, `==`, `!=`, `&&`, `\|\|`, `+`, `-`, `*`, `/`, `%`, `**`, `+=`, `-=`, `*=`, `/=`, `++`, `--` | its opposite, or a like operator |
-| `<`, `<=`, `>`, `>=` | the same with, or without, the boundary |
-| a comparison, other than what a loop waits for or a part of `&&`, `\|\|`, `??` | `true`, and `false` |
-| `&&=`, `\|\|=`, `??=` | `=` |
-| `a && b`, `a \|\| b`, `a ?? b` | `a`, and `b` |
+| `a > b`, `a >= b`, and the like | the same with, or without, the boundary; `false` and `a != b`, or `true` and `a == b` |
+| `a === 1`, `a !== 1`, and the like | `false`, `a <= 1`, and `a >= 1`; `true`, `a < 1`, and `a > 1` |
+| another comparison, `!a`, a call of `has`, `includes`, or `test` | `true`, and `false` |
 | the condition of an `if` or a `?:` | `true`, and `false` |
-| `!a`, `-a`, `await a` | `a` |
+| `a && b`, `a \|\| b`, `a ?? b` | `a`, and `b`; as a condition also `false` for `&&` and `true` for `\|\|` |
+| `a ?? b`, `a \|\| b` for a default value | `a \|\| b`, `a ?? b` |
+| `+`, `-`, `*`, `/`, `%`, `**`, `&`, `\|`, `^`, `<<`, `>>`, `>>>`, the same with `=`, `++`, `--` | its opposite, or a like operator |
+| `&&=`, `\|\|=`, `??=` | `=` |
+| `a++` where its value is used | `++a` |
+| `-a`, `await a` | `a` |
+| `"a" + b` | `"a"` |
 | `a?.b` | `a.b` |
-| `true`, `1`, `"a"`, `` `a${b}` `` | `false`, `2`, `""`, ` `` ` |
+| `true`, `1`, `1n`, `"a"`, `` `a${b}` ``, `""` | `false`, `2`, `2n`, `""`, ` `` `, `"karaburi"` |
 | an argument of a call or a `new` | the next argument of the same syntax kind; the last, the one before it |
 | `a.b(c)` | `a` |
-| `some`, `startsWith`, `min`, and what is opposite to each | the other one |
+| `some`, `startsWith`, `min`, `floor`, `padStart`, `trimStart`, `toUpperCase`, and what is opposite to each | the other one |
 | `[a, b]`, `{ a, b }` | `[b]`, and `[a]`; the same for an object |
+| `[]`, `[...a]`, `{ ...a }` | `[undefined]`, `a`, `a` |
 | `/^a\|b/i` | `/a\|b/i`, `/b/i`, `/^a/i`, and `/^a\|b/` |
-| what a function returns | `undefined`, `[]`, or `true` and `false` |
+| `/[a-z]\d?c*/`, `a.replace(/b/g, c)` | `[^]` for a class, no `?`, `+` for `*`; no `g` |
+| what a function returns | `""`, `0`, `[]`, or `true` and `false` by its type, and otherwise `undefined` |
 | a statement that takes several lines or shares one | nothing |
+
+What a loop waits for is not settled, as it would not end. A change that another one stands for is left
+out, such as `===` to `!==` beside `true` and `false`.
 
 Text for people to read is left alone: the message of a thrown error, and a string that reads as an
 English phrase. So are strings that name something, such as the module of an `import`.
@@ -192,21 +205,38 @@ Each match is one change. `--sub` can be repeated, and `--to` belongs to the one
 `$` match at each line, and a match can span lines. Apart from `$1`, `$<name>`, `$&`, and `$$`, `--to`
 is taken as it is, so write a line break as a line break, not as `\n`.
 
-Each line and each change is a run of the command, so name one that runs only the tests that matter.
+Vitest (4 or later) stays running, and its tests load once with the code of every change in the file.
+Then each test tries the changes that it reaches one after another, and runs once more without the change
+after each that it notices. So does what it runs in processes of its own, which `KARABURI_RUN` in their
+environment tells the change. A test has to end in three times what it takes without a change and two
+seconds more, or it notices the change. When the tests take long, what the type check finds wrong is
+left out as they go on.
+
+A test that passes with a change can do so for what an earlier one left, such
+as in a cache, and code that runs as a module loads has run by then. So what survives counts only after
+the test files that reach it load with the change on from the start, in workers of their own. Of the
+files that take more than a second, only the one that runs the most of the code does so. What fails there
+has to fail again with nothing else running, since a test file can fail for running beside itself.
+
+What needs a run of its own is tried by itself: a change to what the config or a global setup can load,
+to what a test runs in a process that does not get its environment, or where the tests use a runner or a
+`vm` pool of their own. So is
+everything with another command, so name one that runs only the tests that matter.
 One that runs no test at all, such as for a mistake in `-t`, is an error when it is Vitest.
-Vitest runs in two copies at once, or three for a long run of a few test files, and any other command
-in one; `--jobs <n>` changes that. When tests fail only because another copy runs them too, such as
+Those runs of Vitest go on in two copies at once, or three, when they take long, and any other command
+runs in one; `--jobs <n>` changes that. When tests fail only because another copy runs them too, such as
 those that need the same port, it goes on with one copy and tries again what seemed to be noticed. It
 can miss that when they fail so only in some runs, and run the changed line themselves: use
 `--jobs 1` then.
 
-To save its start, `karaburi lines` keeps one Vitest running in each copy (Vitest 4 or later) and
-runs the tests in it again after each change. What passes there runs once more in a new Vitest when
+They too use a Vitest that stays running in each copy. What passes there runs once more in a new one when
 that could tell more: when the config or a global setup can load the changed file, or as long as
 nothing has shown that the running one sees changes to it. At the end the tests that failed have to
 pass there without a change; otherwise those changes are tried again, each in a new Vitest.
-`--fresh` starts a new one for every run. The type check runs beside the tests, and keeps one
-TypeScript running up to version 6, as the one of `karaburi` does.
+`--fresh` tries every change by itself, and starts a new Vitest for every run.
+
+The type check takes what the tests pass with all at once, and what it finds wrong needs no more runs. It
+keeps one TypeScript running up to version 6, as the one of `karaburi` does.
 
 `--skip <file>:<lines>` leaves lines out. With `--budget <seconds>`, `karaburi lines` stops before
 runs that would take longer. For a command it then names the parts to run one after another, such as
@@ -302,5 +332,5 @@ and fail only when `karaburi` cannot tell:
 ## Development
 
 `cargo test` runs the unit tests, and `pnpm test` those and the ones in `test`, which run the program on
-small repositories. The two `.mjs` files in `src` are part of the program: it has Node run them, to keep
-Vitest and TypeScript running.
+small repositories. The `.mjs` files in `src` are part of the program: it has Node run them, to keep
+Vitest and TypeScript running, and the tests in Vitest to try one change after another.

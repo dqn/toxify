@@ -81,7 +81,7 @@ pub struct Trial {
     pub line: Line,
     /// The file as it is, and what to do to it.
     original: Arc<str>,
-    edit: Edit,
+    pub edit: Edit,
     /// Another edit after which the code does the same.
     alike: Option<Edit>,
     /// The offset the edit starts at.
@@ -98,6 +98,10 @@ impl Trial {
         let at = edit.first_difference(original);
         let outcome = Mutex::new(Outcome { verdict, ..Outcome::default() });
         Self { line, original: Arc::clone(original), edit, alike: None, at, variants: Vec::new(), given: None, outcome }
+    }
+
+    pub fn original(&self) -> &str {
+        &self.original
     }
 
     /// The file without the line, or with the change.

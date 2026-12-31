@@ -113,6 +113,7 @@ pub const NO_TYPE_CHECK: &str = "--typecheck.enabled=false";
 
 pattern! {
     VITEST = r"^vitest(\.mjs)?$";
+    TIMED_OUT = r"timed out in \d+ms";
 }
 
 /// Whether a word of a command names Vitest.
@@ -209,6 +210,10 @@ pub fn read_run(out: &Path, root: &Path) -> Result<Option<(Vec<Failure>, usize)>
         message,
     });
     Ok(Some((in_order(unloaded.chain(failed).collect()), ran)))
+}
+
+pub fn ran_out_of_time(failed: &[Failure]) -> bool {
+    !failed.is_empty() && failed.iter().all(|failure| TIMED_OUT.is_match(&failure.message))
 }
 
 /// Test files end in any order.

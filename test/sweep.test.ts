@@ -1,0 +1,143 @@
+import fs from "node:fs";
+import { describe, test } from "vitest";
+import { changes, TSCONFIG, verdicts } from "./lines.ts";
+import { Repo } from "./repo.ts";
+
+const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
+
+describe.concurrent("karaburi lines where the tests try one change after another", () => {
+  test("leaves out the tests that use the code only through several modules, unless told to run them", async ({ expect }) => {
+    const through = (from: string, name: string) => `import { ${from} } from "./${from}.ts";\nexport const ${name} = (n: number) => ${from}(n);\n`;
+    using repo = new Repo({
+      "src/one.ts": "export const one = (n: number) => 0;\n",
+      "src/two.ts": through("one", "two"),
+      "src/three.ts": through("two", "three"),
+      "src/two.test.ts": testOf('import { two } from "./two.ts";', 'test("is positive", () => expect(two(1)).toBeGreaterThan(0));'),
+      "src/three.test.ts": testOf('import { three } from "./three.ts";', 'test("is two", () => expect(three(1)).toBe(2));'),
+    });
+    repo.commit({ "src/one.ts": "export const one = (n: number) => n + 1;\n" });
+
+    const near = await repo.run(["lines", "--json", "HEAD"]);
+    expect(changes(near.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "survived" });
+    expect(near.stderr).toContain("not tried with 1 test file(s) that use them only through several modules; --far tries those too");
+    const far = await repo.run(["lines", "--json", "--far", "HEAD"]);
+    expect(changes(far.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "killed" });
+    expect(far.stderr).not.toContain("not tried");
+  });
+
+  test("tries what runs before the tests with test files that it loads again", async ({ expect }) => {
+    const source = `const sizes = new Map([["small", 1], ["large", 5]]);
+const cache = new Map<string, number>();
+const double = (n: number) => n * 2;
+export const sizeOf = (name: string) => {
+  if (!cache.has(name)) cache.set(name, double(sizes.get(name) ?? 7));
+  return cache.get(name);
+};
+export const start = () => {
+  return "started";
+};
+`;
+    using repo = new Repo({
+      "src/size.ts": source,
+      "src/size.test.ts": testOf(
+        'import { sizeOf, start } from "./size.ts";',
+        `let state: string;
+beforeAll(() => {
+  state = start();
+});
+test("knows small ones", () => expect(sizeOf("small")).toBe(2));
+test("starts", () => expect(state).toBe("started"));`,
+      ),
+    });
+    const { stdout, stderr } = await repo.run(["lines", "--json", "src/size.ts:1-9", "--", "vitest", "run"]);
+    expect(changes(stdout)).toMatchObject({
+      "1: 1 -> 2": "killed",
+      "1: 5 -> 6": "survived",
+      // What the cache keeps from the first run hides this one from the next.
+      "3: * -> /": "killed",
+      '9: "started" -> ""': "killed",
+    });
+    expect(verdicts(stdout)).toMatchObject({ "src/size.ts:5": "killed", "src/size.ts:9": "killed" });
+    expect(stderr).toMatch(/making sure of \d+ of them, with test files that load again/);
+  });
+
+  test("does not take it for noticing a change that a test file fails beside itself", async ({ expect }) => {
+    using repo = new Repo({
+      "src/size.ts": 'const sizes = new Map([["small", 1], ["large", 5], ["huge", 9]]);\nexport const sizeOf = (name: string) => sizes.get(name);\n',
+      "src/size.test.ts": testOf(
+        'import { mkdirSync, rmdirSync } from "node:fs";\nimport { tmpdir } from "node:os";\nimport { sizeOf } from "./size.ts";',
+        `beforeAll(async () => {
+  mkdirSync(tmpdir() + "/lock");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  return () => rmdirSync(tmpdir() + "/lock");
+});
+test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
+      ),
+    });
+    const { stdout } = await repo.run(["lines", "--json", "src/size.ts:1", "--", "vitest", "run"]);
+    expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 5 -> 6": "survived", "1: 9 -> 10": "survived" });
+  });
+
+  test("tries the changes in what a test runs in another process, unless that cannot tell which one is on", async ({ expect }) => {
+    const run = (options: string) => testOf(
+      'import { execFileSync } from "node:child_process";',
+      `test("greets", () => expect(execFileSync(process.execPath, ["src/main.ts", "bo"], { encoding: "utf8"${options} })).toBe("hi bo\\n"));`,
+    );
+    using repo = new Repo({
+      "src/greet.ts": 'export const greet = (name: string) => {\n  const text = "hi " + name;\n  return text.length > 3 ? text : "";\n};\n',
+      "src/main.ts": 'import { greet } from "./greet.ts";\nconsole.log(greet(process.argv[2]!));\n',
+      "src/main.test.ts": run(""),
+      "src/bare.test.ts": run(", env: {}"),
+    });
+    const expected = { '2: "hi " + name -> "hi "': "killed", "3: > -> >=": "survived", "3: text.length > 3 -> false": "killed" };
+    const told = await repo.run(["lines", "--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/main.test.ts"]);
+    expect(changes(told.stdout)).toMatchObject(expected);
+    expect(told.stderr).not.toContain("by themselves");
+    const bare = await repo.run(["lines", "--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/bare.test.ts"]);
+    expect(changes(bare.stdout)).toMatchObject(expected);
+    expect(bare.stderr).toContain("by themselves");
+  });
+
+  test("does not go on with what the type check finds wrong when the tests take long", async ({ expect }) => {
+    const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    using repo = new Repo({
+      "tsconfig.json": TSCONFIG,
+      "src/wait.ts": `export const wait = async (ms: number) => {\n${names.map((name) => `  const ${name}: number = 0;\n`).join("")}  await new Promise((resolve) => setTimeout(resolve, ms));\n  return [${names.join(", ")}].length;\n};\n`,
+    });
+    const runs = `${repo.dir}-runs`;
+    repo.write({
+      "src/wait.test.ts": testOf(
+        'import { appendFileSync } from "node:fs";\nimport { wait } from "./wait.ts";',
+        `test("waits", async () => {\n  appendFileSync(${JSON.stringify(runs)}, "x");\n  expect(await wait(1500)).toBe(8);\n});`,
+      ),
+    });
+    const { stdout } = await repo.run(["lines", "--json", "src/wait.ts:2-9", "--sub-literal", " = 0", "--to", ' = "0"', "--", "vitest", "run"]);
+    expect(Object.values(changes(stdout))).toEqual(names.map(() => "types"));
+    // Once without a change, and with those that it had tried by then.
+    expect(fs.readFileSync(runs, "utf8").length).toBeLessThan(8);
+  });
+
+  test("goes on without a change that a test does not end with", async ({ expect }) => {
+    const source = `export const steps = () => {
+  return 3;
+};
+export const add = (a: number, b: number) => {
+  let sum = a;
+  for (let i = 0; i < b; i++) sum++;
+  return sum;
+};
+`;
+    using repo = new Repo({
+      "src/steps.ts": source,
+      "src/walk.ts": 'import { steps } from "./steps.ts";\nexport const walk = () => {\n  const most = steps();\n  let at = 0;\n  while (at !== most) at++;\n  return at;\n};\n',
+      "src/steps.test.ts": testOf(
+        'import { add } from "./steps.ts";\nimport { walk } from "./walk.ts";',
+        'test("walks", () => expect(walk()).toBe(3));\ntest("adds", () => expect(add(1, 2)).toBe(3));',
+      ),
+    });
+    const subs = [["return 3", "return -1"], ["sum = a", "sum = 0"], ["i++", "i--"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
+    const { stdout } = await repo.run(["lines", "--json", "src/steps.ts:1-8", ...subs, "--", "vitest", "run"]);
+    expect(changes(stdout)).toEqual({ "2: return 3 -> return -1": "timeout", "5: sum = a -> sum = 0": "killed", "6: i++ -> i--": "timeout" });
+    expect(repo.processes()).toEqual([]);
+  });
+});

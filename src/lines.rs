@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 
 use crate::asked::{Asked, HELP, Target};
-use crate::attempts::{Attempts, Options, Scope, copies_for, runs_vitest};
+use crate::attempts::{Attempts, Options, Scope, runs_vitest};
 use crate::batch::batch_of;
 use crate::change::{Base, added_lines, committed, in_checkout, moved_lines, read_change};
 use crate::checkout::Checkout;
@@ -44,7 +44,7 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
     let commits = asked.commits.as_deref().map(|spec| committed(&here.git, Some(spec))).transpose()?;
 
     let runner = Arc::new(Runner::new()?);
-    let copies = Copy::several(listing, commits.as_ref().map(|range| range.head.as_str()), copies_for(&asked.given, asked.jobs))?;
+    let copy = Copy::several(listing, commits.as_ref().map(|range| range.head.as_str()), 1)?.swap_remove(0);
     let options = Options {
         timeout: asked.timeout,
         budget: asked.budget,
@@ -52,8 +52,9 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
         is_vitest: runs_vitest(&asked.given),
         keep: !asked.args.has("fresh"),
         every_failure: asked.args.has("only"),
+        far: asked.args.has("far"),
     };
-    let attempts = Attempts::new(Arc::clone(&runner), copies, here.directory(), options);
+    let attempts = Attempts::new(Arc::clone(&runner), copy, here.directory(), options);
     let status = judge(&asked, &attempts, &here, commits.map(|range| range.base));
     attempts.close();
     runner.unless_stopped(status)

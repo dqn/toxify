@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::child::{Answer, Env, Limits, Runner, Started};
 use crate::errors::Result;
 use crate::paths::{name_in, node, text};
+use crate::sweep::Plan;
 use crate::text::{first_line, pattern};
 use crate::vitest::{Failure, ListedTest, Names, by_file, in_order, is_vitest, reporting_to};
 
@@ -23,6 +24,9 @@ pub struct RunRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests: Option<Vec<String>>,
     pub every_failure: bool,
+    /// How many test files to run at the same time at most.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
 }
 
 /// Asks for the test files that import any of the files, among one part of all test files.
@@ -31,6 +35,60 @@ struct RelatedRequest {
     related: Vec<String>,
     /// Which part, and how many there are.
     part: (usize, usize),
+}
+
+/// Asks to run the tests with one change after another turned on, by a runner of its own.
+#[derive(Serialize)]
+struct SweepRequest {
+    changed: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tests: Option<Vec<String>>,
+    sweep: PathBuf,
+    log: PathBuf,
+    /// How many test files to run at the same time at most.
+    workers: usize,
+    /// How long a test file may take with a change on, in milliseconds, or 0 to go by what it took.
+    patience: usize,
+}
+
+#[derive(Serialize)]
+struct AlikeRequest<'a> {
+    alike: PathBuf,
+    text: &'a str,
+    texts: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct SweepReply {
+    /// None when this Vitest cannot run them that way.
+    tests: Option<Vec<String>>,
+    #[serde(default)]
+    repeats: bool,
+}
+
+/// What came of such a run.
+pub struct Sweep {
+    /// The test files that were to run.
+    pub tests: Vec<String>,
+    /// Whether nothing but the test files can have loaded the changed files.
+    pub repeats: bool,
+}
+
+/// Asks for the file of each module, given with a file that asks for it.
+#[derive(Serialize)]
+struct ResolveRequest {
+    resolve: Vec<(String, String)>,
+}
+
+/// Asks which of the files are test files.
+#[derive(Serialize)]
+struct AmongRequest {
+    among: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Files<T> {
+    files: Option<Vec<T>>,
 }
 
 /// Asks for the names of the tests in the files.
@@ -149,6 +207,64 @@ impl KeptVitest {
             failed: in_order(failed.collect()),
             ..reply
         }))
+    }
+
+    /// Run the tests with one change after another turned on, as the files of the plan tell. None when
+    /// this Vitest cannot run them that way.
+    pub fn sweep(
+        &self,
+        changed: &[String],
+        tests: Option<&[String]>,
+        plan: &Plan,
+        (workers, patience): (usize, usize),
+        limits: Limits,
+    ) -> Result<Answer<Option<Sweep>>> {
+        let request = SweepRequest {
+            changed: self.absolute(changed),
+            tests: tests.map(|tests| self.absolute(tests)),
+            sweep: plan.runner.clone(),
+            log: plan.log().to_owned(),
+            workers,
+            patience,
+        };
+        Ok(match self.process.ask::<SweepReply>(&request, limits)? {
+            Answer::Reply(SweepReply { tests, repeats }) => {
+                Answer::Reply(tests.map(|tests| Sweep { tests: self.relative(&tests), repeats }))
+            }
+            Answer::Timeout => Answer::Timeout,
+            Answer::Ended => Answer::Ended,
+        })
+    }
+
+    /// The file of each module, given with a file that asks for it, where that is one of the repository.
+    /// None when it cannot tell.
+    pub fn resolve(&self, modules: &[(String, String)]) -> Result<Option<Vec<Option<String>>>> {
+        let absolute = |(name, from): &(String, String)| (name.clone(), text(&self.root.join(from)));
+        let request = ResolveRequest { resolve: modules.iter().map(absolute).collect() };
+        Ok(match self.process.ask::<Files<Option<String>>>(&request, Limits::default())? {
+            Answer::Reply(Files { files: Some(files) }) => {
+                Some(files.into_iter().map(|file| Some(name_in(&self.root, &file?)).filter(|name| !name.starts_with(".."))).collect())
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether what runs of each text of a file is the same as of `text`, as with other types.
+    pub fn alike(&self, file: &str, text: &str, texts: &[String]) -> Result<Vec<bool>> {
+        let request = AlikeRequest { alike: self.root.join(file), text, texts };
+        Ok(match self.process.ask::<Vec<bool>>(&request, Limits::default())? {
+            Answer::Reply(alike) => alike,
+            _ => vec![false; texts.len()],
+        })
+    }
+
+    /// The test files among the files, or None when every test loads one of them.
+    pub fn tests_among(&self, files: &[String]) -> Result<Option<Vec<String>>> {
+        let request = AmongRequest { among: self.absolute(files) };
+        Ok(match self.process.ask::<Files<String>>(&request, Limits::default())? {
+            Answer::Reply(Files { files: Some(files) }) => Some(self.relative(&files)),
+            _ => None,
+        })
     }
 
     /// The test files that import any of the files, themselves or through others, among those of a part,
