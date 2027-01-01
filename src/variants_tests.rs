@@ -281,6 +281,8 @@ fn swaps_a_method_for_its_counterpart() {
         ["1: startsWith -> endsWith", "1: min -> max", "1: some -> every"]
     );
     assert_eq!(changes("const a = Math.floor(b);\n"), ["1: floor -> ceil"]);
+    let private = "class A { #min() {} #max() {} b() { c(this.#min(d)); } }\n";
+    assert_eq!(texts(private, "a.ts", 1)[1], private.replace("this.#min", "this.#max"));
 }
 
 #[test]

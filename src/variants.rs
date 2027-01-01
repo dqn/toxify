@@ -745,11 +745,14 @@ fn bare(value: &Expression) -> Span {
     value.without_parentheses().span()
 }
 
-/// What a method is called on, and the span and the name of the method.
+/// What a method is called on, and the span and the name of the method, without the `#` of a private one.
 fn method_of<'e>(callee: &'e Expression) -> Option<(Span, Span, &'e str)> {
     match callee {
         Expression::StaticMemberExpression(member) => Some((member.object.span(), member.property.span, member.property.name.as_str())),
-        Expression::PrivateFieldExpression(member) => Some((member.object.span(), member.field.span, member.field.name.as_str())),
+        Expression::PrivateFieldExpression(member) => {
+            let name = Span::new(member.field.span.start + 1, member.field.span.end);
+            Some((member.object.span(), name, member.field.name.as_str()))
+        }
         _ => None,
     }
 }
