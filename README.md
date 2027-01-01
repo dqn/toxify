@@ -139,6 +139,12 @@ counts as needed. In a JavaScript or TypeScript file that does not parse as it i
 tried, and the run says so. A file with a NUL byte, such as an image, is left out, and so is a file that
 is not UTF-8, which the run names.
 
+A comment is what the parser reads as one in JavaScript and TypeScript, with the braces around it in
+JSX. In other languages, and in a file that does not parse, it is a line that starts with `//`, or with
+`/*` and the lines up to the `*/` (Go, Rust, Java, Kotlin, Swift, C, C++, C#), or with `#` (shell, YAML,
+TOML, Python, Ruby, Terraform, a `Dockerfile`, a `Makefile`). Any other comment, such as one in CSS or
+SQL, is tried as code is.
+
 These are the changes in JavaScript and TypeScript, one at a time:
 
 | Code | Changed to |

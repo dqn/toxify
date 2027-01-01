@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::Program;
+use oxc_ast::ast::{JSXExpression, JSXExpressionContainer, Program};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
-use oxc_span::SourceType;
+use oxc_span::{SourceType, Span};
 
 use crate::edit::Edit;
 use crate::paths::{normalize, text as path_text};
@@ -21,8 +22,42 @@ pattern! {
     PACKAGE_ROOT = r"^[#@~]/";
 }
 
-/// The numbers of the lines that hold nothing but blanks or a comment.
+/// The numbers of the lines that hold nothing but blanks or a comment: what the parser reads as one, and
+/// in a file it does not read, a line that starts as one.
 pub fn empty_lines(file: &str, lines: &[&str]) -> Lines {
+    let text = lines.join("\n");
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, file, &text) else { return lines_that_start_as_comments(file, lines) };
+    let code = without_comments(&program, &text);
+    code.split('\n').enumerate().filter(|(_, line)| trim(line).is_empty()).map(|(index, _)| index + 1).collect()
+}
+
+/// The text with blanks in place of its comments, and of the braces around one in JSX.
+fn without_comments(program: &Program, text: &str) -> String {
+    let mut braces = Braces(Vec::new());
+    braces.visit_program(program);
+    let mut code = text.as_bytes().to_vec();
+    for span in program.comments.iter().map(|comment| comment.span).chain(braces.0) {
+        let within = &mut code[span.start as usize..span.end as usize];
+        within.iter_mut().filter(|byte| **byte != b'\n').for_each(|byte| *byte = b' ');
+    }
+    String::from_utf8(code).expect("a comment starts and ends between characters")
+}
+
+/// Where JSX has braces with no expression in them, which is how it holds a comment.
+struct Braces(Vec<Span>);
+
+impl<'a> Visit<'a> for Braces {
+    fn visit_jsx_expression_container(&mut self, node: &JSXExpressionContainer<'a>) {
+        match node.expression {
+            JSXExpression::EmptyExpression(_) => self.0.push(node.span),
+            _ => walk::walk_jsx_expression_container(self, node),
+        }
+    }
+}
+
+/// The same for a file the parser does not read, going by how each line starts.
+fn lines_that_start_as_comments(file: &str, lines: &[&str]) -> Lines {
     let (hash, slash) = (HASH.is_match(file), SLASH.is_match(file));
     let mut empty = Lines::new();
     let mut in_block = false;
@@ -129,6 +164,12 @@ mod tests {
     fn finds_the_lines_that_hold_only_a_comment_or_blanks() {
         let code = "a(); // one\n// two\n/* three */\n/* four */ b();\n/**\n * six\n */\n  * nine;\n";
         assert_eq!(empty("a.ts", code), [2, 3, 5, 6, 7, 9]);
+        // A file that parses has the comments the parser reads, wherever a line starts.
+        assert_eq!(empty("a.ts", "a(); /* one\n two */\n/* three */ /* four */\nb(); /*\n*/ c();\n"), [2, 3, 6]);
+        assert_eq!(empty("a.ts", "const a = `\n/* two\n// three\n`;\nb();\n"), [6]);
+        let jsx = "const a = (\n  <p>\n    {/* three */}\n    <b />\n    {/*\n      six\n    */}\n    // eight\n    {}\n  </p>\n);\n";
+        assert_eq!(empty("a.tsx", jsx), [3, 5, 6, 7, 9, 12]);
+        assert_eq!(empty("a.ts", "a(\n  { /* two */ },\n  // three\n);\n"), [3, 5]);
         assert_eq!(empty("a.sh", "#!/bin/sh\n# two\necho '#'\n"), [2, 4]);
         assert_eq!(empty("a.txt", "# one\n// two\n"), [3]);
     }
