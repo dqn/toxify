@@ -219,6 +219,24 @@ describe.concurrent("the type check of changes", () => {
     expect(changes(stdout)).toMatchObject({ '1: __PORT__ ?? "80" -> __PORT__': "types", '2: __HOST__ ?? "localhost" -> __HOST__': "survived" });
   });
 
+  // From version 7 on, one tsc checks the changes of a file, each as a file of its own.
+  test.for(["typescript", "typescript6"])("knows a module that the file imports through the `outDir` of the project, with %s", async (installed, { expect }) => {
+    using repo = new Repo({
+      "tsconfig.json": "",
+      "vitest.config.ts": `import { defineConfig } from "vitest/config";\nexport default defineConfig({ resolve: { alias: { "#unit": new URL("./src/lib/unit.ts", import.meta.url).pathname } } });\n`,
+    });
+    useTypeScript(repo, installed, { ...OPTIONS, rootDir: "lib", outDir: "dist" });
+    repo.commit({
+      "src/package.json": '{"name":"sizes","type":"module","imports":{"#unit":"./dist/unit.js"}}\n',
+      "src/lib/unit.ts": 'export const unit: string = "px";\n',
+      "src/lib/size.ts": 'import { unit } from "#unit";\nexport const size = (n: number): string => {\n  const width = n + unit;\n  const twice = n + n;\n  return String(width) + String(twice * 0);\n};\n',
+      "src/lib/size.test.ts": `import { expect, test } from "vitest";\nimport { size } from "./size.ts";\ntest("gives a text", () => {\n  expect(size(1)).toBeTypeOf("string");\n});\n`,
+    });
+    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    // A number less a text is wrong only where `unit` is known to be one.
+    expect(changes(stdout)).toMatchObject({ "3: + -> -": "types", "4: + -> -": "survived" });
+  });
+
   // With a tsc for each line, with one tsc for the two lines of a file, and with the TypeScript that stays.
   test.for([["typescript", "3-3"], ["typescript", "3-4"], ["typescript6", "3-4"]] as const)("says once what stops it before it checks a file, with %s for lines %s", async ([installed, lines], { expect }) => {
     using repo = new Repo({

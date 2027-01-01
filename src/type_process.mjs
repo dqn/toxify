@@ -109,12 +109,12 @@ function movedLines(old, changed) {
   };
 }
 
-/** The files that a config takes and the configs that it refers to, as `tsc --showConfig` prints them. */
+/** The files that a config takes, the configs that it refers to, and its `rootDir`, as `tsc --showConfig` prints them. */
 function taken(config) {
   const ts = createRequire(config)("typescript");
   const parsed = ts.getParsedCommandLineOfConfigFile(config, undefined, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} });
-  const references = parsed?.projectReferences ?? [];
-  return { files: parsed?.fileNames ?? [], references: references.map((reference) => ({ path: ts.resolveProjectReferencePath(reference) })) };
+  const references = (parsed?.projectReferences ?? []).map((reference) => ({ path: ts.resolveProjectReferencePath(reference) }));
+  return { files: parsed?.fileNames ?? [], references, compilerOptions: { rootDir: parsed?.options.rootDir } };
 }
 
 function open({ base, config: { file: config, contents } }) {

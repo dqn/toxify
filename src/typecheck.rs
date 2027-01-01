@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::child::{Answer, Limits, Runner, Started};
 use crate::errors::{Result, log};
-use crate::paths::{find_up, name_in, node, text};
+use crate::paths::{find_up, name_in, node, relative, text};
 use crate::syntax::declares_for_all;
 use crate::text::{group_by, pattern};
 
@@ -51,6 +51,8 @@ pub struct Compiler {
     pub tsc: PathBuf,
     /// The declaration files of the config that count in a file without an import.
     pub ambient: Vec<String>,
+    /// The `rootDir` of the config, which is its directory when it sets none.
+    pub root: PathBuf,
 }
 
 /// What a config takes, by names in a copy: its files, and the configs it refers to.
@@ -59,6 +61,8 @@ struct Taken {
     references: Vec<String>,
     /// Those of the files that declare something for all of them.
     ambient: Vec<String>,
+    /// Its `rootDir`, or its directory when it sets none.
+    root: String,
 }
 
 /// The same as `tsc --showConfig` prints it, with paths that start at the config.
@@ -68,11 +72,19 @@ struct Shown {
     files: Vec<String>,
     #[serde(default)]
     references: Vec<Reference>,
+    #[serde(default, rename = "compilerOptions")]
+    options: Options,
 }
 
 #[derive(Deserialize)]
 struct Reference {
     path: String,
+}
+
+#[derive(Default, Deserialize)]
+struct Options {
+    #[serde(rename = "rootDir")]
+    root: Option<String>,
 }
 
 /// Tells which config each file of a copy goes by. It asks only once what a config takes, so it is for
@@ -105,8 +117,9 @@ impl Configs {
         let config = found.unwrap_or(nearest);
         let base = root.join(&config);
         let Some(tsc) = base.parent().and_then(|directory| find_up(directory, "node_modules/.bin/tsc")) else { return Ok(None) };
-        let ambient = self.taken(runner, process, root, &config)?.ambient.iter().map(|name| text(&root.join(name))).collect();
-        Ok(Some(Compiler { base, tsc, ambient }))
+        let taken = self.taken(runner, process, root, &config)?;
+        let ambient = taken.ambient.iter().map(|name| text(&root.join(name))).collect();
+        Ok(Some(Compiler { base, tsc, ambient, root: root.join(&taken.root) }))
     }
 
     fn taken(&mut self, runner: &Runner, process: Option<&Started>, root: &Path, config: &str) -> Result<&Taken> {
@@ -128,7 +141,8 @@ impl Configs {
             let references = shown.references.iter().map(referred).collect();
             let declares = |name: &&String| fs::read_to_string(root.join(name)).is_ok_and(|text| declares_for_all(name, &text));
             let ambient = files.iter().filter(|name| DECLARATIONS.is_match(name)).filter(declares).cloned().collect();
-            self.0.insert(config.to_owned(), Taken { files: files.into_iter().collect(), references, ambient });
+            let own = name(Path::new(shown.options.root.as_deref().unwrap_or("")));
+            self.0.insert(config.to_owned(), Taken { files: files.into_iter().collect(), references, ambient, root: own });
         }
         Ok(&self.0[config])
     }
@@ -354,9 +368,11 @@ pub fn errors_of_each(
     let more =
         json!({ "noEmit": false, "declaration": true, "emitDeclarationOnly": true, "declarationMap": false, "noEmitOnError": false });
     options.extend(more.as_object().expect("it is an object").clone());
-    options.insert("outDir".to_owned(), json!(out));
+    // The `outDir` and the `rootDir` stay those of the project, since an import can name a file by where the
+    // project writes it. tsc writes nothing without a `rootDir`, and checks nothing for a file outside it.
+    let source = if root.join(file).starts_with(&compiler.root) { compiler.root.as_path() } else { root };
     options.insert("declarationDir".to_owned(), json!(out));
-    options.insert("rootDir".to_owned(), json!(root));
+    options.insert("rootDir".to_owned(), json!(source));
     let run = || {
         for (file, text) in files.iter().zip(&all) {
             fs::write(file, text)?;
@@ -382,8 +398,8 @@ pub fn errors_of_each(
         "cts" => "d.cts",
         _ => "d.ts",
     };
-    let declared =
-        |index: usize| fs::read_to_string(out.join(directory).join(format!("{}.{ending}", name(index)))).ok().map(|text| own(&text, index));
+    let emitted = out.join(relative(source, &root.join(directory)));
+    let declared = |index: usize| fs::read_to_string(emitted.join(format!("{}.{ending}", name(index)))).ok().map(|text| own(&text, index));
     // tsc checks nothing else once a file does not parse.
     let is_syntax = |errors: &HashSet<(String, String)>| errors.iter().any(|(_, message)| message.starts_with("error TS1"));
     if errors[1..].iter().any(is_syntax) && !is_syntax(&errors[0]) {
@@ -490,5 +506,32 @@ export const last: string = wrong.inner.deep.length;
         }
         assert!(checker.process.is_some());
         assert_eq!(counts, [4, 3, 5, 5, 2, 5, 1, 3, 2, 2]);
+    }
+
+    #[test]
+    fn finds_what_each_text_makes_wrong_outside_the_root_of_the_project() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        let installed = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("node_modules/typescript")).unwrap();
+        for directory in [".git", "node_modules/.bin", "tools"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        symlink(&installed, root.join("node_modules/typescript")).unwrap();
+        symlink(installed.join("bin/tsc"), root.join("node_modules/.bin/tsc")).unwrap();
+        let original = "export const twice = (n: number): number => n + n;\n";
+        let files = [
+            ("package.json", "{\"type\":\"module\"}"),
+            ("tsconfig.json", &*CONFIG.replacen("{\"strict\"", "{\"rootDir\":\"lib\",\"strict\"", 1)),
+            ("tools/twice.ts", original),
+        ];
+        for (name, contents) in files {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        let runner = Runner::new().unwrap();
+        let compiler = Configs::default().compiler_of(&runner, None, &root, "tools/twice.ts").unwrap().unwrap();
+        let texts = [original.replace("n + n", "n + \"\""), original.replace("n + n", "n * 2")];
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let found = errors_of_each(&runner, &root, &compiler, "tools/twice.ts", original, &texts, &mut Stops::default()).unwrap();
+        assert_eq!(found, [Some(true), Some(false)]);
     }
 }
