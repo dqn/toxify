@@ -138,7 +138,9 @@ const load = (id) => {
   test("tries again what it noticed before a run that does not finish", async ({ expect }) => {
     using repo = new Repo({ ...files, "src/a.ts": LOOP, "src/a.test.ts": LASTING });
     const subs = [["[1, 2]", "[1]"], ["unused = 1", "unused = 2"], ["i++", "i += 0"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
-    const { stdout } = await repo.run(["lines", "--jobs", "1", "--timeout", "5", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
+    // The loop ends by how often it turns. The timeout is for the run in a new Vitest, which takes a fraction of
+    // a second, and many times that while other tests run.
+    const { stdout } = await repo.run(["lines", "--jobs", "1", "--timeout", "30", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
     expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"], [7, "timeout"]]);
     expect(await repo.left()).toEqual([]);
   });
