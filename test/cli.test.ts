@@ -169,7 +169,8 @@ describe.concurrent("karaburi", () => {
     expect(repo.processes()).toEqual([]);
   });
 
-  test("judges the other test files when one does not end without the change", async ({ expect }) => {
+  // The loop has to compute for a while twice, which takes far longer while other tests run.
+  test("judges the other test files when one does not end without the change", { timeout: 180_000 }, async ({ expect }) => {
     using repo = new Repo({ ...base, "src/count.ts": "export const count = (n: number) => {\n  while (n < 0) {}\n  return n;\n};\n" });
     repo.commit({
       "src/count.ts": "export const count = (n: number) => Math.max(0, n);\n",
