@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -97,7 +99,7 @@ fn choose(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<Base>) 
 }
 
 fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<Base>) -> Result<i32> {
-    let command = asked.command(&here.git.root);
+    let command = asked.command(&here.roots());
     attempts.prepare(command.as_ref());
     let copy = Arc::clone(&attempts.first()?.copy);
     let Chosen { found, to_try, trials } = choose(asked, &copy, here, committed)?;
@@ -232,7 +234,7 @@ fn given_lines(copy: &Copy, here: &Checkout, targets: &[Target]) -> Result<Found
     let mut found = Found::default();
     let mut labels = Vec::new();
     for Target { file, ranges } in targets {
-        let within = relative(&here.git.root, &here.cwd.join(file));
+        let within = relative(&here.git.root, &resolved(&here.cwd.join(file)));
         let name = path_text(&within);
         if is_outside(&within) || !copy.has_file(&name)? {
             return Err(Error::exit(format!("cannot try {file}: Git ignores it, or it is not a regular file of this repository")));
@@ -252,4 +254,13 @@ fn given_lines(copy: &Copy, here: &Checkout, targets: &[Target]) -> Result<Found
         labels.push(format!("{name}:{ranges}"));
     }
     Ok(Found { label: labels.join(" "), ..found })
+}
+
+/// The path with the links in its directory followed, where that is there. The file itself can be a
+/// link, which is not to be taken for what it leads to.
+fn resolved(path: &Path) -> PathBuf {
+    match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(directory)), Some(name)) => directory.join(name),
+        _ => path.to_owned(),
+    }
 }

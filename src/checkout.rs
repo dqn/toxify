@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{env, fs};
 
 use crate::change::uncommitted;
@@ -11,6 +11,8 @@ pub struct Checkout {
     pub git: Git,
     /// The current directory, by its real path.
     pub cwd: PathBuf,
+    /// The root as the shell names it, where that is through a link.
+    named: Option<PathBuf>,
 }
 
 impl Checkout {
@@ -18,7 +20,14 @@ impl Checkout {
     pub fn current() -> Result<Self> {
         forget_hook_repository();
         let cwd = fs::canonicalize(env::current_dir()?)?;
-        Ok(Self { git: Git::containing(&cwd)?, cwd })
+        let git = Git::containing(&cwd)?;
+        let named = env::var_os("PWD").and_then(|shown| named_root(Path::new(&shown), &cwd, &git.root));
+        Ok(Self { git, cwd, named })
+    }
+
+    /// The full paths of the root: the real one, and the one the shell names it by.
+    pub fn roots(&self) -> Vec<&Path> {
+        [Some(self.git.root.as_path()), self.named.as_deref()].into_iter().flatten().collect()
     }
 
     /// The current directory, relative to the root.
@@ -39,4 +48,13 @@ impl Checkout {
         }
         Ok(())
     }
+}
+
+/// The root as a shell names it that shows the current directory as `shown`, unless that is its real path.
+fn named_root(shown: &Path, cwd: &Path, root: &Path) -> Option<PathBuf> {
+    let leads_to = |path: &Path, real: &Path| fs::canonicalize(path).is_ok_and(|found| found == real);
+    if !shown.is_absolute() || !leads_to(shown, cwd) {
+        return None;
+    }
+    shown.ancestors().find(|dir| leads_to(dir, root)).filter(|dir| *dir != root).map(|dir| dir.components().collect())
 }
