@@ -98,7 +98,8 @@ describe.concurrent("toxify without a command", () => {
     repo.commit({ "src/half.ts": `export const half = (n: number) => Math.floor(n / 2);\n${unused}`, "src/half.test.ts": waits + testOf("expect(half(4)).toBe(2);") });
     const { status, stderr } = await repo.run(["--whole-lines", "--budget", "6", "HEAD"]);
     expect(stderr).toMatch(/17 line\(s\), about ([89]|\d\d+)s in all, over the budget of 6s; /);
-    expect(stderr).not.toContain("--batch 1/1");
+    // Not the only one, which is the run that it refused. With many of them, the first is --batch 1/17.
+    expect(stderr).not.toMatch(/--batch 1\/1\b/);
     expect(status).toBe(2);
   });
 
