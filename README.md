@@ -304,8 +304,9 @@ What a run keeps for the next one is in `~/Library/Caches/karaburi`, or `~/.cach
 which tests reach which changes, and, for Vitest 5, what it makes of the files that no run changed.
 Vitest finds that by the path of a file, so the copies of a repository are in the same places each time.
 It is the cache that Vitest has by itself, in a place of its own, so `fsModuleCache: false` in your
-config turns it off here too. What is a month old is deleted. `KARABURI_CACHE` names another directory
-for it, and it is safe to delete.
+config turns it off here too. What is a month old is deleted. `KARABURI_CACHE=<dir>` keeps all of it in
+`<dir>/karaburi` instead, and so does `XDG_CACHE_HOME=<dir>` when the first is not set, on macOS too. A
+`<dir>` that is not a full path is not used. The `karaburi` directory is safe to delete.
 
 After each run of Vitest, the copy gets back the files it had before: what the tests created is
 deleted, and what they changed or deleted is restored, apart from `node_modules`. So what one run
