@@ -87,9 +87,8 @@ pattern! {
     STATEMENT = r"^(\{|(async\s+)?function\b|class\b)";
 }
 
-/// The file with one thing on `lines` changed at a time. The README lists the changes. What would keep
-/// a loop from ending is left out, as are changes that the removal of a line makes too, and changes to
-/// text for people to read.
+/// The file with one thing on `lines` changed at a time. What would keep a loop from ending is left
+/// out, as are changes that the removal of a line makes too, and changes to text for people to read.
 pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
     let allocator = Allocator::default();
     let Some(program) = parse(&allocator, file, text) else { return Vec::new() };
