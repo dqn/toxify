@@ -52,12 +52,17 @@ pub fn find_up(from: &Path, relative: &str) -> Option<PathBuf> {
     from.ancestors().map(|dir| dir.join(relative)).find(|found| found.exists())
 }
 
+/// The first file of this name in the directories of the PATH of this process.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path).map(|dir| dir.join(name)).find(|file| file.is_file())
+}
+
 /// The Node on the PATH of this process, by its full path.
 pub fn node() -> Result<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     let find = || {
-        let path = env::var_os("PATH")?;
-        let node = env::split_paths(&path).map(|dir| dir.join("node")).find(|file| file.is_file())?;
+        let node = on_path("node")?;
         let is_shim =
             fs::canonicalize(&node).is_ok_and(|real| !real.ends_with("node")) || node.components().any(|part| part.as_os_str() == "shims");
         if !is_shim {

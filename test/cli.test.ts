@@ -684,6 +684,22 @@ describe.concurrent("karaburi", () => {
     }
   });
 
+  test("says where it found no Vitest, before it makes a copy", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    fs.rmSync(path.join(repo.dir, "node_modules"));
+    // `karaburi lines` would take a Vitest that is on the PATH.
+    const dirs = (process.env.PATH ?? "").split(path.delimiter).filter((dir) => !fs.existsSync(path.join(dir, "vitest")));
+    for (const args of [["HEAD"], ["lines", "HEAD"]]) {
+      const { status, stderr } = await repo.run(args, "src", { PATH: dirs.join(path.delimiter) });
+      expect(stderr).toBe(
+        `karaburi: no node_modules/.bin/vitest in ${repo.dir}/src or above it; install the packages, or run karaburi in the package that has the tests\n`,
+      );
+      expect(status).toBe(2);
+      expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    }
+  });
+
   test("uses ignored files and leaves them in place", async ({ expect }) => {
     using repo = new Repo({ ...base, ".gitignore": "node_modules\ndist\n.env\n" });
     repo.write({ "dist/built.js": "export const built = 1;\n", ".env": "A=1\n" });

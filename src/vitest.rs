@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::child::{Limits, Runner};
 use crate::directories::temporary_in;
 use crate::errors::{Error, Result};
-use crate::paths::{find_up, name_in, text};
+use crate::paths::{find_up, name_in, on_path, text};
 use crate::task::cores;
 use crate::text::{first_line, pattern, tail};
 
@@ -146,6 +146,22 @@ pattern! {
 /// Whether a word of a command names Vitest.
 pub fn is_vitest(word: &str) -> bool {
     word.rsplit('/').next().is_some_and(|name| VITEST.is_match(name))
+}
+
+/// An error unless Vitest is installed in a directory of the checkout at `root` or above it there,
+/// which is where a copy has it too.
+pub fn require_vitest(root: &Path, directory: &Path) -> Result<()> {
+    let mut within = directory.ancestors().take_while(|above| above.starts_with(root));
+    if within.any(|above| above.join("node_modules/.bin/vitest").exists()) {
+        return Ok(());
+    }
+    let to_do = "install the packages, or run karaburi in the package that has the tests";
+    Err(Error::exit(format!("no node_modules/.bin/vitest in {} or above it; {to_do}", directory.display())))
+}
+
+/// The same for a run that calls `vitest` by that name, which takes one on the PATH when none is installed.
+pub fn require_vitest_by_name(root: &Path, directory: &Path) -> Result<()> {
+    if on_path("vitest").is_some() { Ok(()) } else { require_vitest(root, directory) }
 }
 
 /// A reporter that writes what went wrong apart from the tests, which the JSON report leaves out, to

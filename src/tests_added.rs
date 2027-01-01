@@ -16,6 +16,7 @@ use crate::files::is_e2e;
 use crate::log::{LogRecord, append_log, iso, logged_tests};
 use crate::paths::text as path_text;
 use crate::verdict::{Judged, Verdict};
+use crate::vitest::require_vitest;
 
 pub const HELP: &str = r#"usage: karaburi [options] [<commit> | <base>..<head>] [-- <vitest args>]
        karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]   (see karaburi lines --help)
@@ -106,6 +107,7 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
         finish(&nothing, &[]);
         return Ok(0);
     }
+    require_vitest(&here.git.root, &here.cwd)?;
     let runner = Runner::new()?;
     let vitest_args = args.rest.as_deref().unwrap_or_default();
     let directory = here.directory();

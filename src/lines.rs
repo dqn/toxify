@@ -20,6 +20,7 @@ use crate::functions::lines_around;
 use crate::paths::{is_outside, relative, text as path_text};
 use crate::syntax::{Lines, is_parsed, parses};
 use crate::trials::{Trial, Tried, Verdict, Wanted, chosen, each_of, replacements_in, trials_in};
+use crate::vitest::require_vitest_by_name;
 
 /// The lines to try by file, and the tests to run when no command is given.
 #[derive(Default)]
@@ -41,6 +42,10 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
     let here = Checkout::current()?;
     if asked.args.has("list") {
         return print_list(&asked, &here);
+    }
+    // Without a command, it calls `vitest`.
+    if asked.given.is_empty() {
+        require_vitest_by_name(&here.git.root, &here.cwd)?;
     }
     let listing = Listing::start(&here.git, asked.commits.is_some());
     let commits = commits_of(&asked, &here)?;
