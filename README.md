@@ -388,9 +388,9 @@ and fail only when `karaburi` cannot tell:
   change.
 - A test file that the change renames counts as a new one, so each of its tests is an added one.
 - Only the Vitest that the runs share tells which tests a `beforeAll` kept from running when it failed.
-  With a new one for each run, the tests of a `describe` with such a `beforeAll` are `-`, and not `!`.
-  When the `beforeAll` is that of the whole file, its tests are `!`, also those that were to be skipped
-  anyway.
+  With a new one for each run, as always with Vitest 3, the tests of a `describe` with such a
+  `beforeAll` are `-`, and not `!`. When the `beforeAll` is that of the whole file, its tests are `!`,
+  also those that were to be skipped anyway.
 - A test whose title is computed, such as `test(name, ...)`, is an added one when the change adds the
   line it is declared on. So is each test of one title on such a line when the file has more of them
   than before.
