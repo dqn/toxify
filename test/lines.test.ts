@@ -264,6 +264,19 @@ test("is ok", () => {
     expect(verdicts(stdout)).toEqual({ "kept.log:1": "survived" });
   });
 
+  test("leaves out a file that is not UTF-8, and names it", async ({ expect }) => {
+    using repo = new Repo({ "other.txt": "other\n" });
+    fs.writeFileSync(path.join(repo.dir, "legacy.properties"), Buffer.from("caf\xe9 = 1\nname = x\n", "latin1"));
+    repo.commit({ "other.txt": "other\nmore\n" });
+    const check = `process.exit(require("node:fs").readFileSync("legacy.properties").includes(0xe9) ? 0 : 1)`;
+    for (const lines of [["legacy.properties:2", "other.txt:2"], ["HEAD"]]) {
+      const { stdout, stderr, status } = await repo.run(["lines", "--json", ...lines, "--", "node", "-e", check]);
+      expect(verdicts(stdout), lines.join(" ")).toEqual({ "other.txt:2": "survived" });
+      expect(stderr).toContain("karaburi: not tried, not UTF-8: legacy.properties\n");
+      expect(status).toBe(1);
+    }
+  });
+
   test("tries the changed files it is told to", async ({ expect }) => {
     using repo = new Repo({ "a.mjs": "", "b.mjs": "", ".github/ci.yml": "" });
     repo.commit({ "a.mjs": "export {};\n", "b.mjs": "export {};\n", ".github/ci.yml": "name: ci\n" });

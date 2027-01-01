@@ -135,10 +135,14 @@ fn trials_for(asked: &Asked, copy: &Copy, here: &Checkout, found: &Found) -> Res
     let skip = given_lines(copy, here, &asked.skip)?.files;
     let mut trials = Vec::new();
     for (file, wanted) in &found.files {
-        let text = copy.read(file)?;
-        if text.contains('\0') {
+        let bytes = copy.bytes(file)?;
+        if bytes.contains(&0) {
             continue;
         }
+        let Ok(text) = String::from_utf8(bytes) else {
+            log(format!("not tried, not UTF-8: {file}"));
+            continue;
+        };
         let none = Lines::new();
         let skip = skip.get(file).unwrap_or(&none);
         let around = if args.has("around") { &(&lines_around(file, &text, wanted) - wanted) - skip } else { Lines::new() };

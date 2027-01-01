@@ -134,7 +134,8 @@ TypeScript file that only the type check notices is not listed. That check cover
 changed files that import it, tests included. It notices the condition of a `?:` when both `true ? a : b`
 and `a` alone are wrong, since either can have an error that says nothing of the condition. A line that
 the change only moves is marked `(moved)`. A line without which the command does not finish in time
-counts as needed.
+counts as needed. A file with a NUL byte, such as an image, is left out, and so is a file that is not
+UTF-8, which the run names.
 
 These are the changes in JavaScript and TypeScript, one at a time:
 

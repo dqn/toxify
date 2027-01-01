@@ -558,8 +558,13 @@ impl Copy {
         Ok(found)
     }
 
+    pub fn bytes(&self, name: &str) -> Result<Vec<u8>> {
+        fs::read(self.dir.join(name)).map_err(|error| Error::cannot_read(name, error))
+    }
+
+    /// The text of a file, with U+FFFD for what is not UTF-8.
     pub fn read(&self, name: &str) -> Result<String> {
-        let bytes = fs::read(self.dir.join(name)).map_err(|error| Error::cannot_read(name, error))?;
+        let bytes = self.bytes(name)?;
         Ok(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
     }
 
