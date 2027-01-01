@@ -12,7 +12,13 @@ pattern! {
     TEST = r"\.(test|spec)\.[cm]?[jt]sx?$";
     TYPE_TEST = r"\.(test|spec)-d\.[cm]?tsx?$";
     SUPPORT_DIR = r"(^|/)_*(tests?|specs?|mocks?|fixtures?|snapshots?|testdata|e2e|tests?[-_](helpers?|utils?|fixtures?|support))_*/";
-    SUPPORT_FILE = r"(^|/)tests?[-_](helpers?|utils?|fixtures?|support)\.[cm]?[jt]sx?$";
+    // Helpers and setup files, whatever joins the words of their names: `test-utils`, `testUtils`, `vitest.setup`.
+    SUPPORT_FILE = r"(?x)
+        (^|/)(?i:
+            tests?[-_.]?(helpers?|utils?|fixtures?|support)
+            | (tests?|vitest|jest)[-_.]?setup
+            | setup[-_.]?(tests?|vitest|jest)
+        )\.[cm]?[jt]sx?$";
     // Tests in other languages, which Vitest does not run.
     OTHER_TEST = r"_test\.(go|py|rb)$|_spec\.rb$|(^|/)(test_[^/]*|conftest)\.py$|Tests?\.(java|kt|cs|swift)$";
     OTHER = r"(?x)
@@ -85,11 +91,27 @@ mod tests {
             ("src/latest/fixture-loader.ts", Source),
             ("src/a.test.ts", Test),
             ("src/a.spec.tsx", Test),
+            ("src/setup.test.ts", Test),
             ("test/a.test.mjs", Test),
             ("src/a.test-d.ts", Support),
             ("test/repo.ts", Support),
             ("src/test-helpers.ts", Support),
             ("src/test-helpers/client.ts", Support),
+            ("src/testUtils.ts", Support),
+            ("src/testHelpers.tsx", Support),
+            ("src/testFixtures.ts", Support),
+            ("src/testSupport.ts", Support),
+            ("src/test-setup.ts", Support),
+            ("src/testSetup.ts", Support),
+            ("src/setupTests.ts", Support),
+            ("src/setup-tests.ts", Support),
+            ("vitest.setup.ts", Support),
+            ("jest.setup.js", Support),
+            ("src/contest-utils.ts", Source),
+            ("src/testament.ts", Source),
+            ("src/setup.ts", Source),
+            ("src/latestSetup.ts", Source),
+            ("src/testing/render.ts", Source),
             ("src/__test_fixtures__/a.ts", Support),
             ("src/__mocks__/fs.ts", Support),
             ("src/__snapshots__/a.test.ts.snap", Support),

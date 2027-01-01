@@ -412,6 +412,25 @@ describe.concurrent("karaburi", () => {
     expect(stderr).toContain("left as they are: lib/mocks/clock.ts");
   });
 
+  test("leaves a setup file of the tests as it is", async ({ expect }) => {
+    const setup = (matchers: string) => `import { expect } from "vitest";\nexpect.extend({${matchers}});\n`;
+    const isZero = "\n  toBeZero: (n: number) => ({ pass: n === 0, message: () => `${n} is not zero` }),\n";
+    using repo = new Repo({
+      ...base,
+      "vitest.config.ts": 'export default { test: { setupFiles: ["./vitest.setup.ts"] } };\n',
+      "vitest.setup.ts": setup(""),
+    });
+    repo.commit({
+      "src/add.ts": CLAMPED,
+      "vitest.setup.ts": setup(isZero),
+      "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS.replace("toBe(0)", "toBeZero()"),
+    });
+    const { stdout, stderr, status } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "adds zero": "unproved" });
+    expect(stderr).toContain("left as they are: vitest.setup.ts");
+    expect(status).toBe(1);
+  });
+
   test("names the helpers when a change has nothing else", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/test-helpers/limit.ts": "export const limit = 1;\n" });
     repo.commit({ "src/test-helpers/limit.ts": "export const limit = 2;\n" });
