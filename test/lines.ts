@@ -1,3 +1,8 @@
+import os from "node:os";
+
+/** How many workers the program has on this machine: one less than the cores, as `WORKERS` in `src/vitest.rs`. */
+export const WORKERS = Math.max(os.availableParallelism() - 1, 1);
+
 export const TSCONFIG =
   '{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}\n';
 

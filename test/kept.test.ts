@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "vitest";
-import { verdicts } from "./lines.ts";
+import { verdicts, WORKERS } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
 // Each load of the config, which is once per Vitest, adds a line to the file.
@@ -195,7 +195,8 @@ test("all", async () => {
       const { stdout } = await repo.run(["--json", "--whole-lines", ...options, "src/a.ts:1-36", "--", "vitest", "run", "src/a.test.ts"]);
       return { found: new Set(linesOf(stdout).map(([, verdict]) => verdict)), starts: starts(repo) };
     };
-    expect(await run()).toEqual({ found: new Set(["killed"]), starts: 2 });
+    // A second copy takes a worker of its own.
+    expect(await run()).toEqual({ found: new Set(["killed"]), starts: Math.min(WORKERS, 2) });
     expect(await run("--jobs", "1", "--skip", "src/a.ts:6-36")).toEqual({ found: new Set(["killed"]), starts: 1 });
   });
 

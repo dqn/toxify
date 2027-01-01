@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { describe, test } from "vitest";
-import { changes, TSCONFIG, verdicts } from "./lines.ts";
+import { changes, TSCONFIG, verdicts, WORKERS } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
 const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
@@ -228,8 +228,9 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
     });
     const { stdout } = await repo.run(["--json", "src/size.ts:1", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 4 -> 5": "killed" });
-    // One after another, each would end before the next one starts.
-    expect(fs.readFileSync(runs, "utf8")).not.toMatch(/(\(\)){8}$/);
+    // One after another, each ends before the next one starts, which is what one worker does.
+    if (WORKERS > 1) expect(fs.readFileSync(runs, "utf8")).not.toMatch(/(\(\)){8}$/);
+    else expect(fs.readFileSync(runs, "utf8")).toMatch(/^(\(\))+$/);
   });
 
   test("tries the changes in what a test runs in another process, unless that cannot tell which one is on", async ({ expect }) => {
@@ -272,7 +273,7 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
   });
 
   const steps = ["a", "b", "c", "d", "e", "f"];
-  /** Each test notes in `waits`, if that is given, which worker ran it, and how long it waited for its process. */
+  /** Each test notes in `waits`, if that is given, from when to when it waited for its process. */
   const waiting = (lock: string, waits = "") => ({
     "src/steps.ts": `export const steps = (names: string[]) => {\n${steps.map((name) => `  names.push("${name}");\n`).join("")}  return names;\n};\n`,
     "src/main.ts": 'import { steps } from "./steps.ts";\nconst [, , from, to] = process.argv;\nsetTimeout(() => console.log(steps([]).slice(Number(from), Number(to)).join()), 1500);\n',
@@ -285,7 +286,7 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
     return (await promisify(execFile)(process.execPath, ["src/main.ts", String(from), String(to)])).stdout.trim();
   } finally {
     ${lock && `rmdirSync("${lock}");`}
-    ${waits && `appendFileSync(${JSON.stringify(waits)}, process.pid + " " + (Date.now() - started) + "\\n");`}
+    ${waits && `appendFileSync(${JSON.stringify(waits)}, started + " " + Date.now() + "\\n");`}
   }
 };
 test("starts", async () => expect(await run(0, 2)).toBe("a,b"));
@@ -297,21 +298,19 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
   const said = { "2": "killed", "3": "killed", "4": "killed", "5": "killed", "6": "survived", "7": "survived" };
   const linesOf = (stdout: string) => Object.fromEntries(Object.entries(verdicts(stdout)).map(([line, verdict]) => [line.split(":")[1], verdict]));
 
-  test("spreads tests that wait for other processes over many workers", async ({ expect }) => {
+  // With one worker its tests wait for more than 30 seconds one after another, as those of the next test do.
+  test("spreads tests that wait for other processes over many workers", { timeout: 180_000 }, async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
     const noted = `${repo.dir}-waits`;
     repo.commit(waiting("", noted));
-    const started = performance.now();
     const { stdout, stderr } = await repo.run(["--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
-    const took = performance.now() - started;
     expect(linesOf(stdout)).toMatchObject(said);
     expect(stderr).toContain("over many workers");
     const waits = fs.readFileSync(noted, "utf8").trim().split("\n").map((line) => line.split(" ").map(Number) as [number, number]);
-    // One after another, one worker runs each of the 3 tests several times, and the run takes longer than the
-    // tests wait in all.
-    const most = Math.max(...waits.map(([worker]) => waits.filter(([other]) => other === worker).length));
-    expect(most).toBeLessThanOrEqual(3);
-    expect(took).toBeLessThan(waits.reduce((sum, [, waited]) => sum + waited, 0));
+    // Spread, some tests wait at the same moment. With one worker the program says that it spreads them too, and
+    // runs them one after another.
+    const atOnce = Math.max(...waits.map(([from]) => waits.filter(([other, until]) => other <= from && from < until).length));
+    expect(atOnce > 1).toBe(WORKERS > 1);
   });
 
   // Its tests wait for more than 30 seconds one after another, which leaves little of the usual time while other tests run.
@@ -370,7 +369,9 @@ const timer = setInterval(() => {
     const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"]);
     const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 6);
     expect(verdict).toBe("killed");
-    expect(failed[0].message).toMatch(/^Error: Test took more than \d+ MiB/);
+    // Only tests that are spread over workers are given up for their memory. With one worker none are, and the
+    // time that a test may take ends it.
+    expect(failed[0].message).toMatch(WORKERS > 1 ? /^Error: Test took more than \d+ MiB/ : /^Error: Test timed out in \d+ms/);
   });
 
   test("goes on without a change that a test does not end with", async ({ expect }) => {
