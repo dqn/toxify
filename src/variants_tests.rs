@@ -261,6 +261,22 @@ fn keeps_what_it_puts_in_place_apart_from_what_is_beside_it() {
 }
 
 #[test]
+fn keeps_as_an_expression_what_would_be_read_as_a_statement() {
+    // `{` starts a block where an arrow function starts what it gives.
+    assert_eq!(texts("const a = () => b || {};\n", "a.ts", 1), ["const a = () => b;\n", "const a = () => ({});\n"]);
+    assert_eq!(texts("const a = async () => await { b: c };\n", "a.ts", 1)[1], "const a = async () => ({ b: c });\n");
+    assert_eq!(changes("const a = () => b || {};\n"), ["1: b || {} -> b", "1: b || {} -> {}"]);
+    // A blank comes first where the code starts with `(` too, so that the first difference, which the ID has, stays.
+    assert_eq!(texts("const a = () => (b) ?? { c };\n", "a.ts", 1)[1], "const a = () =>  ({ c });\n");
+    assert_eq!(texts("const a = () => b || function () {};\n", "a.ts", 1)[1], "const a = () => function () {};\n");
+    // Where a statement starts, `function` and `class` start a declaration as well.
+    assert_eq!(texts("a || { b: c() };\n", "a.ts", 1)[1], "({ b: c() });\n");
+    assert_eq!(texts("a || function b() {};\n", "a.ts", 1)[1], "(function b() {});\n");
+    assert_eq!(texts("a || class B {};\n", "a.ts", 1)[1], "(class B {});\n");
+    assert_eq!(texts("a && function () {}();\n", "a.ts", 1), ["a;\n", "(function () {}());\n"]);
+}
+
+#[test]
 fn settles_a_negation_unless_something_else_does() {
     assert_eq!(changes("const a = !b;\nif (!c) {}\n"), ["1: !b -> true", "1: !b -> false", "2: !c -> true", "2: !c -> false"]);
     assert_eq!(changes("const a = !!b;\n"), ["1: !!b -> true", "1: !!b -> false"]);
@@ -344,7 +360,6 @@ fn leaves_out_a_change_that_changes_nothing_repeats_another_or_does_not_parse() 
     assert_eq!(changes("if (true) {}\n"), ["1: true -> false"]);
     assert_eq!(changes("if (a && a) go();\n").iter().filter(|change| change.ends_with("-> a")).count(), 1);
     assert!(!changes("a || (b && c) || d;\n").iter().any(|change| change.starts_with("1: || -> ??")));
-    assert_eq!(changes("a || function () {};\n"), ["1: a || function () {} -> a", "1: || -> ??"]);
     assert_eq!(changes("f(...a, ...b);\n"), ["1: ...a -> ...b", "1: ...b -> ...a"]);
 }
 

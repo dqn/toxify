@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem::{Discriminant, discriminant, replace};
 
 use oxc_allocator::Allocator;
@@ -8,6 +8,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::number::ToJsString;
 use oxc_syntax::operator::{LogicalOperator, UnaryOperator, UpdateOperator};
 use oxc_syntax::scope::ScopeFlags;
+use regex::Regex;
 
 use crate::edit::Edit;
 use crate::regex_cut::shorter_regexes;
@@ -82,6 +83,8 @@ pattern! {
     WORDS = r"[A-Za-z']+";
     ENGLISH = r"(?i-u:\b(a|an|and|are|as|be|by|for|from|has|in|is|it|no|not|of|on|or|that|the|this|to|with)\b)";
     CODE = r"=>|[{}<>]| = |;[\s\u{feff}]*$";
+    BLOCK = r"^\{";
+    STATEMENT = r"^(\{|(async\s+)?function\b|class\b)";
 }
 
 /// The file with one thing on `lines` changed at a time. The README lists the changes. What would keep
@@ -103,6 +106,7 @@ pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
         steps: HashSet::new(),
         returned: Returned::Unknown,
         statements: HashSet::new(),
+        read_as_statements: HashMap::new(),
     };
     finder.visit_program(&program);
     let found = finder.found;
@@ -131,6 +135,9 @@ struct Finder<'t> {
     returned: Returned,
     /// Expressions that are statements: their value is not used.
     statements: HashSet<Span>,
+    /// The places where code is read as a statement, and how it starts then: with `{` where an arrow
+    /// function starts what it gives, and also with `function` or `class` where a statement starts.
+    read_as_statements: HashMap<u32, &'static Regex>,
 }
 
 impl<'t> Finder<'t> {
@@ -155,7 +162,7 @@ impl<'t> Finder<'t> {
         if !self.lines.contains(&line) {
             return;
         }
-        let edit = Edit::new(span.start as usize, span.end as usize, self.apart(span, to));
+        let edit = Edit::new(span.start as usize, span.end as usize, self.apart(span, &self.as_expression(span, to)));
         if edit.result(self.text).is_some_and(|result| self.seen.insert(result)) {
             self.found.push(Variant { line, from: self.code(span).to_owned(), to: to.to_owned(), edit, alike: None });
         }
@@ -166,6 +173,17 @@ impl<'t> Finder<'t> {
         let (before, after) = (self.text[..span.start as usize].chars().next_back(), self.text[span.end as usize..].chars().next());
         let blank = |pair: Option<(char, char)>| if pair.is_some_and(joins) { " " } else { "" };
         [blank(before.zip(to.chars().next())), to, blank(to.chars().next_back().zip(after))].concat()
+    }
+
+    /// The code to put in place of a span, in parentheses where it would be read as a statement. The change
+    /// is called the same with them.
+    fn as_expression(&self, span: Span, to: &str) -> String {
+        if !self.read_as_statements.get(&span.start).is_some_and(|start| start.is_match(to)) {
+            return to.to_owned();
+        }
+        // The ID has the place of the first difference: a blank keeps it where the code starts with `(` too.
+        let blank = if self.code(span).starts_with('(') { " " } else { "" };
+        format!("{blank}({to})")
     }
 
     /// Put what an array or an object copies in its place, in parentheses unless it reads as one whatever
@@ -433,6 +451,7 @@ impl<'a> Visit<'a> for Finder<'_> {
         }
         let used = if let Expression::ChainExpression(chain) = expression { chain.expression.span() } else { expression.span() };
         self.statements.insert(used);
+        self.read_as_statements.insert(node.span.start, &STATEMENT);
         self.remove_statement(node.span);
         walk::walk_expression_statement(self, node);
     }
@@ -461,6 +480,7 @@ impl<'a> Visit<'a> for Finder<'_> {
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
         self.within(node.return_type.as_deref(), node.r#async, |finder| {
             if let Some(value) = node.body.as_expression() {
+                finder.read_as_statements.insert(value.span().start, &BLOCK);
                 finder.empty(value);
             }
             walk::walk_arrow_function_expression(finder, node);
