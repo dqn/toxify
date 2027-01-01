@@ -236,8 +236,9 @@ export const free = 1;
         ("export const free = 1;", "export const free = 3;", false),
     ];
 
-    /// `own` is the directory that has the TypeScript, and `tsc` the script that stands for its tsc.
-    fn check(typescript: &str, tsc: impl Fn(&Path, &Path) -> String) -> bool {
+    /// `own` is the directory that has the TypeScript, and `tsc` the script that stands for its tsc. Returns
+    /// what that wrote to its log.
+    fn check(typescript: &str, tsc: impl Fn(&Path, &Path) -> String) -> String {
         let home = tempfile::tempdir().unwrap();
         let (root, log) = (home.path().join("repo"), home.path().join("tsc-runs"));
         let installed = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("node_modules")).unwrap();
@@ -284,20 +285,22 @@ export const free = 1;
             assert_eq!(at_once.iter().filter(|found| found.is_none()).count(), 4, "{at_once:?}");
         }
         assert_eq!(found.unwrap(), CHANGES.map(|(_, _, is_worse)| is_worse));
-        log.exists()
+        fs::read_to_string(log).unwrap_or_default()
     }
 
     fn noting(real: &Path, log: &Path) -> String {
-        format!("#!/bin/sh\necho run >> '{}'\nexec node '{}/bin/tsc' \"$@\"\n", log.display(), real.display())
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexec node '{}/bin/tsc' \"$@\"\n", log.display(), real.display())
     }
 
     #[test]
     fn finds_what_a_change_makes_wrong_in_a_typescript_that_stays() {
-        assert!(!check("typescript6", noting));
+        assert_eq!(check("typescript6", noting), "");
     }
 
     #[test]
     fn finds_what_a_change_makes_wrong_with_a_tsc_for_each() {
-        assert!(check("typescript", noting));
+        let runs = check("typescript", noting);
+        // Each thread that checks keeps types of its own.
+        assert!(!runs.is_empty() && runs.lines().all(|args| args.ends_with("--checkers 1")), "{runs}");
     }
 }

@@ -150,8 +150,9 @@ pub struct KeptVitest {
     root: PathBuf,
 }
 
-/// What makes a Node take less memory, and hardly longer. Its workers get the same and more.
-const SMALL: &str = "--max-semi-space-size=4";
+/// What makes a Node take less memory, and hardly longer: otherwise, it lets its heap grow far beyond what
+/// is in use before it looks for what is not. Its workers get the same and more.
+const SMALL: [&str; 3] = ["--max-semi-space-size=4", "--initial-old-space-size=16", "--heap-growing-percent=40"];
 
 /// What to start a Vitest with.
 pub struct Start<'a> {
@@ -173,7 +174,7 @@ impl KeptVitest {
         let program = root.join(".git/karaburi-vitest.mjs");
         fs::write(&program, PROGRAM)?;
         let own = [text(&program), text(like), report.map(text).unwrap_or_default()];
-        let args: Vec<String> = [SMALL.to_owned()].into_iter().chain(own).chain(args.iter().cloned()).collect();
+        let args: Vec<String> = SMALL.map(str::to_owned).into_iter().chain(own).chain(args.iter().cloned()).collect();
         Ok(Self { process: runner.start(node()?.as_os_str(), &args, cwd, env)?, root: (*root).to_owned() })
     }
 

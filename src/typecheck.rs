@@ -53,13 +53,23 @@ pub fn config_for(base: &Path, files: &[String]) -> (PathBuf, Value) {
     (base.with_file_name(CONFIG), contents)
 }
 
+/// The major version of the TypeScript of a tsconfig.json.
+fn version_of(base: &Path) -> Option<u32> {
+    let package = fs::read(find_up(base.parent()?, "node_modules/typescript/package.json")?).ok()?;
+    serde_json::from_slice::<Value>(&package).ok()?["version"].as_str()?.split('.').next()?.parse().ok()
+}
+
 /// Whether the TypeScript of a tsconfig.json can stay in a process, which it can before version 7.
 pub fn stays(base: &Path) -> bool {
-    let major = || {
-        let package = fs::read(find_up(base.parent()?, "node_modules/typescript/package.json")?).ok()?;
-        serde_json::from_slice::<Value>(&package).ok()?["version"].as_str()?.split('.').next()?.parse::<u32>().ok()
-    };
-    major().is_some_and(|major| major < 7)
+    version_of(base).is_some_and(|major| major < 7)
+}
+
+/// The arguments for the tsc of `base` to check what `config` names. From version 7 on, it checks with
+/// four threads that each keep types of their own. For a few files, one takes two thirds of the memory and
+/// little longer.
+fn arguments(base: &Path, config: &Path) -> Vec<String> {
+    let own: &[&str] = if version_of(base).is_some_and(|major| major >= 7) { &["--checkers", "1"] } else { &[] };
+    ["-p", &text(config), "--pretty", "false"].iter().chain(own).map(|word| (*word).to_owned()).collect()
 }
 
 /// Start the process in which such a TypeScript stays.
@@ -120,8 +130,7 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec
         let Some(Compiler { base, tsc }) = compiler else { continue };
         let (config, contents) = config_for(&base, &names.iter().map(|name| text(name)).collect::<Vec<_>>());
         fs::write(&config, contents.to_string())?;
-        let args = ["-p".to_owned(), text(&config), "--pretty".to_owned(), "false".to_owned()];
-        let run = runner.run(tsc.as_os_str(), &args, root, &[], Limits::default())?;
+        let run = runner.run(tsc.as_os_str(), &arguments(&base, &config), root, &[], Limits::default())?;
         errors.extend(ERROR.captures_iter(&run.output).map(|found| TypeError {
             file: name_in(root, &text(&root.join(&found[1]))),
             line: found[2].parse().unwrap_or(0),
@@ -167,8 +176,7 @@ pub fn errors_of_each(
             fs::write(file, text)?;
         }
         fs::write(&config, contents.to_string())?;
-        let args = ["-p".to_owned(), text(&config), "--pretty".to_owned(), "false".to_owned()];
-        runner.run(compiler.tsc.as_os_str(), &args, root, &[], Limits::default())
+        runner.run(compiler.tsc.as_os_str(), &arguments(&compiler.base, &config), root, &[], Limits::default())
     };
     let ran = run();
     files.iter().for_each(|file| drop(fs::remove_file(file)));
