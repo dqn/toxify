@@ -380,9 +380,11 @@ impl Bench {
             copy.record()?;
         }
         let cwd = directory_in(&copy.dir, &shared.directory);
-        let bin = find_up(&cwd, "node_modules/.bin");
-        let env = bin.map(|bin| ("PATH".to_owned(), format!("{}:{}", bin.display(), env::var_os("PATH").unwrap_or_default().display())));
-        let env = env.into_iter().chain([temporary_in(&copy.dir)]).collect();
+        // The commands of the directory come before those of the ones above, as a package manager has them.
+        let bins = cwd.ancestors().take_while(|above| above.starts_with(&copy.dir)).map(|above| above.join("node_modules/.bin"));
+        let bins: Vec<String> = bins.filter(|bin| bin.exists()).map(|bin| text(&bin)).collect();
+        let path = || format!("{}:{}", bins.join(":"), env::var_os("PATH").unwrap_or_default().display());
+        let env = (!bins.is_empty()).then(|| ("PATH".to_owned(), path())).into_iter().chain([temporary_in(&copy.dir)]).collect();
         Ok(Self { copy, cwd, shared, env, state: Mutex::default(), modules: Mutex::default() })
     }
 

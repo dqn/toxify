@@ -288,6 +288,17 @@ test("is ok", () => {
     expect(status).toBe(1);
   });
 
+  test("takes the commands of the directories above too, as a package manager does", async ({ expect }) => {
+    using repo = new Repo(Object.fromEntries(Object.entries(base).map(([name, text]) => [`packages/app/${name}`, text])));
+    // The package has commands of its own, and Vitest is only at the root.
+    repo.write({ "packages/app/node_modules/.bin/other": "#!/bin/sh\n" });
+    repo.commit({ "packages/app/src/add.ts": GUARDED });
+    for (const how of [["--fresh", "HEAD"], ["HEAD", "--", "vitest", "run"]]) {
+      const { stdout } = await repo.run(["lines", "--json", "--whole-lines", ...how], "packages/app");
+      expect(verdicts(stdout)).toMatchObject({ "packages/app/src/add.ts:3": "survived", "packages/app/src/add.ts:5": "killed" });
+    }
+  });
+
   test("sums up in text, and leaves out a file the change deletes", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/old.ts": "export {};\n" });
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS, "src/old.ts": null });
