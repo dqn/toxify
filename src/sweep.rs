@@ -211,6 +211,8 @@ pub struct Notes {
     apart: HashSet<usize>,
     /// The test files that pass when they are loaded with a change on.
     passed: HashSet<(usize, String)>,
+    /// How many times a test file passed when it was loaded without a change.
+    pub unchanged: usize,
     /// The changes with which a test does not end.
     pub late: HashSet<usize>,
     spread: HashMap<String, SpreadNotes>,
@@ -357,6 +359,7 @@ impl Notes {
                 "late" => own.late.extend(number(2)),
                 // One that the file does not reach then says nothing.
                 "passed" if entry[3] == true => own.passed.extend(number(2).map(|id| (id, name))),
+                "unchanged" => own.unchanged += 1,
                 "spoilt" => notes.spoilt = true,
                 "tests" => spread.tests = number(3),
                 "before" => {

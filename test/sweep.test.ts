@@ -142,6 +142,29 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 5 -> 6": "survived", "1: 9 -> 10": "survived" });
   });
 
+  test("makes sure of many changes at the same time when a test file does not fail beside itself", async ({ expect }) => {
+    const names = ["a", "b", "c", "d"];
+    using repo = new Repo({
+      "src/size.ts": `const sizes = new Map([${names.map((name, index) => `["${name}", ${index + 1}]`).join(", ")}]);\nexport const sizeOf = (name: string) => sizes.get(name);\n`,
+    });
+    const runs = `${repo.dir}-runs`;
+    repo.write({
+      "src/size.test.ts": testOf(
+        'import { appendFileSync } from "node:fs";\nimport { sizeOf } from "./size.ts";',
+        `beforeAll(async () => {
+  appendFileSync(${JSON.stringify(runs)}, "(");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  return () => appendFileSync(${JSON.stringify(runs)}, ")");
+});
+test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([1, 2, 3, 4]));`,
+      ),
+    });
+    const { stdout } = await repo.run(["lines", "--json", "src/size.ts:1", "--", "vitest", "run"]);
+    expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 4 -> 5": "killed" });
+    // One after another, each would end before the next one starts.
+    expect(fs.readFileSync(runs, "utf8")).not.toMatch(/(\(\)){8}$/);
+  });
+
   test("tries the changes in what a test runs in another process, unless that cannot tell which one is on", async ({ expect }) => {
     const run = (options: string) => testOf(
       'import { execFileSync } from "node:child_process";',

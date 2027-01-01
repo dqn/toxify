@@ -213,6 +213,9 @@ const MOST_SPREAD: usize = 2;
 /// How many times to start over without the changes with which a test does not end.
 const MOST_LATE: usize = 5;
 
+/// How many workers load a test file at once to see whether it fails beside itself.
+const BESIDE: usize = 4;
+
 fn ms_since(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
@@ -733,7 +736,7 @@ impl Bench {
         }
 
         // A test file can also fail for running beside itself, such as when it needs a port. So what
-        // failed has to fail again while nothing else runs.
+        // failed has to fail again, while nothing else runs unless the files pass beside themselves.
         let failed = |(before, now): (&sweep::Noticed, &sweep::Noticed)| match (before, now) {
             (sweep::Noticed::Unsure(_), sweep::Noticed::By(failures)) => {
                 sweep::Noticed::Unsure(distinct(failures.iter().map(|failure| &failure.file)))
@@ -742,7 +745,8 @@ impl Bench {
         };
         let mut again: Vec<_> = unsure.iter().zip(&found).map(failed).collect();
         let doubtful: Vec<usize> = (0..again.len()).filter(|index| matches!(again[*index], sweep::Noticed::Unsure(_))).collect();
-        self.load_with(&mut state, &loading, 1, &mut again)?;
+        let workers = if self.pass_beside(&mut state, &loading, workers, &again)? { workers } else { 1 };
+        self.load_with(&mut state, &loading, workers, &mut again)?;
         for index in doubtful {
             found[index] = match (&again[index], &unsure[index]) {
                 (sweep::Noticed::Unsure(_) | sweep::Noticed::Alone(_) | sweep::Noticed::Not { .. }, sweep::Noticed::Unsure(tests)) => {
@@ -769,6 +773,21 @@ impl Bench {
             }
             self.run_pairs(state, loading, options.workers.unwrap_or(*WORKERS), pairs)?.0.leave_out_passed(found);
         }
+    }
+
+    /// Whether the test files that `found` is not sure of pass without a change while several workers load
+    /// the same one. This only looks when it takes fewer loads than there are to do after it.
+    fn pass_beside(&self, state: &mut State, loading: &Loading, workers: usize, found: &[sweep::Noticed]) -> Result<bool> {
+        let pairs = pairs_of(found, loading.places, &loading.swept.reached, &|_, _| false);
+        let names = distinct(pairs.iter().map(|(_, name)| name));
+        let times = workers.min(BESIDE);
+        if times < 2 || names.len() * times >= pairs.len() {
+            return Ok(false);
+        }
+        let unchanged: Vec<Pair> = names.into_iter().flat_map(|name| vec![(Vec::new(), name); times]).collect();
+        let wanted = unchanged.len();
+        let (notes, ran) = self.run_pairs(state, loading, workers, unchanged)?;
+        Ok(matches!(ran, Ran::Done(_)) && notes.unchanged == wanted)
     }
 
     /// Load the test files that `found` is not sure of, and note there what comes of it. Returns whether

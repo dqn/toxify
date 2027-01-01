@@ -286,8 +286,10 @@ class LoadingRunner extends Runner {
     this.file = paths[0];
     this.ids = this.claim();
     // Nothing is left to try, so this ends here.
-    if (this.ids.length === 0) throw new Error("karaburi: nothing to try");
-    note("try", this.file, this.ids.join());
+    if (!this.ids) throw new Error("karaburi: nothing to try");
+    // Several workers can load the file without a change, which only differ in this.
+    this.label = this.ids.join() || `-${process.pid}`;
+    note("try", this.file, this.label);
     const caught = (error) => this.notice(undefined, error ?? new Error("rejected"));
     process.on("unhandledRejection", caught).on("uncaughtException", caught);
     run.reached = new Set();
@@ -295,18 +297,18 @@ class LoadingRunner extends Runner {
     return super.onBeforeCollect?.(paths);
   }
 
-  /** Each worker takes others of the changes to try with its file. */
+  /** Each worker takes others of the changes to try with its file, or none to load it as it is. */
   claim() {
     for (const [index, [ids, file, spare]] of plan.pairs.entries()) {
       const open = ids.filter(isOpen);
-      if (file !== this.file || open.length === 0) continue;
+      if (file !== this.file || (ids.length > 0 && open.length === 0)) continue;
       try {
         fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
         this.spare = spare;
         return open;
       } catch {}
     }
-    return [];
+    return undefined;
   }
 
   notice(test, error) {
@@ -314,8 +316,8 @@ class LoadingRunner extends Runner {
     this.isNoticed = true;
     this.isOver = !plan.every;
     const [id, ...others] = this.ids;
-    // Any of them can be why.
-    if (others.length > 0) return;
+    // Any of them can be why, or none.
+    if (id === undefined || others.length > 0) return;
     note(run.left < 0 ? "late" : "noticed", this.file, id, failureOf(test, error));
     fs.writeSync(noticed, Buffer.from([1]), 0, 1, id);
   }
@@ -344,8 +346,9 @@ class LoadingRunner extends Runner {
     const apartNow = reachedApart();
     for (const place of apartNow) run.reached.add(place);
     if (apartNow.length > 0 || hasChildren()) endLeftovers({ all: true });
+    if (this.ids.length === 0 && !this.isNoticed) note("unchanged", this.file);
     for (const id of this.ids) if (!this.isNoticed) note("passed", this.file, id, run.reached.has(plan.places[id]));
-    note("loaded", this.file, this.ids.join());
+    note("loaded", this.file, this.label);
     this.isOver = true;
   }
 }

@@ -220,8 +220,9 @@ the test files that reach it load with the change on from the start, in workers 
 files that take more than a second, only the one that runs the most of the code does so, without the
 longest of its tests that do not reach the change. A file first loads with all of those changes on at
 once, and with each one only where that fails or one change hides another. What fails there has to fail
-again with all of its tests and nothing else running, since a test can need the ones before it, and a
-test file can fail for running beside itself.
+again with all of its tests, since a test can need the ones before it, and with nothing else running,
+since a test file can fail for running beside itself. When many do, each file first loads four times at
+once without a change, and if that passes, they fail again beside each other.
 
 Tests of a file that imports `child_process` mostly wait for other processes. So many workers share them,
 up to the `maxWorkers` of your config: each loads the file with one change on from the start, and runs one
