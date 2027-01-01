@@ -79,7 +79,7 @@ pub fn describe(judged: &[Judged]) -> String {
     lines.extend(sum("added", judged.iter().filter(|test| test.added).collect()));
     lines.extend(sum("edited", judged.iter().filter(|test| !test.added).collect()));
     if judged.iter().any(|test| test.verdict == Verdict::Inconclusive) {
-        lines.push("Not judged says nothing about a test; maomao without `tests` tells what it notices.".to_owned());
+        lines.push("Not judged says nothing about a test; `maomao run` tells what it notices.".to_owned());
     }
     lines.join("\n")
 }

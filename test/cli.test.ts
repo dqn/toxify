@@ -224,7 +224,7 @@ describe.concurrent("maomao tests", () => {
     expect(stdout.match(/src\/sub\.test\.ts.*/)?.[0]).toBe("src/sub.test.ts 3 test(s)");
     expect(stdout.match(/Cannot find module/g)).toHaveLength(1);
     expect(stdout).toContain("4 added: 1 fail without the change, 0 pass, 3 not judged");
-    expect(stdout).toContain("maomao without `tests` tells what it notices");
+    expect(stdout).toContain("`maomao run` tells what it notices");
     expect(status).toBe(0);
   });
 
@@ -497,7 +497,7 @@ describe.concurrent("maomao tests", () => {
     expect(ran.status).toBe(0);
   });
 
-  test("reverts what --source names and keeps what --keep names", async ({ expect }) => {
+  test("reverts what --source names and keeps what --exclude names", async ({ expect }) => {
     using repo = new Repo({
       ...base,
       "src/test-helpers/limit.ts": "export const limit = -Infinity;\n",
