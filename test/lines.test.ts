@@ -272,6 +272,10 @@ test("is ok", () => {
     const missing = await repo.run(["lines", "HEAD", "--", "no-such-command"]);
     expect(missing.stderr).toContain("no-such-command");
     expect(missing.status).toBe(2);
+
+    const late = await repo.run(["lines", "--timeout", "1", "HEAD", "--", "sleep", "3"]);
+    expect(late.stderr).toContain("the command does not finish within the --timeout of 1s with every line in place");
+    expect(late.status).toBe(2);
   });
 
   test("tries the files in the current directory, with its own commands on the PATH", async ({ expect }) => {

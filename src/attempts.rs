@@ -441,7 +441,12 @@ impl Attempts {
             }
         }
         if let Some(failed) = failure(&before) {
-            return Err(Error::exit(format!("the command fails with every line in place:\n{}", tail(&before[failed].run.output))));
+            let run = &before[failed].run;
+            if let Some(timeout) = self.options.timeout.filter(|_| run.timed_out) {
+                let limit = format!("the --timeout of {}s", timeout / 1000.0);
+                return Err(Error::exit(format!("the command does not finish within {limit} with every line in place")));
+            }
+            return Err(Error::exit(format!("the command fails with every line in place:\n{}", tail(&run.output))));
         }
         if command.tests.is_none() && before.iter().any(|one| one.run.ran == Some(0)) {
             let words = (command.words)(&benches[0].copy.dir);
@@ -453,7 +458,12 @@ impl Attempts {
     }
 
     fn before_on(&self, benches: &[Arc<Bench>], command: &Command) -> Result<Vec<Before>> {
-        at_once(benches, |bench| bench.before(command, &self.share(), benches.len() == 1))
+        at_once(benches, |bench| bench.before(command, &self.unchanged(), benches.len() == 1))
+    }
+
+    /// The options for a run without a change, which a given timeout stops like any other.
+    fn unchanged(&self) -> RunOptions {
+        RunOptions { timeout: self.options.timeout, ..self.share() }
     }
 
     /// About how long all runs take if one takes `took`.
@@ -800,7 +810,7 @@ impl Attempts {
         let bench = Self::bench(&self.shared, Task::spawn(move || first.another()));
         self.benches.lock().unwrap().push(bench.clone());
         let bench = bench.wait()?;
-        let before = bench.before(command, &self.share(), false)?;
+        let before = bench.before(command, &self.unchanged(), false)?;
         Ok((before.run.status == Some(0)).then_some(bench))
     }
 }

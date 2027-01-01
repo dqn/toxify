@@ -79,7 +79,7 @@ pub struct RunOptions {
 pub struct Run {
     pub status: Option<i32>,
     pub output: String,
-    timed_out: bool,
+    pub timed_out: bool,
     failed: Option<Vec<Failure>>,
     pub ran: Option<usize>,
 }
