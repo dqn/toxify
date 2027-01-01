@@ -48,7 +48,13 @@ fn default_base(git: &Git) -> Result<String> {
 }
 
 fn merge_base(git: &Git, a: &str, b: &str) -> Result<String> {
-    Ok(git.run(&["merge-base", a, b])?.trim().to_owned())
+    let found = git.run(&["merge-base", a, b]);
+    // Git says nothing when there is none.
+    let is_commit = |name: &str| git.attempt(&["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")]).is_some();
+    if found.is_err() && is_commit(a) && is_commit(b) {
+        return Err(Error::exit(format!("{a} and {b} have no commit in common here; in a shallow clone, fetch more history")));
+    }
+    Ok(found?.trim().to_owned())
 }
 
 /// The base and the head.
@@ -56,7 +62,7 @@ fn endpoints(git: &Git, spec: &str) -> Result<(String, String)> {
     let or_head = |name: &str| if name.is_empty() { "HEAD".to_owned() } else { name.to_owned() };
     if let Some(range) = RANGE.captures(spec) {
         let head = git.run(&["rev-parse", "--verify", &format!("{}^{{commit}}", or_head(&range[2]))])?.trim().to_owned();
-        return Ok((merge_base(git, &or_head(&range[1]), &head)?, head));
+        return Ok((merge_base(git, &or_head(&range[1]), &or_head(&range[2]))?, head));
     }
     let found = git.run(&["rev-list", "--parents", "-n", "1", spec, "--"])?;
     let mut commits = found.trim().split(' ');

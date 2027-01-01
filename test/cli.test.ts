@@ -622,6 +622,17 @@ describe.concurrent("karaburi", () => {
     }
   });
 
+  test("says so when a branch has no commit in common with what it is compared with", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.git("checkout", "-q", "--orphan", "alone");
+    repo.git("commit", "-q", "-m", "alone");
+    for (const args of [[], ["main..HEAD"], ["lines", "--list"]]) {
+      const { status, stderr } = await repo.run(args);
+      expect(stderr).toContain("karaburi: main and HEAD have no commit in common here; in a shallow clone, fetch more history\n");
+      expect(status).toBe(2);
+    }
+  });
+
   test("runs tests in an e2e directory only with --e2e", async ({ expect }) => {
     using repo = new Repo(base);
     const deployed = path.join(repo.dir, ".git/deployed");
