@@ -14,6 +14,8 @@ export class Repo {
   readonly dir = path.join(this.#home, "repo");
   /** The temporary directory of the runs. */
   readonly tmp = path.join(this.#home, "tmp");
+  /** What the runs keep for later ones. */
+  readonly cache = path.join(this.#home, "cache");
 
   constructor(files: Record<string, string>) {
     fs.mkdirSync(this.dir);
@@ -54,7 +56,7 @@ export class Repo {
   start(args: string[], cwd = ".", env: Record<string, string> = {}): { child: ChildProcess; result: Promise<Result> } {
     const child = spawn(cli, args, {
       cwd: path.join(this.dir, cwd),
-      env: { ...process.env, TMPDIR: this.tmp, ...env },
+      env: { ...process.env, TMPDIR: this.tmp, KARABURI_CACHE: this.cache, ...env },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";

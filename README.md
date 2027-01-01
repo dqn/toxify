@@ -289,6 +289,12 @@ output finds what it finds there.
 What runs in a copy gets a temporary directory of its own in `TMPDIR`, which goes with the copy. So a
 test that names its temporary files itself does not get in the way of the same test in another copy.
 
+What a run keeps for the next one is in `~/Library/Caches/karaburi`, or `~/.cache/karaburi` on Linux:
+for Vitest 5, what it makes of the files that no run changed. Vitest finds that by the path of a file, so the copies of a repository are in the same places each time.
+It is the cache that Vitest has by itself, in a place of its own, so `fsModuleCache: false` in your
+config turns it off here too. What is a month old is deleted. `KARABURI_CACHE` names another directory
+for it, and it is safe to delete.
+
 After each run of Vitest, the copy gets back the files it had before: what the tests created is
 deleted, and what they changed or deleted is restored, apart from `node_modules`. So what one run
 leaves does not decide the next. `karaburi lines` does not do this for another command, which can need

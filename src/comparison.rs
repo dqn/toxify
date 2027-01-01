@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::change::{Change, Range};
 use crate::child::{Answer, Limits, Runner};
-use crate::copy::{Copy, temporary_in};
+use crate::copy::Copy;
 use crate::declared::edited_tests;
+use crate::directories::temporary_in;
 use crate::errors::{Error, Result, log};
 use crate::files::{FileKind, file_kind};
 use crate::kept_vitest::{KeptVitest, RunRequest, Start};
@@ -73,7 +74,7 @@ impl Comparison<'_> {
         let Change { reverted, kept, added_lines, .. } = self.change;
         log(format!("running {} test file(s) with {}", files.len(), self.range.base.label));
         if let Some(kept) = self.kept.borrow().as_ref() {
-            kept.vitest.open();
+            kept.vitest.open(self.copy.modules()?.as_deref());
         }
         self.copy.record()?;
         self.restored.borrow_mut().extend_from_slice(files);

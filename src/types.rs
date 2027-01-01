@@ -109,7 +109,7 @@ impl Types {
     fn own_copy(&self, state: &mut State) -> Result<Arc<Copy>> {
         Ok(match &state.own {
             Some(own) => Arc::clone(own),
-            None => Arc::clone(state.own.insert(self.copy.another()?)),
+            None => Arc::clone(state.own.insert(self.copy.another_to_check()?)),
         })
     }
 
@@ -196,7 +196,8 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::copy::{Listing, new_directory};
+    use crate::copy::Listing;
+    use crate::directories::new_directory;
     use crate::git::Git;
     use crate::task::at_once;
 
@@ -266,7 +267,7 @@ export const free = 1;
         git.run(&["add", "-A"]).unwrap();
         git.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "x"]).unwrap();
 
-        let copy = Copy::create(new_directory(Path::new("")).unwrap(), Listing::start(&git, false), None, Path::new("")).unwrap();
+        let copy = Copy::create(new_directory(Path::new(""), None).unwrap(), Listing::start(&git, false), None, Path::new("")).unwrap();
         let types = Types::new(Arc::new(Runner::new().unwrap()), Arc::clone(&copy), &["src/a.ts".into(), "src/c.ts".into()]).unwrap();
         // What the copy has on the disk does not matter, as a test can run there at the same time.
         copy.write("src/a.ts", "export {};\n", false).unwrap();

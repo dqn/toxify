@@ -21,6 +21,11 @@ pattern! {
         | (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?)$
         | (^|/)tsconfig[^/]*\.json$
         | \.config\.[cm]?[jt]s$";
+    DECIDES_CODE = r"(?x)
+        (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?)$
+        | (^|/)[jt]sconfig[^/]*\.json$
+        | (^|/)\.(babel|swc|postcss|browserslist)[^/]*$
+        | \.config\.[cm]?[jt]s$";
     MOCKS = r"^(?:.*/)?_*mocks?_*/";
     E2E = r"(^|/)e2e/";
 }
@@ -33,6 +38,11 @@ pub fn mocks_dir(name: &str) -> Option<&str> {
 /// Whether a test may act on real services, going by its directory.
 pub fn is_e2e(name: &str) -> bool {
     E2E.is_match(name)
+}
+
+/// Whether a file decides what tools make of the code in others: a config, or what is installed.
+pub fn decides_code(name: &str) -> bool {
+    DECIDES_CODE.is_match(name)
 }
 
 /// What a changed file is: only `source` files are reverted, unless an option says otherwise.

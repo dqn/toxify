@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::env;
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
@@ -9,11 +8,14 @@ use std::sync::{Arc, Mutex};
 
 use rustix::fs::Timespec;
 
-use crate::disk::{WORKERS, clone, delete, delete_later, replace, set_time, time_of, unless_gone};
+use crate::directories::{new_directory, remove, temporary_of};
+use crate::disk::{WORKERS, clone, delete, replace, set_time, time_of, unless_gone};
 use crate::errors::{Error, Result, log};
+use crate::files::decides_code;
 use crate::git::{Git, names};
 use crate::leftovers;
 use crate::paths::{is_outside, normalize, relative, text as path_text};
+use crate::store::{Store, digest};
 use crate::task::{Task, at_once, spread, walk};
 use crate::text::{group_by, pattern};
 
@@ -74,17 +76,19 @@ struct Original {
     index: PathBuf,
     /// Whether a part of the index is in another file.
     is_split: bool,
+    store: Option<Store>,
 }
 
 impl Original {
     fn read(git: &Git) -> Result<Self> {
-        let found =
-            git.run(&["rev-parse", "--show-object-format", "--git-path", "objects", "--git-path", "index", "--shared-index-path"])?;
+        let asked = ["--show-object-format", "--git-path", "objects", "--git-path", "index", "--git-common-dir", "--shared-index-path"];
+        let found = git.run(&[&["rev-parse"][..], &asked].concat())?;
         let mut lines = found.lines();
         let mut next = || lines.next().ok_or_else(|| Error::exit("git rev-parse tells too little"));
         let format = next()?.to_owned();
         let (objects, index) = (git.root.join(next()?), git.root.join(next()?));
-        Ok(Self { format, objects, index, is_split: lines.next().is_some(), git: git.clone() })
+        let store = fs::canonicalize(git.root.join(next()?)).ok().and_then(|repository| Store::of(&repository));
+        Ok(Self { format, objects, index, store, is_split: lines.next().is_some(), git: git.clone() })
     }
 }
 
@@ -122,6 +126,11 @@ impl Listing {
         let own = git.clone();
         let files = if is_of_commit { Task::spawn(move || list_files(&own).map(Arc::new)) } else { Task::pending() };
         Self { git: git.clone(), original, ignored, files }
+    }
+
+    /// Where a copy is to be, with the directory `within` it already there.
+    pub fn directory(&self, within: &Path) -> Result<PathBuf> {
+        new_directory(within, self.original.wait()?.store.as_ref())
     }
 }
 
@@ -161,6 +170,8 @@ struct Common {
     scripts: Mutex<HashMap<PathBuf, Option<Arc<str>>>>,
     /// When the files that are the same in the original were written there.
     times: Task<Arc<Times>>,
+    /// The entries of the commit, as `ls-tree` gives them.
+    tree: Task<Arc<Vec<String>>>,
     indexed: Indexed,
     /// None when Git has to check the files out.
     parts: Task<Arc<Option<Parts>>>,
@@ -200,15 +211,15 @@ pub struct Copy {
 impl Copy {
     /// A copy that has only the files that `files_among` and `has_file` find, which is enough to read them.
     pub fn to_read(original: &Git, commit: Option<&str>) -> Result<Self> {
-        let dir = new_directory(Path::new(""))?;
+        let dir = new_directory(Path::new(""), None)?;
         let made = (|| {
             let known = Arc::new(Original::read(original)?);
             let git = new_repository(&dir, &known, None)?;
             let (commit, indexed) = Indexed::of(&known, &git, commit)?;
             git.run(&["read-tree", &commit])?;
             let (ignored, times, parts) = (Task::ready(Arc::default()), Task::ready(Arc::default()), Task::ready(Arc::default()));
-            let common =
-                Common { original: known, ignored, has_told: AtomicBool::new(true), scripts: Mutex::default(), times, indexed, parts };
+            let (has_told, tree) = (AtomicBool::new(true), Task::ready(Arc::default()));
+            let common = Common { original: known, ignored, has_told, scripts: Mutex::default(), times, tree, indexed, parts };
             Ok(Self { dir: dir.clone(), git, commit, common: Arc::new(common), files: Mutex::default(), is_partial: true })
         })();
         made.inspect_err(|_| remove(&dir))
@@ -217,7 +228,7 @@ impl Copy {
     /// Copies of the same files, made at the same time. `commit` is None for the original's files as
     /// they are.
     pub fn several(listing: Listing, commit: Option<&str>, count: usize) -> Result<Vec<Task<Arc<Self>>>> {
-        let first = Arc::new(Self::new(new_directory(Path::new(""))?, listing, commit, Path::new(""))?);
+        let first = Arc::new(Self::new(listing.directory(Path::new(""))?, listing, commit, Path::new(""))?);
         let others: Vec<_> = (1..count)
             .map(|_| {
                 let first = Arc::clone(&first);
@@ -228,14 +239,22 @@ impl Copy {
         Ok([filled].into_iter().chain(others).collect())
     }
 
-    /// Make one in `dir`, which `new_directory` made for `within`.
+    /// Make one in `dir`, which `Listing::directory` made for `within`.
     pub fn create(dir: PathBuf, listing: Listing, commit: Option<&str>, within: &Path) -> Result<Arc<Self>> {
         Arc::new(Self::new(dir, listing, commit, within)?).fill()
     }
 
     /// Another copy of the same files.
     pub fn another(&self) -> Result<Arc<Self>> {
-        let dir = new_directory(Path::new(""))?;
+        self.another_in(new_directory(Path::new(""), self.common.original.store.as_ref())?)
+    }
+
+    /// One in which no Vitest runs, so that those that have one are in the same places in each run.
+    pub fn another_to_check(&self) -> Result<Arc<Self>> {
+        self.another_in(new_directory(Path::new(""), None)?)
+    }
+
+    fn another_in(&self, dir: PathBuf) -> Result<Arc<Self>> {
         let git = new_repository(&dir, &self.common.original, Some(&self.dir)).inspect_err(|_| remove(&dir))?;
         let (commit, common) = (self.commit.clone(), Arc::clone(&self.common));
         Arc::new(Self { dir, git, commit, common, files: Mutex::default(), is_partial: false }).fill()
@@ -248,7 +267,9 @@ impl Copy {
             let git = new_repository(&dir, &known, None)?;
             let (own, indexed) = Indexed::of(&known, &git, commit)?;
             let (reading, copy, of, is_as_it_is) = (original.clone(), git.clone(), own.clone(), commit.is_none());
-            let times = Task::spawn(move || read_times(&reading, &copy, &of, is_as_it_is).map(Arc::new));
+            let tree = Task::spawn(move || copy.names(&["ls-tree", "-r", "-z", "--full-tree", &of]).map(Arc::new));
+            let (entries, of) = (tree.clone(), own.clone());
+            let times = Task::spawn(move || read_times(&reading, &entries.wait()?, &of, is_as_it_is).map(Arc::new));
             let is_whole = !known.is_split && indexed.index.exists();
             let (listing, of, within) = (indexed.git.clone(), own.clone(), path_text(within));
             let parts = Task::spawn(move || {
@@ -260,7 +281,7 @@ impl Copy {
                 Ok(Arc::new(parts_of(&files, &within, holds())))
             });
             let has_told = AtomicBool::new(false);
-            let common = Common { original: known, ignored, has_told, scripts: Mutex::default(), times, indexed, parts };
+            let common = Common { original: known, ignored, has_told, scripts: Mutex::default(), times, tree, indexed, parts };
             Ok(Self { dir: dir.clone(), git, commit: own, common: Arc::new(common), files: Mutex::default(), is_partial: false })
         })();
         made.inspect_err(|_| remove(&dir))
@@ -324,7 +345,7 @@ impl Copy {
         self.put_from(&self.commit, &differing)
     }
 
-    /// Delete all but what `new_directory` made there.
+    /// Delete all but what was made there before the copy.
     fn clear(&self, directory: &Path, within: &Path) -> Result<()> {
         for entry in fs::read_dir(directory)? {
             let path = entry?.path();
@@ -343,6 +364,15 @@ impl Copy {
         let times = self.common.times.wait()?;
         let set = spread(&times.iter().collect::<Vec<_>>(), *WORKERS, |(name, time)| set_time(&self.dir.join(name), **time));
         Ok(set.into_iter().collect::<io::Result<()>>()?)
+    }
+
+    /// Where Vitest finds what it made of files in earlier runs. That tells the files by their text, and the
+    /// config, but not what else decides what it makes of them.
+    pub fn modules(&self) -> Result<Option<PathBuf>> {
+        let Some(store) = &self.common.original.store else { return Ok(None) };
+        let tree = self.common.tree.wait()?;
+        let deciding = tree.iter().filter(|entry| entry.split_once('\t').is_some_and(|(_, name)| decides_code(name)));
+        Ok(Some(store.join("modules").join(digest(deciding.map(String::as_str)))))
     }
 
     pub fn remove(&self) {
@@ -645,35 +675,6 @@ fn regular_file(entry: &str) -> Option<&str> {
     entry.starts_with("100").then(|| entry.split_once('\t').map(|(_, name)| name)).flatten()
 }
 
-/// Delete a copy. That takes as long as a few tests, so nobody waits for it.
-fn remove(dir: &Path) {
-    if let Err(error) = delete_later(&[dir.to_owned(), temporary_of(dir)]) {
-        log(format!("could not delete {}: {error}", dir.display()));
-    }
-}
-
-/// The directory for the temporary files of what runs in a copy: copies with the same one get in each
-/// other's way where a test names its files itself. It is not in the copy, as what a test finds above
-/// such a file would change with that.
-fn temporary_of(dir: &Path) -> PathBuf {
-    env::temp_dir().join(format!("{}-tmp", dir.file_name().unwrap_or_default().display()))
-}
-
-/// The variable that tells what runs in a copy about that directory.
-pub fn temporary_in(dir: &Path) -> (String, String) {
-    ("TMPDIR".to_owned(), path_text(&temporary_of(dir)))
-}
-
-/// Where a copy is to be, with the directory `within` it already there, for a process to start in.
-pub fn new_directory(within: &Path) -> Result<PathBuf> {
-    let dir = fs::canonicalize(tempfile::Builder::new().prefix("karaburi-").tempdir()?.keep())?;
-    let make = |name: &Path| fs::create_dir_all(dir.join(name)).inspect_err(|_| remove(&dir));
-    make(Path::new(".git"))?;
-    make(within)?;
-    make(&temporary_of(&dir))?;
-    Ok(dir)
-}
-
 fn append(file: &Path, text: &str) -> io::Result<()> {
     fs::OpenOptions::new().append(true).open(file)?.write_all(text.as_bytes())
 }
@@ -758,12 +759,11 @@ fn commit_original(original: &Original, copy: &Git) -> Result<(String, Indexed)>
 }
 
 /// `is_as_it_is` tells that the commit holds the original's files as they are.
-fn read_times(original: &Git, copy: &Git, commit: &str, is_as_it_is: bool) -> Result<Times> {
+fn read_times(original: &Git, entries: &[String], commit: &str, is_as_it_is: bool) -> Result<Times> {
     let differing =
         if is_as_it_is { Vec::new() } else { original.names(&["-c", NO_REFRESH, "diff", "--no-renames", "--name-only", "-z", commit])? };
     let others: HashSet<&str> = differing.iter().map(String::as_str).collect();
-    let entries = copy.run(&["ls-tree", "-r", "-z", "--full-tree", commit])?;
-    let files = entries.split('\0').filter_map(regular_file).filter(|name| !others.contains(name));
+    let files = entries.iter().filter_map(|entry| regular_file(entry)).filter(|name| !others.contains(name));
     let times = files.filter_map(|name| {
         let stat = fs::symlink_metadata(original.root.join(name)).ok().filter(Metadata::is_file)?;
         Some((name.to_owned(), time_of(&stat)))
@@ -882,7 +882,7 @@ mod tests {
         fn copied(&self, commit: Option<&str>, is_cloned: bool) -> (Vec<(String, u32, String, bool)>, String) {
             let commit = commit.map(|commit| self.git.run(&["rev-parse", commit]).unwrap().trim().to_owned());
             let listing = Listing::start(&self.git, commit.is_some());
-            let copy = Copy::new(new_directory(Path::new("mixed")).unwrap(), listing, commit.as_deref(), Path::new("mixed")).unwrap();
+            let copy = Copy::new(new_directory(Path::new("mixed"), None).unwrap(), listing, commit.as_deref(), Path::new("mixed")).unwrap();
             if is_cloned {
                 copy.clone_all(copy.common.parts.wait().unwrap().as_ref().as_ref().unwrap()).unwrap();
             } else {
@@ -962,7 +962,7 @@ mod tests {
             repository.git.run(&["update-index", flag, "top.txt"]).unwrap();
             repository.write("top.txt", "other\n");
             let head = repository.git.run(&["rev-parse", "HEAD"]).unwrap();
-            let dir = new_directory(Path::new("")).unwrap();
+            let dir = new_directory(Path::new(""), None).unwrap();
             let copy = Copy::create(dir, Listing::start(&repository.git, true), Some(head.trim()), Path::new("")).unwrap();
             let text = copy.read("top.txt").unwrap();
             copy.remove();
@@ -990,7 +990,7 @@ mod tests {
                 (files, texts, tree)
             };
             let whole = Copy::create(
-                new_directory(Path::new("")).unwrap(),
+                new_directory(Path::new(""), None).unwrap(),
                 Listing::start(&repository.git, commit.is_some()),
                 commit,
                 Path::new(""),
@@ -1005,7 +1005,7 @@ mod tests {
     fn keeps_what_it_sets_when_it_restores() {
         let repository = Repository::new();
         let head = repository.git.run(&["rev-parse", "HEAD"]).unwrap();
-        let dir = new_directory(Path::new("")).unwrap();
+        let dir = new_directory(Path::new(""), None).unwrap();
         let copy = Copy::create(dir, Listing::start(&repository.git, true), Some(head.trim()), Path::new("")).unwrap();
         copy.record().unwrap();
         let files = ["whole/deep/b.txt", "added/g.txt", "gone/f.txt"].map(str::to_owned);

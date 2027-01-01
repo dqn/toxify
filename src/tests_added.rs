@@ -9,7 +9,7 @@ use crate::change::{Change, committed, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
 use crate::comparison::{Comparison, Kept};
-use crate::copy::{Copy, Listing, new_directory};
+use crate::copy::{Copy, Listing};
 use crate::describe_tests::{describe, json, notices};
 use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
@@ -107,7 +107,7 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
     let runner = Runner::new()?;
     let vitest_args = args.rest.as_deref().unwrap_or_default();
     let directory = here.directory();
-    let root = new_directory(&directory)?;
+    let root = listing.directory(&directory)?;
     let cwd = root.join(&directory);
     // Without it, each run says what is wrong.
     let kept = Kept::load(&runner, (&root, &cwd), &here.cwd, &change, vitest_args).ok().flatten();

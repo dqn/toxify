@@ -14,6 +14,11 @@ use crate::vitest::{Failure, ListedTest, Names, by_file, in_order, is_vitest, re
 
 const PROGRAM: &str = include_str!("vitest_process.mjs");
 
+#[derive(Serialize)]
+struct OpenRequest<'a> {
+    modules: Option<&'a Path>,
+}
+
 /// The changed files, and the test files to run in place of those the arguments name.
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,9 +183,9 @@ impl KeptVitest {
         Ok(Self { process: runner.start(node()?.as_os_str(), &args, cwd, env)?, root: (*root).to_owned() })
     }
 
-    /// The files are there.
-    pub fn open(&self) {
-        self.process.send(&"open");
+    /// The files are there. What it makes of them can stay in the directory `modules` for later ones.
+    pub fn open(&self, modules: Option<&Path>) {
+        self.process.send(&OpenRequest { modules });
     }
 
     fn absolute(&self, names: &[String]) -> Vec<String> {

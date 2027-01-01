@@ -7,7 +7,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 
 use crate::child::{Limits, Runner};
-use crate::copy::temporary_in;
+use crate::directories::temporary_in;
 use crate::errors::{Error, Result};
 use crate::paths::{find_up, name_in, text};
 use crate::task::cores;

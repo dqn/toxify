@@ -12,8 +12,9 @@ use indexmap::{IndexMap, IndexSet};
 
 use crate::build_error::build_error;
 use crate::child::{Answer, Limits, Runner};
-use crate::copy::{Copy, temporary_in};
+use crate::copy::Copy;
 use crate::describe::{short, summary};
+use crate::directories::temporary_in;
 use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
@@ -951,7 +952,7 @@ impl Bench {
             state.written.clear();
             let start = Start { root: &self.copy.dir, cwd: &self.cwd, like: &self.cwd, env: &self.env, report: None, args: &args };
             let vitest = KeptVitest::load(&self.shared.runner, &start)?;
-            vitest.open();
+            vitest.open(self.copy.modules()?.as_deref());
             state.kept = Some((args, vitest));
         }
         Ok(state.kept.as_ref().map(|(_, vitest)| vitest))

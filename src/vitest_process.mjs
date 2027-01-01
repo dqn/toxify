@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -41,9 +42,19 @@ function noteReads(files) {
 /** The Vitest of a directory. */
 const load = (directory) => import(pathToFileURL(createRequire(path.join(directory, "-")).resolve("vitest/node")).href);
 
+/** Have Vitest keep what it makes of files for the next one, which finds it by the path and the text of a
+ *  file. So that is nothing for those that a request named: a plugin can have made it from another text. */
+function keepModules({ cache, config, projects }, directory) {
+  const isOwn = (file) => texts.has(file) || file.includes("/.git/");
+  for (const own of new Set([config, ...projects.map((project) => project.config)])) {
+    cache._modules.defineCacheKeyGenerator(own, ({ id }) => (isOwn(id.split("?")[0]) ? false : undefined));
+    own.fsModuleCachePath = directory;
+  }
+}
+
 /** Undefined for a run that takes more than running test files, or for a Vitest that keeps its workers.
  *  With `report`, a file for the JSON report of each run, the requests alone name the test files. */
-async function start(report, args) {
+async function start(report, args, modules) {
   const { createVitest, JsonReporter, parseCLI, version } = await load(process.cwd());
   if (Number.parseInt(version, 10) < 4) return undefined;
   const { filter, options } = parseCLI(["vitest", ...args]);
@@ -55,6 +66,8 @@ async function start(report, args) {
   const { reporter: _, ...others } = options;
   const early = new Set();
   const stop = noteReads(early);
+  // Before version 5, this is not for everyone yet.
+  const keeps = modules !== null && Number.parseInt(version, 10) >= 5;
   const json = report ? new JsonReporter({ outputFile: report }) : undefined;
   const vitest = await createVitest("test", {
     ...others,
@@ -62,9 +75,10 @@ async function start(report, args) {
     reporters: json ? [reporter, json] : [reporter],
     includeTaskLocation: true,
     // A new Vitest would read what this one transformed, although it runs to do that by itself.
-    fsModuleCache: false,
+    ...(keeps ? { fsModuleCachePath: path.join(os.tmpdir(), "karaburi-modules") } : { fsModuleCache: false }),
   });
   stop();
+  if (typeof vitest.cache?._modules?.defineCacheKeyGenerator === "function" && keeps) keepModules(vitest, modules);
   // As its own start does.
   json?.onInit(vitest);
   for (const { vite } of [vitest, ...vitest.projects]) for (const name of vite.config.configFileDependencies) early.add(path.resolve(name));
@@ -345,7 +359,7 @@ const [like, report, ...args] = process.argv.slice(2);
 // This takes a while, and the files of the current directory need not be there for it.
 load(like).catch(() => {});
 let open;
-const started = new Promise((resolve) => (open = resolve)).then(() => start(report, args));
+const started = new Promise((resolve) => (open = resolve)).then((modules) => start(report, args, modules));
 started.catch(() => process.exit(1));
 
 async function answer(request) {
@@ -365,7 +379,7 @@ channel.on("error", () => process.exit());
 channel.on("close", () => process.exit());
 createInterface({ input: channel }).on("line", (line) => {
   const request = JSON.parse(line);
-  if (request === "open") return open();
+  if (request.modules !== undefined) return open(request.modules);
   answer(request).then(
     (reply) => (reply ? channel.write(`${JSON.stringify(reply)}\n`) : process.exit()),
     () => process.exit(1),

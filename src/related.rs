@@ -2,7 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::child::{Limits, Runner};
-use crate::copy::{Copy, temporary_in};
+use crate::copy::Copy;
+use crate::directories::temporary_in;
 use crate::errors::Result;
 use crate::files::is_e2e;
 use crate::paths::{name_in, node, text};
