@@ -271,6 +271,46 @@ describe.concurrent("karaburi", () => {
     expect(status).toBe(2);
   });
 
+  test("counts a test as broken when a hook that fails keeps it from running", async ({ expect }) => {
+    using repo = new Repo(base);
+    const imports = `import { afterAll, beforeAll, describe } from "vitest";\n${IMPORTS}`;
+    const hook = (body: string, when = "beforeAll") => `${when}(() => {\n  ${body}\n});\n`;
+    const named = (name: string) => VACUOUS.replace("adds zero", name);
+    const off = (name: string) => named(name).replace("test(", "test.skip(");
+    const inSuite = `describe("database", () => {\n${hook(`throw new Error("no database");`)}${named("reads")}${off("writes")}});\n`;
+    repo.commit({
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": IMPORTS + OLD_TEST + named("fails").replace("toBe(0)", "toBe(7)") + off("waits"),
+      "src/file.test.ts": imports + hook(`throw new Error("no server");`) + named("has a server"),
+      "src/suite.test.ts": imports + inSuite + PROVES,
+      "src/after.test.ts": imports + hook(`throw new Error("no cleanup");`, "afterAll") + PROVES.replace("clamps", "cleans up") + off("rests"),
+      "src/without.test.ts": imports + hook(`if (add(-1, 0) !== 0) throw new Error("not clamped");`) + named("needs the hook"),
+    });
+    const judged = async (...args: string[]) => {
+      const { status, stdout } = await repo.run(["--json", "HEAD", ...args]);
+      expect(status).toBe(2);
+      return Object.fromEntries((JSON.parse(stdout) as Json).tests.map(({ name, verdict, reason }) => [name, [verdict, reason]]));
+    };
+    expect(await judged()).toEqual({
+      fails: ["broken", expect.stringContaining("expected +0 to be 7")],
+      waits: ["skipped", ""],
+      "has a server": ["broken", "no server"],
+      "database reads": ["broken", "no database"],
+      "database writes": ["skipped", ""],
+      clamps: ["proved", expect.stringContaining("expected -1 to be")],
+      "cleans up": ["proved", expect.stringContaining("expected -1 to be")],
+      rests: ["skipped", ""],
+      "needs the hook": ["inconclusive", "did not run without the change: not clamped"],
+    });
+    // The report of a new Vitest for each run tells only of a hook of a whole file.
+    expect(await judged("--", "--reporter=dot")).toMatchObject({
+      waits: ["skipped", ""],
+      rests: ["skipped", ""],
+      "has a server": ["broken", "no server"],
+      "needs the hook": ["inconclusive", "did not run without the change: not clamped"],
+    });
+  });
+
   test("counts a type assertion as proof, and sets apart a test with any other type error", async ({ expect }) => {
     // Which rows are new is found out before the types are checked.
     const table = looped("  [2, 2, 4],\n");

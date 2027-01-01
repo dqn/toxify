@@ -38,7 +38,7 @@ karaburi <commit> -- --project unit   # pass arguments to Vitest
 | ✗ | `unproved` | passes without the change |
 | ~ | `type-only` | passes without the change, but has a type error then |
 | ? | `inconclusive` | not judged: it did not run without the change, such as when a new test file imports a module the change adds, or it fails only sometimes then |
-| ! | `broken` | fails with the change too |
+| ! | `broken` | fails with the change too, or does not run then because a `beforeAll` fails |
 | - | `skipped` | is skipped with the change |
 
 A row that the change adds to a table, such as that of a `test.each` or a loop, is an added test too.
@@ -381,6 +381,10 @@ and fail only when `karaburi` cannot tell:
 - A table row that the change edits, but that keeps its name, counts only when it fails without the
   change.
 - A test file that the change renames counts as a new one, so each of its tests is an added one.
+- Only the Vitest that the runs share tells which tests a `beforeAll` kept from running when it failed.
+  With a new one for each run, the tests of a `describe` with such a `beforeAll` are `-`, and not `!`.
+  When the `beforeAll` is that of the whole file, its tests are `!`, also those that were to be skipped
+  anyway.
 - A test whose title is computed, such as `test(name, ...)`, is an added one when the change adds the
   line it is declared on. So is each test of one title on such a line when the file has more of them
   than before.

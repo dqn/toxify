@@ -98,9 +98,10 @@ function nameOf(test) {
   return names.join(" ");
 }
 
+const failure = ({ moduleId }, line, name, message = "") => ({ file: moduleId, line, name, message });
+
 function failuresOf(modules) {
   const all = modules.map((module) => ({ module, tests: [...module.children.allTests()] }));
-  const failure = ({ moduleId }, line, name, message = "") => ({ file: moduleId, line, name, message });
   return [
     ...all.filter(({ tests }) => tests.length === 0).map(({ module }) => failure(module, 0, "", module.errors()[0]?.message)),
     ...all.flatMap(({ module, tests }) =>
@@ -110,6 +111,23 @@ function failuresOf(modules) {
       }),
     ),
   ];
+}
+
+/** The tests that did not run because a hook failed before them, each with what the hook said: those of a
+ *  suite or a file that has an error and no test that ran, apart from the ones that were to be skipped anyway. */
+function stoppedOf(modules) {
+  const isSkipped = (test) => test.result().state === "skipped";
+  const isStopped = (suite) => suite.errors().length > 0 && [...suite.children.allTests()].every(isSkipped);
+  const stopperOf = (test) => {
+    for (let at = test.parent; at; at = at.parent) if (isStopped(at)) return at;
+  };
+  return modules.flatMap((module) =>
+    [...module.children.allTests()].flatMap((test) => {
+      // The options have the mode from before the run, in which a test that a hook stops gets that of a skipped one.
+      const by = !/^(skip|todo)$/.test(test.options.mode) && isSkipped(test) && stopperOf(test);
+      return by ? [failure(module, test.location?.line ?? 0, nameOf(test), String(by.errors()[0].message ?? ""))] : [];
+    }),
+  );
 }
 
 function tookOf(module) {
@@ -194,6 +212,7 @@ async function run({ vitest, tests, bail, early }, request) {
     took: Object.fromEntries([...ended].map((module) => [module.moduleId, tookOf(module)])),
     failing: failing.map((module) => module.moduleId),
     failed: failuresOf(failing),
+    stopped: stoppedOf(failing),
     ran: [...ended].flatMap((module) => [...module.children.allTests()]).filter((test) => /^(passed|failed)$/.test(test.result().state)).length,
     repeats: isForTests(vitest, specs, early, request.changed),
     hidden: isHidden(),

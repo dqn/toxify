@@ -1057,6 +1057,7 @@ impl Bench {
             took: report.took,
             failing: report.failed.into_iter().collect(),
             failed: Vec::new(),
+            stopped: Vec::new(),
             ran: report.tests.len(),
             repeats: false,
             hidden: false,

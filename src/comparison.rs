@@ -199,7 +199,7 @@ impl Comparison<'_> {
             Answer::Timeout => return Ok(Answer::Timeout),
             Answer::Ended => return Ok(Answer::Ended),
         };
-        let report = read_report(&out, &self.copy.dir, files)?;
+        let report = read_report(&out, &self.copy.dir, files, Some(&reply.stopped))?;
         // The first run is right in any case, since nothing has changed since it started.
         let is_first = !std::mem::replace(has_run, true);
         let is_same = reply.repeats && !reply.hidden;

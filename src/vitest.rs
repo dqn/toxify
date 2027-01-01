@@ -19,9 +19,14 @@ pub struct TestResult {
     pub name: String,
     /// The name without those of the suites around it.
     pub title: String,
+    /// What Vitest calls it, or `STOPPED`.
     pub status: String,
+    /// Why it failed, or did not run.
     pub message: String,
 }
+
+/// The status of a test that did not run because a hook failed before it. Vitest calls it skipped.
+pub const STOPPED: &str = "stopped";
 
 impl TestResult {
     /// What tells it from other tests, whichever Vitest project runs it: its file, line, and name.
@@ -103,6 +108,13 @@ impl JsonFile {
         };
         !self.assertion_results.is_empty() && self.assertion_results.iter().all(is_named)
     }
+
+    /// What a hook said that failed before the tests of the file, so that none of them ran.
+    fn hook_error(&self) -> Option<&str> {
+        let ran = |test: &JsonTest| test.status == "passed" || test.status == "failed";
+        let message = self.message.as_deref().filter(|message| !message.is_empty())?;
+        (self.status == "failed" && !self.assertion_results.iter().any(ran)).then_some(message)
+    }
 }
 
 /// How many workers Vitest starts by default.
@@ -136,7 +148,7 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     if run.timed_out {
         return Ok(None);
     }
-    let report = read_report(&out, root, files)?;
+    let report = read_report(&out, root, files, None)?;
     report.map(Some).ok_or_else(|| Error::exit(format!("Vitest wrote no report:\n{}", tail(&run.output))))
 }
 
@@ -147,11 +159,12 @@ pub fn judging(args: &[String]) -> Vec<String> {
     missing.map(|(_, flag)| (*flag).to_owned()).chain(args.iter().cloned()).collect()
 }
 
-/// What the JSON report says of the test files, or None when there is none.
-pub fn read_report(out: &Path, root: &Path, files: &[String]) -> Result<Option<Report>> {
+/// What the JSON report says of the test files, or None when there is none. `stopped` are the tests that
+/// did not run because a hook failed before them, from a Vitest that tells.
+pub fn read_report(out: &Path, root: &Path, files: &[String], stopped: Option<&[Failure]>) -> Result<Option<Report>> {
     let Ok(report) = fs::read(out) else { return Ok(None) };
     let files: HashSet<&str> = files.iter().map(String::as_str).collect();
-    parse_report(&report, root, Some(&files)).map(Some)
+    parse_report(&report, root, Some(&files), stopped).map(Some)
 }
 
 /// A test as Vitest lists it.
@@ -200,7 +213,7 @@ pub fn reporting_to(out: &str, command: &[String]) -> Option<Vec<String>> {
 /// What failed in the run that wrote the report, and how many tests ran.
 pub fn read_run(out: &Path, root: &Path) -> Result<Option<(Vec<Failure>, usize)>> {
     let Ok(report) = fs::read(out) else { return Ok(None) };
-    let Report { tests, load_errors, .. } = parse_report(&report, root, None)?;
+    let Report { tests, load_errors, .. } = parse_report(&report, root, None, None)?;
     let ran = tests.iter().filter(|test| test.status == "passed" || test.status == "failed").count();
     let unloaded = load_errors.into_iter().map(|(file, message)| Failure { file, line: 0, name: String::new(), message });
     let failed = tests.into_iter().filter(|test| test.status == "failed").map(|TestResult { file, line, name, message, .. }| Failure {
@@ -222,11 +235,16 @@ pub fn in_order(mut failures: Vec<Failure>) -> Vec<Failure> {
     failures
 }
 
-fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>) -> Result<Report> {
+/// The report has the tests that a hook stopped as skipped ones. Without `stopped`, they are the skipped
+/// tests of a file in which a hook failed before any test ran. That leaves out a hook of a suite, and takes
+/// in the tests that were to be skipped anyway.
+fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>, stopped: Option<&[Failure]>) -> Result<Report> {
     let report: JsonReport =
         serde_json::from_slice(report).map_err(|error| Error::exit(format!("cannot read the report of Vitest: {error}")))?;
     let mut found = Report { tests: Vec::new(), load_errors: IndexMap::new(), failed: IndexSet::new(), took: HashMap::new() };
     let root_name = text(root);
+    let told: Option<HashMap<_, _>> =
+        stopped.map(|stopped| stopped.iter().map(|one| ((one.file.as_str(), one.line, one.name.as_str()), &one.message)).collect());
     let run: HashSet<&str> =
         report.test_results.iter().filter(|result| !result.is_type_check()).map(|result| result.name.as_str()).collect();
     for result in &report.test_results {
@@ -244,6 +262,7 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>) -> Re
                 found.load_errors.insert(file.clone(), first_line(result.message.as_deref().unwrap_or_default(), &root_name));
             }
         }
+        let first = found.tests.len();
         found.tests.extend(result.assertion_results.iter().map(|test| {
             let message = test.failure_messages.as_ref().and_then(|messages| messages.first()?.as_deref()).unwrap_or_default();
             TestResult {
@@ -255,6 +274,13 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>) -> Re
                 message: first_line(message, &root_name),
             }
         }));
+        let by_hook = result.hook_error().map(|message| first_line(message, &root_name));
+        for test in found.tests[first..].iter_mut().filter(|test| test.status == "skipped") {
+            let why = told.as_ref().map_or(by_hook.as_ref(), |told| told.get(&test.key()).copied());
+            if let Some(why) = why {
+                (test.status, test.message) = (STOPPED.to_owned(), why.clone());
+            }
+        }
     }
     Ok(found)
 }

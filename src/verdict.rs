@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::syntax::Lines;
 use crate::text::group_by;
-use crate::vitest::{Names, Report, TestResult};
+use crate::vitest::{Names, Report, STOPPED, TestResult};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -18,7 +18,7 @@ pub enum Verdict {
     TypeOnly,
     /// Did not run without the change, or fails then only sometimes.
     Inconclusive,
-    /// Does not pass with the change either.
+    /// Does not pass with the change either: it fails, or a hook that fails keeps it from running.
     Broken,
     /// Does not run with the change.
     Skipped,
@@ -82,7 +82,7 @@ pub fn judge(touched: &Touched, with_change: &Report, without: &Report) -> Vec<J
         let added = has(touched.added_lines.get(file)) || touched.gained.contains(&(file.to_owned(), name.to_owned()));
         let runs_before = before.get(&key).map(Vec::as_slice).unwrap_or_default();
         let with = |runs: &[&'_ TestResult], status: &str| runs.iter().find(|run| run.status == status).map(|run| run.message.clone());
-        let (verdict, reason) = if let Some(message) = with(&runs, "failed") {
+        let (verdict, reason) = if let Some(message) = with(&runs, "failed").or_else(|| with(&runs, STOPPED)) {
             (Verdict::Broken, message)
         } else if with(&runs, "passed").is_none() {
             (Verdict::Skipped, String::new())
@@ -91,7 +91,8 @@ pub fn judge(touched: &Touched, with_change: &Report, without: &Report) -> Vec<J
         } else if with(runs_before, "passed").is_some() {
             (Verdict::Unproved, String::new())
         } else {
-            let why = without.load_errors.get(file).map(|message| format!(": {message}")).unwrap_or_default();
+            let why = without.load_errors.get(file).cloned().or_else(|| with(runs_before, STOPPED)).filter(|message| !message.is_empty());
+            let why = why.map(|message| format!(": {message}")).unwrap_or_default();
             (Verdict::Inconclusive, format!("did not run without the change{why}"))
         };
         let is_judged = added || verdict == Verdict::Proved || has(touched.edited.get(file));

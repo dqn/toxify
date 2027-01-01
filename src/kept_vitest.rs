@@ -120,6 +120,8 @@ pub struct Reply {
     pub took: HashMap<String, f64>,
     pub failing: Vec<String>,
     pub failed: Vec<Failure>,
+    /// The tests that did not run because a hook failed before them, each with what the hook said.
+    pub stopped: Vec<Failure>,
     /// How many tests were not skipped.
     pub ran: usize,
     /// Whether nothing but the test files can have loaded the changed files, which a new Vitest does again.
@@ -210,15 +212,12 @@ impl KeptVitest {
             Answer::Ended => return Ok(Answer::Ended),
         };
         let root = text(&self.root);
-        let failed = reply.failed.into_iter().map(|one| Failure {
-            file: name_in(&self.root, &one.file),
-            message: first_line(&one.message, &root),
-            ..one
-        });
+        let named = |one: Failure| Failure { file: name_in(&self.root, &one.file), message: first_line(&one.message, &root), ..one };
         Ok(Answer::Reply(Reply {
             took: reply.took.into_iter().map(|(name, ms)| (name_in(&self.root, &name), ms)).collect(),
             failing: self.relative(&reply.failing),
-            failed: in_order(failed.collect()),
+            failed: in_order(reply.failed.into_iter().map(named).collect()),
+            stopped: reply.stopped.into_iter().map(named).collect(),
             ..reply
         }))
     }
