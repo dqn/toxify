@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::asked::{Asked, HELP, Target};
 use crate::attempts::{Attempts, Options, Scope, runs_vitest};
 use crate::batch::batch_of;
-use crate::change::{Base, added_lines, committed, in_checkout, moved_lines, read_change};
+use crate::change::{Base, Range, added_lines, committed, in_checkout, moved_lines, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
 use crate::copy::{Copy, Listing};
@@ -43,7 +43,7 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
         return print_list(&asked, &here);
     }
     let listing = Listing::start(&here.git, asked.commits.is_some());
-    let commits = asked.commits.as_deref().map(|spec| committed(&here.git, Some(spec))).transpose()?;
+    let commits = commits_of(&asked, &here)?;
 
     let runner = Arc::new(Runner::new()?);
     let copy = Copy::several(listing, commits.as_ref().map(|range| range.head.as_str()), 1)?.swap_remove(0);
@@ -64,7 +64,7 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
 
 /// Print what there is to try, which takes no run and only the files that it is in.
 fn print_list(asked: &Asked, here: &Checkout) -> Result<i32> {
-    let commits = asked.commits.as_deref().map(|spec| committed(&here.git, Some(spec))).transpose()?;
+    let commits = commits_of(asked, here)?;
     let runner = Runner::new()?;
     let copy = Copy::to_read(&here.git, commits.as_ref().map(|range| range.head.as_str()))?;
     let chosen = choose(asked, &copy, here, commits.map(|range| range.base));
@@ -74,6 +74,17 @@ fn print_list(asked: &Asked, here: &Checkout) -> Result<i32> {
     let lines = || listed.iter().flat_map(|trial| untried(trial)).collect::<Vec<_>>();
     print(&if asked.args.has("json") { json(&found.label, &lines()) } else { list(&listed) });
     Ok(0)
+}
+
+/// The commits that the arguments name, if they name any. A word that is no commit but starts with the
+/// name of a file was meant to be lines of it.
+fn commits_of(asked: &Asked, here: &Checkout) -> Result<Option<Range>> {
+    let Some(spec) = asked.commits.as_deref() else { return Ok(None) };
+    let file = spec.rsplit_once(':').map_or(spec, |(file, _)| file);
+    let is_commit = || here.git.attempt(&["rev-parse", "--verify", "-q", &format!("{spec}^{{commit}}")]).is_some();
+    let is_lines = || [&here.cwd, &here.git.root].iter().any(|from| from.join(file).is_file()) && !is_commit();
+    let expected = || Error::exit(format!("expected <file>:<lines>, such as {file}:3 or {file}:3,10-20, got {spec}"));
+    committed(&here.git, Some(spec)).map(Some).map_err(|error| if is_lines() { expected() } else { error })
 }
 
 /// What the arguments choose to try.
