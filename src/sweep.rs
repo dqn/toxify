@@ -75,7 +75,7 @@ pub struct Plan {
     log: PathBuf,
     noticed: PathBuf,
     /// Whether that is the file of a run in another copy.
-    is_shared: bool,
+    pub is_shared: bool,
     claims: PathBuf,
 }
 

@@ -71,6 +71,9 @@ async function start(report, args) {
   const { config, projects } = vitest;
   if (config.shard || config.standalone || config.mergeReports || config.coverage.enabled) return undefined;
   if (projects.some((project) => project.config.browser.enabled)) return undefined;
+  // Workers take most of the memory. A thread does not take such options, and shares those of its process.
+  const small = [...process.execArgv, "--heap-growing-percent=20"];
+  for (const { config } of projects) if (config.pool === "forks") config.execArgv = [...(config.execArgv ?? []), ...small];
   let found;
   return { vitest, tests: () => (found ??= vitest.getRelevantTestSpecifications(filter)), bail: config.bail ?? 0, early };
 }
@@ -292,8 +295,10 @@ async function sweep({ vitest, tests, early }, request) {
     if (first < 2) return { tests: null };
     specs = [...copies.slice(0, first), ...others, ...copies.slice(first)];
   }
-  const before = configs.map(({ runner, bail, isolate }) => ({ runner, bail, isolate }));
+  const before = configs.map(({ runner, bail, isolate, execArgv }) => ({ runner, bail, isolate, execArgv }));
   for (const config of configs) Object.assign(config, { runner: request.sweep, bail: 0, maxWorkers: workersOf(config, request) });
+  // This makes code slower, which does not matter beside tests that wait.
+  if (request.waits) for (const config of configs) if (config.pool === "forks") config.execArgv = [...(config.execArgv ?? []), "--optimize-for-size"];
   // With a change on from the start, each test file is the first one in its worker.
   if (request.patience) for (const config of configs) config.isolate = true;
   for (const { project } of shared) project.config.isolate = true;

@@ -52,6 +52,8 @@ struct SweepRequest {
     /// The test files whose tests many workers share, and how many workers that can be for each.
     spread: Vec<String>,
     copies: usize,
+    /// Whether tests that wait for other processes run at the same time, here or in another copy.
+    waits: bool,
 }
 
 #[derive(Serialize)]
@@ -148,6 +150,9 @@ pub struct KeptVitest {
     root: PathBuf,
 }
 
+/// What makes a Node take less memory, and hardly longer. Its workers get the same and more.
+const SMALL: &str = "--max-semi-space-size=4";
+
 /// What to start a Vitest with.
 pub struct Start<'a> {
     pub root: &'a Path,
@@ -168,7 +173,7 @@ impl KeptVitest {
         let program = root.join(".git/karaburi-vitest.mjs");
         fs::write(&program, PROGRAM)?;
         let own = [text(&program), text(like), report.map(text).unwrap_or_default()];
-        let args: Vec<String> = own.into_iter().chain(args.iter().cloned()).collect();
+        let args: Vec<String> = [SMALL.to_owned()].into_iter().chain(own).chain(args.iter().cloned()).collect();
         Ok(Self { process: runner.start(node()?.as_os_str(), &args, cwd, env)?, root: (*root).to_owned() })
     }
 
@@ -232,6 +237,7 @@ impl KeptVitest {
             patience,
             spread: spread.map_or_else(Vec::new, |spread| self.absolute(&spread.names)),
             copies: spread.map_or(0, Spread::most),
+            waits: spread.is_some() || plan.is_shared,
         };
         Ok(match self.process.ask::<SweepReply>(&request, limits)? {
             Answer::Reply(SweepReply { tests, repeats }) => {

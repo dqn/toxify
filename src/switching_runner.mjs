@@ -1,6 +1,6 @@
 /** Runs each test with one change after another turned on, in the worker that loaded it once. karaburi
  *  puts the runner of Vitest and the file of the plan in place of the names in capitals. */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,6 +76,28 @@ function processes() {
   });
 }
 
+/** How much memory the processes take that this worker started, and those that they did, in MiB. */
+async function memoryOfProcesses() {
+  const rows = [];
+  if (fs.existsSync("/proc/self/status")) {
+    for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+      try {
+        const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+        rows.push([pid, /^PPid:\s*(\d+)/m.exec(status)?.[1], /^VmRSS:\s*(\d+)/m.exec(status)?.[1]].map((value) => Number(value ?? 0)));
+      } catch {}
+    }
+  } else {
+    const listed = await new Promise((resolve) => execFile("ps", ["-Ao", "pid=,ppid=,rss="], { maxBuffer: 1e9 }, (_, stdout) => resolve(stdout ?? "")));
+    for (const line of listed.split("\n")) rows.push(line.trim().split(/\s+/).map(Number));
+  }
+  const own = new Set([process.pid]);
+  for (let count = 0; count !== own.size; ) {
+    count = own.size;
+    for (const [pid, parent] of rows) if (own.has(parent)) own.add(pid);
+  }
+  return rows.reduce((sum, [pid, , kib]) => (pid !== process.pid && own.has(pid) ? sum + kib / 1024 : sum), 0);
+}
+
 /** Whether a process that this worker started itself is still there. */
 const hasChildren = () => (process._getActiveHandles?.() ?? []).some((handle) => handle.spawnfile && handle.exitCode === null);
 
@@ -100,6 +122,9 @@ function endLeftovers({ all }) {
 
 /** How much longer than without a change a test may take, in milliseconds. */
 const PATIENCE = { times: 3, more: 2000 };
+/** How much more memory its processes may take than without a change once it takes longer, in MiB, and how
+ *  much when a test ended too soon to tell. */
+const ROOM = { times: 2, more: 128, unknown: 512 };
 const MOST = 1e6;
 turnOn([]);
 
@@ -407,6 +432,8 @@ class SpreadRunner extends Runner {
   numbers = new Map();
   running;
   started = 0;
+  /** The most memory that the processes of the test took, in MiB. */
+  memory = 0;
   /** How many tests ran in this worker. */
   ran = 0;
   /** The places reached outside of the tests. */
@@ -611,7 +638,7 @@ class SpreadRunner extends Runner {
     if (this.isAlone && this.id === 0) await this.meet();
     if (this.id > 0) note("try", this.file, this.id, number);
     for (const place of reachedApart()) this.loaded.add(place);
-    [this.running, run.reached, this.started] = [number, new Set(), performance.now()];
+    [this.running, run.reached, this.started, this.memory] = [number, new Set(), performance.now(), 0];
     this.begin(number);
   }
 
@@ -622,10 +649,24 @@ class SpreadRunner extends Runner {
       look = () => {
         const limit = this.limitOf(this.running);
         this.isDropped = !this.isWanted(this.id, this.board.names());
-        this.isCut = this.isDropped || performance.now() - this.started > limit;
-        if (this.isCut) reject(new Error(`Test timed out in ${Math.round(limit)}ms.`));
+        const usual = this.board.get(`took-${this.running}`)?.memory;
+        const room = usual > 0 ? usual * ROOM.times + ROOM.more : ROOM.unknown;
+        const isTooLarge = this.memory > room;
+        this.isCut = this.isDropped || isTooLarge || performance.now() - this.started > limit;
+        if (this.isCut) reject(new Error(isTooLarge ? `Test took more than ${Math.round(room)} MiB.` : `Test timed out in ${Math.round(limit)}ms.`));
       };
     });
+    // With a change, only what takes longer than without one can be a process that goes on for good.
+    const isLong = () => this.from !== undefined || performance.now() - this.started > this.board.get(`took-${this.running}`)?.took;
+    let isMeasuring = false;
+    const measure = async () => {
+      if (isMeasuring || !isLong()) return;
+      isMeasuring = true;
+      const [number, memory] = [this.running, await memoryOfProcesses()];
+      if (number === this.running) this.memory = Math.max(this.memory, memory);
+      isMeasuring = false;
+    };
+    const measuring = this.id > 0 || this.from !== undefined ? setInterval(measure, 200) : undefined;
     // Others can begin with what the test is known to reach.
     let count = 0;
     const tellReached = () => {
@@ -638,6 +679,7 @@ class SpreadRunner extends Runner {
       return await Promise.race([body(), late]);
     } finally {
       clearInterval(timer);
+      clearInterval(measuring);
     }
   }
 
@@ -659,7 +701,7 @@ class SpreadRunner extends Runner {
       this.board.put(`passed-${this.id}-${number}`);
       note("with", this.file, this.id, number, reached.has(plan.places[this.id]));
     } else if (this.from !== undefined) {
-      this.board.put(`took-${number}`, { took, reached: [...reached] });
+      this.board.put(`took-${number}`, { took, reached: [...reached], memory: this.memory });
       note("before", this.file, 0, number, Math.round(took), [...reached]);
     } else if (!this.isLead && this.board.has(`met-${number}`) && took * 2 < this.limitOf(number)) {
       // One that takes long as others run could have run out of time with a change for that alone.

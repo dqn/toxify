@@ -179,6 +179,31 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     expect(left).toEqual([]);
   });
 
+  test("gives a test up early whose processes take more and more memory with a change", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    repo.commit({
+      "src/main.ts": `const kept = [];
+let left = 20;
+const timer = setInterval(() => {
+  left -= 1;
+  if (left === 0) clearInterval(timer);
+  if (left < 0) kept.push(new Uint8Array(8_000_000).fill(1));
+}, 50);
+`,
+      "src/main.test.ts": testOf(
+        'import { spawn } from "node:child_process";',
+        `test("ends", async () => {
+  const child = spawn(process.execPath, ["src/main.ts"]);
+  expect(await new Promise((resolve) => child.once("close", resolve))).toBe(0);
+});`,
+      ),
+    });
+    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 5);
+    expect(verdict).toBe("killed");
+    expect(failed[0].message).toMatch(/^Error: Test took more than \d+ MiB/);
+  });
+
   test("goes on without a change that a test does not end with", async ({ expect }) => {
     const source = `export const steps = () => {
   return 3;

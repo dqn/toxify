@@ -227,6 +227,14 @@ change as the only test of its worker, while another worker runs it too. When a 
 does that needs a port or another test before it, the file runs in one worker as above. Meanwhile, the
 other test files that use the code run in a second copy, unless there is a `--budget`.
 
+With a change, a process of such a test can go on for good and take more and more memory. So a test that
+takes longer than without the change also notices it once its processes take twice the memory and 128 MiB
+more, or 512 MiB when it is too quick to tell what they take.
+
+Most memory goes to Vitest, its workers, and what the tests start. `--jobs 1` leaves out the second copy,
+and a lower `maxWorkers` in your config, or in `VITEST_MAX_WORKERS`, runs fewer tests at once. Both take
+less memory and longer.
+
 What needs a run of its own is tried by itself: a change to what the config or a global setup can load,
 to what a test runs in a process that does not get its environment, or where the tests use a runner or a
 `vm` pool of their own. So is
