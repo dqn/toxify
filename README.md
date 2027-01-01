@@ -166,8 +166,9 @@ These are the changes in JavaScript and TypeScript, one at a time:
 | what a function returns | `""`, `0`, `[]`, or `true` and `false` by its type, and otherwise `undefined` |
 | a statement that takes several lines or shares one | nothing |
 
-What a loop waits for is not settled, as it would not end. A change that another one stands for is left
-out, such as `===` to `!==` beside `true` and `false`.
+What a loop waits for is not settled, and the update of a `for` keeps its operators, as the loop would
+not end. A change that another one stands for is left out, such as `===` to `!==` beside `true` and
+`false`.
 
 Text for people to read is left alone: the message of a thrown error, and a string that reads as an
 English phrase. So are strings that name something, such as the module of an `import`.

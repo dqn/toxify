@@ -220,6 +220,7 @@ fn changes_arithmetic_other_than_the_joining_of_strings() {
     );
     assert!(!changes("const a = \"\" + b + c, d = b + (`${c}` + e);\n").iter().any(|change| change.contains("+ ->")));
     assert_eq!(changes("for (;; a++) {}\n--b;\n"), ["2: -- -> ++"]);
+    assert_eq!(changes("for (;; a++, b -= 1, (c = c + d)) {}\n"), ["1: 1 -> 2"]);
 }
 
 #[test]

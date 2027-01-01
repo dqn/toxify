@@ -100,6 +100,7 @@ pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
         tested: HashSet::new(),
         settled: HashSet::new(),
         awaited: HashSet::new(),
+        steps: HashSet::new(),
         returned: Returned::Unknown,
         statements: HashSet::new(),
     };
@@ -124,6 +125,8 @@ struct Finder<'t> {
     settled: HashSet<Span>,
     /// What a loop waits for.
     awaited: HashSet<Span>,
+    /// What the update of a `for` gives a variable, as in `i = i + 1`.
+    steps: HashSet<Span>,
     /// What the function around returns.
     returned: Returned,
     /// Expressions that are statements: their value is not used.
@@ -210,6 +213,20 @@ impl<'t> Finder<'t> {
     fn await_loop(&mut self, test: &Expression) {
         self.tested.insert(bare(test));
         self.awaited.insert(bare(test));
+    }
+
+    /// Leave alone each part of the update of a `for`, which would not end without it.
+    fn fix_update(&mut self, update: &Expression) {
+        match update.without_parentheses() {
+            Expression::SequenceExpression(parts) => parts.expressions.iter().for_each(|part| self.fix_update(part)),
+            Expression::AssignmentExpression(part) => {
+                self.fixed.insert(part.span);
+                self.steps.insert(bare(&part.right));
+            }
+            part => {
+                self.fixed.insert(part.span());
+            }
+        }
     }
 
     fn exchange(&mut self, arguments: &[Argument]) {
@@ -464,7 +481,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_for_statement(&mut self, node: &ForStatement<'a>) {
         node.test.iter().for_each(|test| self.await_loop(test));
-        self.fixed.extend(node.update.as_ref().map(GetSpan::span));
+        node.update.iter().for_each(|update| self.fix_update(update));
         walk::walk_for_statement(self, node);
     }
 
@@ -526,6 +543,8 @@ impl<'a> Visit<'a> for Finder<'_> {
             } else if let Some(boundary) = operators.first() {
                 self.replace_between(left.end, right.start, operator, boundary);
             }
+        } else if self.steps.contains(&node.span) {
+            // The loop would go the other way, or stay where it is.
         } else if operator != "+" || !(is_text(&node.left) || is_text(&node.right)) {
             self.swap(operator, left, right);
         } else if self.fixed.contains(&node.span) {
