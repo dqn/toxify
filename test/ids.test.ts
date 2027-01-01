@@ -45,6 +45,16 @@ describe.concurrent("karaburi lines by ID", () => {
     expect(tried(sub.stdout).map(({ id }) => id)).toEqual([ids(part.stdout)["9 2 -> 3"]]);
   });
 
+  test("keeps the ID of a change over several lines when the indentation changes", async ({ expect }) => {
+    const code = "export const twice = (list) => {\n  const more = [\n    1, 2,\n    3, // the last\n  ];\n  return list\n    .filter((n) => n)\n    .map(\n      (n) => n * 2,\n    )\n    .concat(more);\n};\n";
+    using repo = new Repo({ "a.js": code });
+    const first = tried((await repo.run(["lines", "--list", "--json", "a.js:1-12"])).stdout);
+    expect(first.filter(({ change }) => change && (change.from + change.to).includes("\n"))).toHaveLength(6);
+    repo.write({ "a.js": `// Moved.\n${code.replace(/^(?=.)/gm, "\t\t")}`.replaceAll("\n", "\r\n") });
+    const indented = tried((await repo.run(["lines", "--list", "--json", "a.js:2-13"])).stdout);
+    expect(indented.map(({ id }) => id)).toEqual(first.map(({ id }) => id));
+  });
+
   test("tries only the ones it is given, and shows the tests that fail", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });

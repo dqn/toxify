@@ -16,6 +16,15 @@ pub fn trim(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
+/// Code without the blanks around its line breaks, which change with the indentation.
+pub fn unindented(code: &str) -> String {
+    let mut lines: Vec<&str> = code.split('\n').collect();
+    let last = lines.len() - 1;
+    lines[..last].iter_mut().for_each(|line| *line = line.trim_end_matches(is_space));
+    lines[1..].iter_mut().for_each(|line| *line = line.trim_start_matches(is_space));
+    lines.join("\n")
+}
+
 /// The first line of a message, without the directory its paths start with.
 pub fn first_line(text: &str, root: &str) -> String {
     let line = trim(text).split('\n').next().unwrap_or_default();

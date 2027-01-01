@@ -9,7 +9,7 @@ use crate::edit::Edit;
 use crate::errors::{Error, Result, log};
 use crate::replace::{Replacement, replaced};
 use crate::syntax::{Lines, empty_lines, line_starts, parses, parses_with};
-use crate::text::{group_by, is_space, trim};
+use crate::text::{group_by, is_space, trim, unindented};
 use crate::variants::{Variant, variants};
 use crate::vitest::Failure;
 
@@ -243,18 +243,20 @@ impl<'a> Source<'a> {
         let place = match variant {
             None => serde_json::to_string(&(self.file, trim(code), repeated)),
             Some(Variant { from, to, edit, .. }) => {
-                let indent = code.chars().take_while(|c| is_space(*c)).count() as isize;
-                serde_json::to_string(&(self.file, trim(code), repeated, from, to, self.units_to(line, edit) - indent))
+                serde_json::to_string(&(self.file, trim(code), repeated, unindented(from), unindented(to), self.units_to(line, edit)))
             }
         };
         let digest = Sha256::digest(place.expect("strings and numbers are JSON"));
         digest[..4].iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// How far the first difference is from the start of the line, in UTF-16 code units.
+    /// How far the first difference is from the code of the line, in UTF-16 code units, without the blanks
+    /// around the line breaks in between.
     fn units_to(&self, line: usize, edit: &Edit) -> isize {
-        let (start, at) = (self.starts[line - 1], edit.first_difference(&self.text));
-        let units = |text: &str| text.encode_utf16().count() as isize;
+        let code = self.lines[line - 1];
+        let start = self.starts[line - 1] + code.len() - code.trim_start_matches(is_space).len();
+        let at = edit.first_difference(&self.text);
+        let units = |text: &str| unindented(text).encode_utf16().count() as isize;
         let far = if at < start { -units(&self.text[at..start]) } else { units(&self.text[start..at]) };
         let first = |text: &str| text[at..].chars().next().filter(|c| c.len_utf16() == 2).map(|c| c.encode_utf16(&mut [0; 2])[0]);
         // Characters outside the BMP can share their first unit.
