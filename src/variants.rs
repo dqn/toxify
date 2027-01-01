@@ -599,8 +599,8 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_call_expression(&mut self, node: &CallExpression<'a>) {
         if node.optional {
-            let start = node.type_arguments.as_ref().map_or(node.callee.span(), |arguments| arguments.span).end;
-            self.replace_between(start, node.span.end, "?.", "");
+            let end = node.type_arguments.as_ref().map_or(node.span.end, |arguments| arguments.span.start);
+            self.replace_between(node.callee.span().end, end, "?.", "");
         }
         if let Some((object, property, name)) = method_of(&node.callee) {
             if let Some(other) = counterpart(name) {

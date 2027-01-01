@@ -256,6 +256,7 @@ fn settles_a_negation_unless_something_else_does() {
 fn reads_on_without_a_check_for_null() {
     assert_eq!(changes("const a = b?.c, d = b?.[c], e = b?.();\n"), ["1: ?. -> .", "1: ?. -> ", "1: ?. -> "]);
     assert_eq!(texts("a = b?.c?.[d];\n", "a.ts", 1), ["a = b?.c[d];\n", "a = b.c?.[d];\n"]);
+    assert_eq!(texts("a = b?.<T>(c?.d);\n", "a.ts", 1), ["a = b<T>(c?.d);\n", "a = b?.<T>(c.d);\n"]);
 }
 
 #[test]
