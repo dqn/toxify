@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "vitest";
-import { verdicts } from "./lines.ts";
+import { changes, verdicts } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
 const modules = path.resolve(import.meta.dirname, "../node_modules");
@@ -27,16 +27,27 @@ export const free = 1;
   "src/c.ts": 'import { free, shape } from "./a.ts";\nexport const area = shape.kind === "square" ? shape.side : 0;\nexport const one: number = free;\n',
 };
 
-/** Has the repository use a TypeScript, by default 6, whose tsc adds a line to a file each time it runs. */
-function useTypeScript(repo: Repo, installed = "typescript6", options: object = OPTIONS): () => number {
+/** A `tsconfig.json` that takes no file and only refers to others, as the one that `npm create vite` writes. The one
+ *  that takes `src/app`, through one more, is the only one for which what an index gives can be undefined. */
+const REFERRING = {
+  "src/tsconfig.json": JSON.stringify({ files: [], references: [{ path: "./tsconfig.lib.json" }, { path: "./configs" }] }),
+  "src/tsconfig.lib.json": JSON.stringify({ compilerOptions: OPTIONS, include: ["lib"] }),
+  "src/configs/tsconfig.json": JSON.stringify({ files: [], references: [{ path: "../tsconfig.app.json" }] }),
+  "src/tsconfig.app.json": JSON.stringify({ compilerOptions: { ...OPTIONS, noUncheckedIndexedAccess: true }, include: ["app"] }),
+};
+
+/** Has the repository use a TypeScript, by default 6, whose tsc adds a line to a file each time it runs: `show` when it
+ *  is asked what a config takes, and `run` when it checks. Returns how to count the lines that are a word. */
+function useTypeScript(repo: Repo, installed = "typescript6", options: object = OPTIONS): (word?: string) => number {
   const log = path.join(repo.tmp, "../tsc-runs");
   const own = path.join(repo.dir, "src/node_modules");
   const real = fs.realpathSync(path.join(modules, installed));
   fs.mkdirSync(path.join(own, ".bin"), { recursive: true });
   fs.symlinkSync(real, path.join(own, "typescript"));
-  fs.writeFileSync(path.join(own, ".bin/tsc"), `#!/bin/sh\necho run >> '${log}'\nexec node '${real}/bin/tsc' "$@"\n`, { mode: 0o755 });
+  const noted = `case " $* " in *" --showConfig "*) echo show ;; *) echo run ;; esac >> '${log}'`;
+  fs.writeFileSync(path.join(own, ".bin/tsc"), `#!/bin/sh\n${noted}\nexec node '${real}/bin/tsc' "$@"\n`, { mode: 0o755 });
   repo.commit({ "tsconfig.json": null, "src/tsconfig.json": JSON.stringify({ compilerOptions: options }) });
-  return () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").length : 0);
+  return (word = "run") => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter((line) => line === word).length : 0);
 }
 
 describe.concurrent("the type check of added tests", () => {
@@ -44,14 +55,14 @@ describe.concurrent("the type check of added tests", () => {
     `import { expect, test } from "vitest";\nimport { size } from "./b.ts";\ntest("measures", () => {\n  ${body}\n  expect(size).toBeDefined();\n});\n`;
   const changed = 'import type { Box } from "./a.ts";\nexport const size = (box: Box) => (box ? 2 : 0);\n';
 
-  // Before version 7, TypeScript stays in a process of its own.
+  // Before version 7, TypeScript stays in a process of its own, which also tells what the config takes.
   test.for([["typescript", 1], ["typescript6", 0]] as const)("runs once when no added test has an error, whatever else has, with %s", async ([installed, runs], { expect }) => {
     using repo = new Repo(FILES);
     const ran = useTypeScript(repo, installed);
     repo.commit({ "src/b.ts": changed, "src/b.test.ts": added("") });
     const { stdout } = await repo.run(["--json", "HEAD"]);
     expect(JSON.parse(stdout).tests).toMatchObject([{ name: "measures", verdict: "unproved" }]);
-    expect(ran()).toBe(runs);
+    expect([ran(), ran("show")]).toEqual([runs, runs]);
   });
 
   test.for([["typescript", 2], ["typescript6", 0]] as const)("does not count an error that a test has with the change too, with %s", async ([installed, runs], { expect }) => {
@@ -119,6 +130,18 @@ describe.concurrent("the type check of added tests", () => {
     expect(judged(stdout)).toEqual({ "takes a label": "unproved" });
     expect(stderr.split("\n").filter((line) => line.includes("error TS2688: Cannot find type definition file for 'none-such'."))).toHaveLength(1);
   });
+
+  test.for(["typescript", "typescript6"])("goes by the config that takes the test when `tsconfig.json` only refers to it, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/app/first.ts": "export const first = (items: string[]) => items[0];\n" });
+    useTypeScript(repo, installed);
+    repo.commit(REFERRING);
+    repo.commit({
+      "src/app/first.ts": 'export const first = (items: string[]) => items[0] ?? "";\n',
+      "src/app/first.test.ts": `import { expect, expectTypeOf, test } from "vitest";\nimport { first } from "./first.ts";\ntest("gives a text", () => {\n  expectTypeOf(first).returns.toEqualTypeOf<string>();\n  expect(first(["a"])).toBe("a");\n});\n`,
+    });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "gives a text": "proved" });
+  });
 });
 
 describe.concurrent("the type check of changes", () => {
@@ -153,6 +176,18 @@ describe.concurrent("the type check of changes", () => {
     });
     const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"]);
     expect(verdicts(stdout)).toMatchObject({ "src/lib/size.ts:2": "types" });
+  });
+
+  test.for(["typescript", "typescript6"])("goes by the config that takes the file when `tsconfig.json` only refers to it, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "" });
+    useTypeScript(repo, installed);
+    repo.commit({
+      ...REFERRING,
+      "src/app/ends.ts": 'export const first = (items: string[]): string => items[0] ?? "";\nexport const last = (items: string[]): string => items[items.length - 1] ?? "";\n',
+      "src/app/ends.test.ts": `import { expect, test } from "vitest";\nimport { first, last } from "./ends.ts";\ntest("gives the ends", () => {\n  expect(first(["a", "b"])).toBe("a");\n  expect(last(["a", "b"])).toBe("b");\n});\n`,
+    });
+    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    expect(changes(stdout)).toMatchObject({ '1: items[0] ?? "" -> items[0]': "types", '2: items[items.length - 1] ?? "" -> items[items.length - 1]': "types" });
   });
 
   // With a tsc for each line, with one tsc for the two lines of a file, and with the TypeScript that stays.

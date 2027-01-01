@@ -42,21 +42,108 @@ pub fn is_config(name: &str) -> bool {
     name.rsplit('/').next() == Some(CONFIG)
 }
 
-/// The tsconfig.json nearest a file, and the tsc nearest that.
+/// The config that a file goes by, and the tsc nearest that.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct Compiler {
     pub base: PathBuf,
     pub tsc: PathBuf,
 }
 
-pub fn compiler_of(file: &Path) -> Option<Compiler> {
-    let base = find_up(file.parent()?, "tsconfig.json")?;
-    let tsc = find_up(base.parent()?, "node_modules/.bin/tsc")?;
-    Some(Compiler { base, tsc })
+/// What a config takes, by names in a copy: its files, and the configs it refers to.
+struct Taken {
+    files: HashSet<String>,
+    references: Vec<String>,
+}
+
+/// The same as `tsc --showConfig` prints it, with paths that start at the config.
+#[derive(Default, Deserialize)]
+struct Shown {
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    references: Vec<Reference>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    path: String,
+}
+
+/// Tells which config each file of a copy goes by. It asks only once what a config takes, so it is for
+/// copies with the same files.
+#[derive(Default)]
+pub struct Configs(HashMap<String, Taken>);
+
+impl Configs {
+    /// The config that the file with this name in `root` goes by, as in an editor: the tsconfig.json nearest
+    /// it when that takes the file, or else the first config which that one refers to, itself or through
+    /// others, that does. The nearest one when none does. `process` is a TypeScript that stays, to ask in
+    /// place of tsc.
+    pub fn compiler_of(&mut self, runner: &Runner, process: Option<&Started>, root: &Path, name: &str) -> Result<Option<Compiler>> {
+        let Some(nearest) = nearest_config(&root.join(name)) else { return Ok(None) };
+        let mut open = vec![name_in(root, &text(&nearest))];
+        let mut seen = HashSet::new();
+        let mut base = nearest;
+        while let Some(config) = open.pop() {
+            if !seen.insert(config.clone()) {
+                continue;
+            }
+            let taken = self.taken(runner, process, root, &config)?;
+            if taken.files.contains(name) {
+                base = root.join(&config);
+                break;
+            }
+            open.extend(taken.references.iter().rev().cloned());
+        }
+        let tsc = base.parent().and_then(|directory| find_up(directory, "node_modules/.bin/tsc"));
+        Ok(tsc.map(|tsc| Compiler { base, tsc }))
+    }
+
+    fn taken(&mut self, runner: &Runner, process: Option<&Started>, root: &Path, config: &str) -> Result<&Taken> {
+        if !self.0.contains_key(config) {
+            let path = root.join(config);
+            let asked = match process.filter(|_| stays(&path)) {
+                Some(process) => process.ask::<Shown>(&json!({ "taken": path }), Limits::default())?,
+                None => Answer::Ended,
+            };
+            let shown = if let Answer::Reply(shown) = asked { shown } else { shown_by_tsc(runner, root, &path)? };
+            let directory = path.parent().unwrap_or(root);
+            let name = |file: &Path| name_in(root, &text(&directory.join(file)));
+            // A reference that is no file is the directory of a tsconfig.json.
+            let referred = |Reference { path }: &Reference| {
+                let is_file = path.ends_with(".json");
+                if is_file { name(Path::new(path)) } else { name(&Path::new(path).join("tsconfig.json")) }
+            };
+            let files = shown.files.iter().map(|file| name(Path::new(file))).collect();
+            let references = shown.references.iter().map(referred).collect();
+            self.0.insert(config.to_owned(), Taken { files, references });
+        }
+        Ok(&self.0[config])
+    }
+}
+
+/// What tsc shows of a config. Nothing when it shows none, as for a config that takes no file.
+fn shown_by_tsc(runner: &Runner, root: &Path, config: &Path) -> Result<Shown> {
+    let Some(tsc) = config.parent().and_then(|directory| find_up(directory, "node_modules/.bin/tsc")) else {
+        return Ok(Shown::default());
+    };
+    let arguments = ["-p", &text(config), "--showConfig"].map(str::to_owned);
+    let ran = runner.run(tsc.as_os_str(), &arguments, root, &[], Limits::default())?;
+    Ok(serde_json::from_str(&ran.output).unwrap_or_default())
+}
+
+/// The tsconfig.json nearest a file.
+pub fn nearest_config(file: &Path) -> Option<PathBuf> {
+    find_up(file.parent()?, "tsconfig.json")
+}
+
+/// Whether the TypeScript of the tsconfig.json nearest a file can stay in a process.
+pub fn stays_near(file: &Path) -> bool {
+    nearest_config(file).is_some_and(|config| stays(&config))
 }
 
 /// A config that checks only some files with the options of another, and where it belongs: beside the
-/// tsconfig.json it extends, so `types` and `rootDir` resolve as they do for the project.
+/// config it extends, so `types` and `rootDir` resolve as they do for the project.
 pub fn config_for(base: &Path, files: &[String]) -> (PathBuf, Value) {
     let options = json!({ "noEmit": true, "emitDeclarationOnly": false, "composite": false, "incremental": false });
     let contents = json!({ "extends": text(base), "compilerOptions": options, "include": [], "files": files });
@@ -113,15 +200,20 @@ pub struct Checker<'a> {
     root: &'a Path,
     process: Option<Started>,
     stops: Stops,
+    configs: Configs,
 }
 
 impl<'a> Checker<'a> {
     pub fn new(runner: &'a Runner, root: &'a Path) -> Self {
-        Self { runner, root, process: None, stops: Stops::default() }
+        Self { runner, root, process: None, stops: Stops::default(), configs: Configs::default() }
     }
 
     /// `changed` are the files that changed since the last time.
     pub fn errors(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
+        // A config can take other files with them.
+        if !changed.is_empty() {
+            self.configs = Configs::default();
+        }
         let mut errors = self.find(files, changed)?;
         self.stops.tell_among(&errors);
         errors.retain(|error| !is_config(&error.file));
@@ -129,21 +221,34 @@ impl<'a> Checker<'a> {
     }
 
     fn find(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
-        let bases: Vec<PathBuf> = files.iter().filter_map(|name| Some(compiler_of(&self.root.join(name))?.base)).collect();
-        if bases.iter().all(|base| stays(base))
-            && let Some(errors) = self.ask(files, changed)?
+        let compilers = self.compilers(files)?;
+        if compilers.iter().flatten().all(|compiler| stays(&compiler.base))
+            && let Some(errors) = self.ask(files, &compilers, changed)?
         {
             return Ok(errors);
         }
-        type_errors(self.runner, self.root, files)
+        type_errors(self.runner, self.root, files, &mut self.configs)
     }
 
-    fn ask(&mut self, files: &[String], changed: &[String]) -> Result<Option<Vec<TypeError>>> {
-        let absolute = |names: &[String]| names.iter().map(|name| text(&self.root.join(name))).collect::<Vec<_>>();
-        let changed = absolute(changed);
+    /// The config and the tsc of each file. A TypeScript that stays tells what its configs take.
+    fn compilers(&mut self, files: &[String]) -> Result<Vec<Option<Compiler>>> {
+        let mut found = Vec::new();
+        for name in files {
+            if self.process.is_none() && stays_near(&self.root.join(name)) {
+                self.process = Some(start_types(self.runner, self.root)?);
+            }
+            found.push(self.configs.compiler_of(self.runner, self.process.as_ref(), self.root, name)?);
+        }
+        Ok(found)
+    }
+
+    fn ask(&mut self, files: &[String], compilers: &[Option<Compiler>], changed: &[String]) -> Result<Option<Vec<TypeError>>> {
+        let absolute = |name: &String| text(&self.root.join(name));
+        let changed: Vec<String> = changed.iter().map(absolute).collect();
         let mut errors = Vec::new();
-        for (compiler, names) in group_by(absolute(files), |name| compiler_of(Path::new(name))) {
+        for (compiler, names) in group_by(files.iter().zip(compilers), |(_, compiler)| (*compiler).clone()) {
             let Some(Compiler { base, .. }) = compiler else { continue };
+            let names: Vec<String> = names.iter().map(|(name, _)| absolute(name)).collect();
             let process = match &mut self.process {
                 Some(process) => process,
                 none => none.insert(start_types(self.runner, self.root)?),
@@ -158,13 +263,14 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Type-check only `files`, relative to `root`, with the options of the tsconfig.json nearest each. An
+/// Type-check only `files`, relative to `root`, with the options of the config that each goes by. An
 /// error that names no file is one of the config that the check writes.
-pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec<TypeError>> {
+pub fn type_errors(runner: &Runner, root: &Path, files: &[String], configs: &mut Configs) -> Result<Vec<TypeError>> {
+    let compilers = files.iter().map(|name| configs.compiler_of(runner, None, root, name)).collect::<Result<Vec<_>>>()?;
     let mut errors = Vec::new();
-    for (compiler, names) in group_by(files.iter().map(|name| root.join(name)), |name| compiler_of(name)) {
+    for (compiler, names) in group_by(files.iter().zip(compilers), |(_, compiler)| compiler.clone()) {
         let Some(Compiler { base, tsc }) = compiler else { continue };
-        let names: Vec<String> = names.iter().map(|name| text(name)).collect();
+        let names: Vec<String> = names.iter().map(|(name, _)| text(&root.join(name))).collect();
         let (config, mut contents) = config_for(&base, &names);
         let run = |contents: &Value| {
             fs::write(&config, contents.to_string())?;
@@ -350,7 +456,7 @@ export const last: string = wrong.inner.deep.length;
             }
             let changed: Vec<String> = state.iter().map(|(name, _)| (*name).to_owned()).collect();
             let found = checker.errors(&files, &changed).unwrap();
-            let mut printed = type_errors(&runner, &root, &files).unwrap();
+            let mut printed = type_errors(&runner, &root, &files, &mut Configs::default()).unwrap();
             printed.retain(|error| files.contains(&error.file));
             assert_eq!(found, printed, "state {index}");
             counts.push(found.len());

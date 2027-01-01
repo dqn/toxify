@@ -15,7 +15,9 @@ use crate::errors::{Error, Result};
 use crate::paths::text as path_text;
 use crate::syntax::imports;
 use crate::text::group_by;
-use crate::typecheck::{Stops, TypeError, compiler_of, config_for, errors_of_each, is_typed, start_types, stays, type_errors};
+use crate::typecheck::{
+    Compiler, Configs, Stops, TypeError, config_for, errors_of_each, is_typed, nearest_config, start_types, stays, stays_near, type_errors,
+};
 
 type Errors = Vec<TypeError>;
 
@@ -32,6 +34,7 @@ struct Found {
 struct State {
     has_ended: bool,
     stops: Stops,
+    configs: Configs,
     /// The errors of each file as it is, as tsc finds them.
     known: HashMap<String, Arc<HashSet<TypeError>>>,
     importers: HashMap<String, Vec<String>>,
@@ -63,25 +66,36 @@ impl Types {
         let own = Arc::clone(self);
         thread::spawn(move || {
             let mut state = own.state.lock().unwrap();
-            let first = files.iter().find(|file| is_typed(file) && own.staying(file).is_some());
-            if own.is_closing.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Some(file) = first {
-                let _ = own.ask(&mut state, file, None);
-            } else if let Some(file) = files.iter().find(|file| is_typed(file) && compiler_of(&own.copy.dir.join(file)).is_some()) {
-                let _ = own.as_it_is(&mut state, file);
+            if !own.is_closing.load(Ordering::SeqCst) {
+                let _ = own.get_ready(&mut state, &files);
             }
         });
+    }
+
+    /// The first file for a TypeScript that stays, or else the first one that has a tsc.
+    fn get_ready(&self, state: &mut State, files: &[String]) -> Result<()> {
+        let mut checked = None;
+        for file in files.iter().filter(|file| is_typed(file)) {
+            let Some(compiler) = self.compiler_of(state, file)? else { continue };
+            if stays(&compiler.base) {
+                return self.ask(state, file, None).map(drop);
+            }
+            checked.get_or_insert(file);
+        }
+        checked.map_or(Ok(()), |file| self.as_it_is(state, file).map(drop))
     }
 
     /// Whether the file with this text has a type error, itself or in a changed file that imports it,
     /// that it does not have as it is.
     pub fn worsens(&self, file: &str, text: &str) -> Result<bool> {
-        if !is_typed(file) || compiler_of(&self.copy.dir.join(file)).is_none() {
+        // It does not wait for what is checked now.
+        if !is_typed(file) || nearest_config(&self.copy.dir.join(file)).is_none() {
             return Ok(false);
         }
         let mut state = self.state.lock().unwrap();
+        if self.compiler_of(&mut state, file)?.is_none() {
+            return Ok(false);
+        }
         if let Some(is_worse) = self.ask(&mut state, file, Some(text))? {
             return Ok(is_worse);
         }
@@ -103,16 +117,20 @@ impl Types {
 
     /// The same for several texts of the file at once, or None for each that has to be checked by itself.
     pub fn worse_among(&self, file: &str, texts: &[&str]) -> Result<Vec<Option<bool>>> {
-        let unknown = || Ok(vec![None; texts.len()]);
-        let Some(compiler) = compiler_of(&self.copy.dir.join(file)).filter(|_| is_typed(file)) else {
-            return Ok(vec![Some(false); texts.len()]);
-        };
-        // A TypeScript that stays reads little again for each.
-        if stays(&compiler.base) || texts.len() < 2 {
+        let (unknown, none) = (|| Ok(vec![None; texts.len()]), || Ok(vec![Some(false); texts.len()]));
+        if !is_typed(file) {
+            return none();
+        }
+        // A TypeScript that stays reads little again for each. It does not wait for what is checked now.
+        if texts.len() < 2 || stays_near(&self.copy.dir.join(file)) {
             return unknown();
         }
         let mut state = self.state.lock().unwrap();
         if self.is_closing.load(Ordering::SeqCst) {
+            return unknown();
+        }
+        let Some(compiler) = self.compiler_of(&mut state, file)? else { return none() };
+        if stays(&compiler.base) {
             return unknown();
         }
         let copy = self.own_copy(&mut state)?;
@@ -144,9 +162,31 @@ impl Types {
         Ok(known)
     }
 
-    /// The tsconfig.json of the file, when its TypeScript can stay.
-    fn staying(&self, file: &str) -> Option<PathBuf> {
-        compiler_of(&self.copy.dir.join(file)).map(|compiler| compiler.base).filter(|base| stays(base))
+    /// The config that a file goes by, and its tsc. A TypeScript that stays tells what its configs take.
+    fn compiler_of(&self, state: &mut State, file: &str) -> Result<Option<Compiler>> {
+        let is_asked = !state.has_ended && stays_near(&self.copy.dir.join(file));
+        let process = if is_asked { Some(self.process()?) } else { None };
+        state.configs.compiler_of(&self.runner, process, &self.copy.dir, file)
+    }
+
+    /// The process in which a TypeScript stays. It takes the changed files for what they are in the copy now.
+    fn process(&self) -> Result<&Started> {
+        if let Some(process) = self.process.get() {
+            return Ok(process);
+        }
+        let started = start_types(&self.runner, &self.copy.dir)?;
+        let texts: IndexMap<String, &str> = self.texts.iter().map(|(name, text)| (self.absolute(name), text.as_str())).collect();
+        started.send(&json!({ "texts": texts }));
+        Ok(self.process.get_or_init(|| started))
+    }
+
+    fn absolute(&self, name: &str) -> String {
+        path_text(&self.copy.dir.join(name))
+    }
+
+    /// The config of the file, when its TypeScript can stay.
+    fn staying(&self, state: &mut State, file: &str) -> Result<Option<PathBuf>> {
+        Ok(self.compiler_of(state, file)?.map(|compiler| compiler.base).filter(|base| stays(base)))
     }
 
     /// What the TypeScript that stays says of the file with this text, or false after it got ready for
@@ -156,23 +196,14 @@ impl Types {
             return Ok(None);
         }
         let files = self.with_importers(state, file);
-        let Some(bases) = files.iter().map(|name| self.staying(name)).collect::<Option<Vec<PathBuf>>>() else { return Ok(None) };
-        let absolute = |name: &str| path_text(&self.copy.dir.join(name));
-        let mut texts: IndexMap<String, &str> = IndexMap::new();
-        let process = match self.process.get() {
-            Some(process) => process,
-            None => {
-                texts.extend(self.texts.iter().map(|(name, text)| (absolute(name), text.as_str())));
-                let started = start_types(&self.runner, &self.copy.dir)?;
-                self.process.get_or_init(|| started)
-            }
-        };
+        let bases = files.iter().map(|name| self.staying(state, name)).collect::<Result<Option<Vec<PathBuf>>>>()?;
+        let Some(bases) = bases else { return Ok(None) };
+        let process = self.process()?;
         for (base, names) in group_by(files.iter().zip(bases), |(_, base)| base.clone()) {
-            let names: Vec<String> = names.iter().map(|(name, _)| absolute(name)).collect();
+            let names: Vec<String> = names.iter().map(|(name, _)| self.absolute(name)).collect();
             let (config, contents) = config_for(&base, &names);
             let config = json!({ "file": config, "contents": contents });
-            let request =
-                json!({ "base": base, "config": config, "texts": std::mem::take(&mut texts), "file": absolute(file), "text": text });
+            let request = json!({ "base": base, "config": config, "file": self.absolute(file), "text": text });
             match process.ask::<Found>(&request, Limits::default())? {
                 Answer::Reply(found) => {
                     found.stopping.iter().for_each(|message| state.stops.tell(message));
@@ -192,7 +223,8 @@ impl Types {
     fn run(&self, state: &mut State, file: &str, text: &str) -> Result<Errors> {
         let copy = self.own_copy(state)?;
         copy.write(file, text, false)?;
-        let errors = type_errors(&self.runner, &copy.dir, &self.with_importers(state, file));
+        let files = self.with_importers(state, file);
+        let errors = type_errors(&self.runner, &copy.dir, &files, &mut state.configs);
         copy.write(file, &self.texts[file], false)?;
         let errors = errors?;
         state.stops.tell_among(&errors);
@@ -345,7 +377,10 @@ export const free = 1;
     #[test]
     fn finds_what_a_change_makes_wrong_with_a_tsc_for_each() {
         let runs = check("typescript", noting);
+        let (shown, checked): (Vec<&str>, Vec<&str>) = runs.lines().partition(|args| args.ends_with("--showConfig"));
+        // It asks once what the config takes, whichever copy a check is in.
+        assert_eq!(shown.len(), 1, "{runs}");
         // Each thread that checks keeps types of its own.
-        assert!(!runs.is_empty() && runs.lines().all(|args| args.ends_with("--checkers 1")), "{runs}");
+        assert!(!checked.is_empty() && checked.iter().all(|args| args.ends_with("--checkers 1")), "{runs}");
     }
 }

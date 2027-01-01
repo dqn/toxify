@@ -109,6 +109,14 @@ function movedLines(old, changed) {
   };
 }
 
+/** The files that a config takes and the configs that it refers to, as `tsc --showConfig` prints them. */
+function taken(config) {
+  const ts = createRequire(config)("typescript");
+  const parsed = ts.getParsedCommandLineOfConfigFile(config, undefined, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} });
+  const references = parsed?.projectReferences ?? [];
+  return { files: parsed?.fileNames ?? [], references: references.map((reference) => ({ path: ts.resolveProjectReferencePath(reference) })) };
+}
+
 function open({ base, config: { file: config, contents } }) {
   const ts = createRequire(base)("typescript");
   let changed;
@@ -239,9 +247,14 @@ function open({ base, config: { file: config, contents } }) {
 const channel = new net.Socket({ fd: 3, readable: true, writable: true });
 channel.on("error", () => process.exit());
 channel.on("close", () => process.exit());
+const answer = (request) => {
+  if (request.taken) return taken(request.taken);
+  if (!projects.has(request.base)) projects.set(request.base, open(request));
+  return projects.get(request.base)(request);
+};
 createInterface({ input: channel }).on("line", (line) => {
   const request = JSON.parse(line);
-  for (const [name, text] of Object.entries(request.texts)) texts.set(name, text);
-  if (!projects.has(request.base)) projects.set(request.base, open(request));
-  channel.write(`${JSON.stringify(projects.get(request.base)(request))}\n`);
+  for (const [name, text] of Object.entries(request.texts ?? {})) texts.set(name, text);
+  // One that only gives texts takes no answer.
+  if (request.taken || request.base) channel.write(`${JSON.stringify(answer(request))}\n`);
 });
