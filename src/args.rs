@@ -84,6 +84,13 @@ pub fn parse(specs: &[Spec], given: &[String]) -> Result<Args> {
     Ok(args)
 }
 
+/// The options that a help text names.
+#[cfg(test)]
+pub fn options_in(help: &str) -> std::collections::BTreeSet<&str> {
+    let words = help.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+    words.filter_map(|word| word.strip_prefix("--")).filter(|name| !name.is_empty()).collect()
+}
+
 fn unknown(option: &str) -> Error {
     Error::Usage(format!(
         "Unknown option '{option}'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"{option}\""

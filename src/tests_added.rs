@@ -169,3 +169,14 @@ fn files_to_run(here: &Checkout, change: &Change, with_e2e: bool) -> Vec<String>
     }
     files
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::options_in;
+
+    #[test]
+    fn names_in_the_help_the_options_it_takes_and_no_other() {
+        assert_eq!(options_in(HELP), SPECS.iter().map(|spec| spec.name).collect());
+    }
+}

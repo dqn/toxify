@@ -244,6 +244,12 @@ fn in_copy(word: &str, root: &str, copy: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::options_in;
+
+    #[test]
+    fn names_in_the_help_the_options_it_takes_and_no_other() {
+        assert_eq!(options_in(HELP), SPECS.iter().map(|spec| spec.name).collect());
+    }
 
     #[test]
     fn replaces_the_checkout_in_a_word_of_a_command() {

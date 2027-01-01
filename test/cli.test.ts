@@ -335,6 +335,35 @@ describe.concurrent("karaburi", () => {
     expect(status).toBe(0);
   });
 
+  test("judges a range from the merge base of its ends, whatever is checked out", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.git("checkout", "-q", "-b", "feature");
+    repo.commit({ "src/add.ts": CLAMPED });
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    repo.git("checkout", "-q", "main");
+    repo.commit({ "src/other.ts": "export const other = 1;\n" });
+    const { status, stdout } = await repo.run(["--json", "main..feature"]);
+    expect(JSON.parse(stdout)).toMatchObject({ change: "main..feature", reverted: ["src/add.ts"] });
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(status).toBe(0);
+  });
+
+  test("judges a merged pull request by its merge commit", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.git("checkout", "-q", "-b", "feature");
+    repo.commit({ "src/add.ts": CLAMPED });
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    repo.git("checkout", "-q", "main");
+    const other = `import { expect, test } from "vitest";\nimport { other } from "./other.ts";\ntest("is one", () => {\n  expect(other).toBe(1);\n});\n`;
+    repo.commit({ "src/other.ts": "export const other = 1;\n", "src/other.test.ts": other });
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "feature");
+    expect(repo.git("rev-list", "--parents", "-n", "1", "HEAD").split(" ")).toHaveLength(3);
+    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    expect(JSON.parse(stdout)).toMatchObject({ reverted: ["src/add.ts"] });
+    expect(verdicts(stdout)).toEqual({ clamps: "proved" });
+    expect(status).toBe(0);
+  });
+
   test("passes when there is nothing to judge", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS });

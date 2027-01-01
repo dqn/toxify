@@ -9,6 +9,8 @@ const base = {
   "src/add.ts": "export const add = (a: number, b: number) => a + b;\n",
   "src/add.test.ts": IMPORTS + OLD_TEST,
 };
+const CLAMPED = "export const add = (a: number, b: number) => Math.max(0, a + b);\n";
+const PROVES = `test("clamps", () => {\n  expect(add(-1, 0)).toBe(0);\n});\n`;
 const VACUOUS = `test("adds zero", () => {\n  expect(add(0, 0)).toBe(0);\n});\n`;
 
 /** A line as --log writes it, for a run that judged one test. */
@@ -35,25 +37,34 @@ Still pass without the change: 0
 `;
 
 describe.concurrent("karaburi report", () => {
-  test("prints the help of each command for --help and -h", async ({ expect }) => {
-    using repo = new Repo({});
-    const help = async (...args: string[]) => {
-      const { status, stdout, stderr } = await repo.run(args);
-      expect([args, status, stderr]).toEqual([args, 0, ""]);
-      return stdout;
-    };
-    const added = await help("--help");
-    expect(added).toMatch(/^usage: karaburi \[options\] .*\n {7}karaburi lines \[options\] .*\n {7}karaburi report <log> /);
-    expect(added).toContain("\nexit status:\n");
-    expect(await help("-h")).toBe(added);
+  test("lists the tests that came to fail without the change, those that still pass, and the time the runs took", async ({ expect }) => {
+    using repo = new Repo(base);
+    const log = path.join(repo.dir, ".git/karaburi.jsonl");
+    const vacuous = (name: string) => VACUOUS.replace("adds zero", name);
+    repo.git("checkout", "-q", "-b", "fix");
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS + vacuous("adds nothing") + vacuous("keeps zero") });
+    expect((await repo.run(["--log", log])).status).toBe(1);
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS.replace("add(0, 0)", "add(-2, 1)") + vacuous("keeps zero") });
+    expect((await repo.run(["--log", log])).status).toBe(1);
 
-    const lines = await help("lines", "--help");
-    expect(lines).toMatch(/^usage: karaburi lines \[options\] /);
-    expect(lines).toContain("\nexit status:\n");
-    expect(await help("lines", "-h")).toBe(lines);
+    const { status, stdout, stderr } = await repo.run(["report", log]);
+    expect(stdout.replace(/\d+\.\ds/g, "<time>")).toBe(`4 added test(s) judged
 
-    expect(await help("report", "--help")).toBe(added);
-    expect(await help("report", "-h")).toBe(added);
+Passed without the change, then changed to fail without it: 1
+  fix  src/add.test.ts  adds zero
+Passed without the change, then removed or renamed: 1
+  fix  src/add.test.ts  adds nothing
+Still pass without the change: 1
+  fix  src/add.test.ts  keeps zero
+
+2 run(s) that judged a test: median <time>, longest <time>, total <time>
+  2 found a test that passes without the change, 0 could not tell, 0 were stopped
+`);
+    expect(stderr).toBe("");
+    expect(status).toBe(0);
+
+    repo.git("update-ref", "refs/remotes/origin/fix", "HEAD");
+    expect((await repo.run(["report", log])).stdout).toContain("  fix  src/add.test.ts  keeps zero  (pushed anyway)\n");
   });
 
   test("explains wrong arguments", async ({ expect }) => {
@@ -128,4 +139,25 @@ Still pass without the change: 1
       expect(await repo.run(["report", file]), file).toEqual({ status: 0, stdout: NOTHING, stderr: "" });
     }
   });
+});
+
+test("each command prints its help for --help and -h", async ({ expect }) => {
+  using repo = new Repo({});
+  const help = async (...args: string[]) => {
+    const { status, stdout, stderr } = await repo.run(args);
+    expect([args, status, stderr]).toEqual([args, 0, ""]);
+    return stdout;
+  };
+  const added = await help("--help");
+  expect(added).toMatch(/^usage: karaburi \[options\] .*\n {7}karaburi lines \[options\] .*\n {7}karaburi report <log> /);
+  expect(added).toContain("\nexit status:\n");
+  expect(await help("-h")).toBe(added);
+
+  const lines = await help("lines", "--help");
+  expect(lines).toMatch(/^usage: karaburi lines \[options\] /);
+  expect(lines).toContain("\nexit status:\n");
+  expect(await help("lines", "-h")).toBe(lines);
+
+  expect(await help("report", "--help")).toBe(added);
+  expect(await help("report", "-h")).toBe(added);
 });
