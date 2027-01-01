@@ -316,6 +316,21 @@ impl<'a> Visit<'a> for Finder<'_> {
         walk::walk_import_expression(self, node);
     }
 
+    fn visit_import_attribute(&mut self, node: &ImportAttribute<'a>) {
+        self.fixed.extend([node.key.span(), node.value.span]);
+        walk::walk_import_attribute(self, node);
+    }
+
+    fn visit_ts_external_module_reference(&mut self, node: &TSExternalModuleReference<'a>) {
+        self.fixed.insert(node.expression.span);
+        walk::walk_ts_external_module_reference(self, node);
+    }
+
+    fn visit_ts_external_module_declaration(&mut self, node: &TSExternalModuleDeclaration<'a>) {
+        self.fixed.insert(node.id.span);
+        walk::walk_ts_external_module_declaration(self, node);
+    }
+
     fn visit_ts_literal_type(&mut self, node: &TSLiteralType<'a>) {
         self.fixed.insert(node.literal.span());
         if let TSLiteral::UnaryExpression(unary) = &node.literal {

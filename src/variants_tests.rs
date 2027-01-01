@@ -292,6 +292,10 @@ fn leaves_alone_strings_that_name_something_are_types_or_are_for_people_to_read(
         r#"interface K { "l-m": 1 }"#,
         r#"enum N { "o-p" }"#,
         r#"class Q { "r-s" = t; "u-v"() {} }"#,
+        r#"import w from "./w.json" with { "type": "json" };"#,
+        r#"export { default as y } from "./y.json" with { type: "json" };"#,
+        r#"import z = require("z");"#,
+        r#"declare module "a-b" {}"#,
     ];
     let emptied = |change: &&String| ["-> \"\"", "-> ``", "-> 2", ": true -> false"].iter().any(|end| change.ends_with(end));
     assert_eq!(changes(&(names.join("\n") + "\n")).iter().filter(emptied).collect::<Vec<_>>(), NONE);
