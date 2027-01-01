@@ -140,11 +140,11 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
     }
     finish(&describe(&judged), &judged);
     let has = |verdict| judged.iter().any(|test| test.added && test.verdict == verdict);
-    if has(Verdict::Unproved) {
+    let passes = has(Verdict::Unproved);
+    if passes {
         log("a test that is meant to show the change has to fail without it; one that pins what the change keeps can stay as it is");
-        return Ok(1);
     }
-    Ok(if has(Verdict::Broken) { 2 } else { 0 })
+    Ok(if has(Verdict::Broken) { 2 } else { i32::from(passes) })
 }
 
 /// What a run on a commit that starts now is to note.

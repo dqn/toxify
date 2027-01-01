@@ -269,6 +269,12 @@ describe.concurrent("karaburi", () => {
     const { status, stdout } = await repo.run(["--json", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "needs a server": "broken" });
     expect(status).toBe(2);
+
+    repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + broken + VACUOUS });
+    const beside = await repo.run(["--json", "HEAD~2..HEAD"]);
+    expect(verdicts(beside.stdout)).toEqual({ "needs a server": "broken", "adds zero": "unproved" });
+    expect(beside.stderr).toContain("has to fail without it");
+    expect(beside.status).toBe(2);
   });
 
   test("counts a test as broken when a hook that fails keeps it from running", async ({ expect }) => {
