@@ -241,7 +241,10 @@ the test files known to reach none of the changes, and of a file that takes long
 tests that reach none. It says how many files it leaves out. This is for the tests that it finds by
 itself, not for those of a command. A test that fails without others that were left out runs again with
 them. A test file counts as changed with its own text and its snapshots, not with that of another test
-file that it reads.
+file that it reads. A change to the environment counts only in these variables: `NODE_ENV`,
+`NODE_OPTIONS`, `CI`, `TZ`, `LANG`, `LC_ALL`, and those whose names start with `VITEST` or `VITE_`. So a
+test that another variable turns on or off, such as `DATABASE_URL`, is remembered as it was. To start
+anew, delete what the runs keep (see below), which is safe.
 
 Most memory goes to Vitest, its workers, and what the tests start. `--jobs 1` leaves out the second copy,
 and a lower `maxWorkers` in your config, or in `VITEST_MAX_WORKERS`, runs fewer tests at once. Both take
