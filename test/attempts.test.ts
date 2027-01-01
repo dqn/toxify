@@ -144,9 +144,10 @@ await new Promise((resolve) => setTimeout(resolve, 300));`;
 
 describe.concurrent("tests that get in each other's way in several copies", () => {
   // Fails while another copy runs it, as a server on a fixed port does, once it ran more than `after` times.
-  // The first two runs are in two copies at once: the one that comes first goes on until the other one came, or
-  // for 30 seconds.
-  const holds = (after: number, ms: number) => `import fs from "node:fs";
+  // The next two runs are in two copies at once: the one that comes first goes on until another one came, or for
+  // 30 seconds. One does not count when its failure has another reason: the first line is gone, or the file is
+  // one that holds all changes, which is given up when it fails.
+  const holds = (after: number) => `import fs from "node:fs";
 import { test } from "vitest";
 test("holds", { timeout: 40_000 }, async () => {
   const [lock, runs, met] = ["lock", "runs", "met"].map((name) => process.env.TMPDIR + "/../../" + name);
@@ -156,11 +157,10 @@ test("holds", { timeout: 40_000 }, async () => {
   try {
     fs.closeSync(fs.openSync(lock, "wx"));
   } catch (error) {
-    fs.writeFileSync(met, "");
+    if (fs.readFileSync("src/a.ts", "utf8").startsWith("export const used =")) fs.writeFileSync(met, "");
     throw error;
   }
-  for (const since = Date.now(); run <= 2 && !fs.existsSync(met) && Date.now() - since < 30_000; ) await new Promise((resolve) => setTimeout(resolve, 10));
-  await new Promise((resolve) => setTimeout(resolve, ${ms}));
+  for (const since = Date.now(); run <= ${after + 2} && !fs.existsSync(met) && Date.now() - since < 30_000; ) await new Promise((resolve) => setTimeout(resolve, 10));
   fs.rmSync(lock);
 });
 `;
@@ -193,10 +193,10 @@ test("writes", async () => {
   });
 
   // The first two runs are without a change.
-  test.for([["from the start", 0, 100], ["later", 2, 300]] as const)("does not take that for noticing a change, %s", async ([, after, ms], { expect }) => {
+  test.for([["from the start", 0], ["later", 2]] as const)("does not take that for noticing a change, %s", async ([, after], { expect }) => {
     // With a runner of their own, the tests cannot try one change after another at once.
     const own = { "vitest.config.ts": 'export default { test: { runner: "./runner.ts" } };\n', "runner.ts": 'export { TestRunner as default } from "vitest";\n' };
-    using repo = new Repo({ ...files, ...own, "src/holds.test.ts": holds(after, ms) });
+    using repo = new Repo({ ...files, ...own, "src/holds.test.ts": holds(after) });
     const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "--concurrency", "2", "src/a.ts:1-7", "--", "vitest", "run"]);
     const unused = Object.fromEntries([2, 3, 4, 5, 6, 7].map((line) => [`src/a.ts:${line}`, "survived"]));
     expect(verdicts(stdout)).toEqual({ "src/a.ts:1": "killed", ...unused });
