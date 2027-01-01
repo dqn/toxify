@@ -180,7 +180,8 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     let _ = fs::remove_file(reporter.with_extension("json"));
     let mut words = vec!["run".to_owned()];
     words.extend(files.iter().map(|name| text(&root.join(name))));
-    words.extend(["--reporter=json".to_owned(), format!("--outputFile={}", out.display()), "--includeTaskLocation".to_owned()]);
+    // Without the name of the reporter, each one that writes a file would write to this one.
+    words.extend(["--reporter=json".to_owned(), format!("--outputFile.json={}", out.display()), "--includeTaskLocation".to_owned()]);
     words.push(format!("--reporter={}", reporter.display()));
     words.extend(judging(args));
     let run = runner.run(bin.as_os_str(), &words, cwd, &[temporary_in(root)], limits)?;

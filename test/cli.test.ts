@@ -608,6 +608,14 @@ describe.concurrent("karaburi", () => {
     expect(verdicts(b.stdout)).toEqual({ "clamps in a": "unproved" });
   });
 
+  test("keeps its report apart from the one that a reporter in the arguments writes", async ({ expect }) => {
+    using repo = new Repo(base);
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
+    const { stdout, status } = await repo.run(["--json", "HEAD", "--", "--reporter=junit"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
+    expect(status).toBe(1);
+  });
+
   test("tells GitHub where the tests are that pass without the change", async ({ expect }) => {
     using repo = new Repo(base);
     const named = VACUOUS.replace("adds zero", "adds 100%, zero");
