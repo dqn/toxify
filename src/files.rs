@@ -24,11 +24,12 @@ pattern! {
     OTHER = r"(?x)
         (^|/)\.
         | \.mdx?$
-        | (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?)$
+        | (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(yarn|deno)\.lock|bun\.lockb?)$
+        | (^|/)((Cargo|Gemfile|Pipfile|composer|flake|poetry|uv)\.lock|go\.sum)$
         | (^|/)tsconfig[^/]*\.json$
         | \.config\.[cm]?[jt]s$";
     DECIDES_CODE = r"(?x)
-        (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?)$
+        (^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|(yarn|deno)\.lock|bun\.lockb?)$
         | (^|/)[jt]sconfig[^/]*\.json$
         | (^|/)\.(babel|swc|postcss|browserslist)[^/]*$
         | \.config\.[cm]?[jt]s$";
@@ -126,12 +127,39 @@ mod tests {
             ("app/Latest.java", Source),
             ("package.json", Other),
             ("pnpm-lock.yaml", Other),
+            ("Cargo.lock", Other),
+            ("services/api/go.sum", Other),
+            ("Gemfile.lock", Other),
+            ("poetry.lock", Other),
+            ("uv.lock", Other),
+            ("Pipfile.lock", Other),
+            ("composer.lock", Other),
+            ("deno.lock", Other),
+            ("flake.lock", Other),
+            ("Cargo.toml", Source),
+            ("go.mod", Source),
             ("vitest.config.ts", Other),
+            ("app.config.json", Source),
             ("tsconfig.build.json", Other),
             ("docs/guide.md", Other),
             (".github/workflows/ci.yml", Other),
         ] {
             assert_eq!(file_kind(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn tells_which_files_decide_what_tools_make_of_the_code() {
+        for (name, decides) in [
+            ("pnpm-lock.yaml", true),
+            ("deno.lock", true),
+            ("tsconfig.json", true),
+            ("vitest.config.ts", true),
+            ("Cargo.lock", false),
+            ("go.sum", false),
+            ("src/a.ts", false),
+        ] {
+            assert_eq!(decides_code(name), decides, "{name}");
         }
     }
 }

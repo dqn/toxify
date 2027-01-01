@@ -277,9 +277,10 @@ mutation testing tool for your language.
 
 ## What gets reverted
 
-Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles, package manifests,
-lockfiles, and `tsconfig` and `*.config.*` files. A setup file of the tests, such as `vitest.setup.ts`,
-is a helper too. A `mocks` directory with tests of its own is not a
+Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles, `package.json`,
+`pnpm-workspace.yaml`, `tsconfig` files, `*.config.*` files that are JavaScript or TypeScript, and the
+lockfiles it knows, such as `pnpm-lock.yaml` and `Cargo.lock`. A setup file of the tests, such as
+`vitest.setup.ts`, is a helper too. A `mocks` directory with tests of its own is not a
 helper. Each run prints both lists to stderr. Correct them with `--source <pathspec>` and
 `--keep <pathspec>`.
 
