@@ -1,8 +1,8 @@
 {
-  "name": "karaburi-test",
+  "name": "toxify-test",
   "version": "0.0.0",
   "private": true,
-  "description": "Tests of karaburi in Vitest, and what they run",
+  "description": "Tests of toxify in Vitest, and what they run",
   "type": "module",
   "scripts": {
     "test": "cargo test && vitest run",

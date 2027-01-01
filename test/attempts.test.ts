@@ -4,7 +4,7 @@ import { describe, test } from "vitest";
 import { changes, verdicts } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
-describe.concurrent("karaburi lines without a command", () => {
+describe.concurrent("toxify lines without a command", () => {
   const HALF = "export const half = (n: number) => {\n  if (n < 0) return -half(-n);\n  return Math.floor(n / 2);\n};\nexport const unused = (n: number) => n + 1;\n";
   const testOf = (body: string, from = ".") => `import { expect, test } from "vitest";\nimport { half } from "${from}/half.ts";\ntest("half", () => {\n  ${body}\n});\n`;
   const PROJECTS = `export default { test: { projects: [

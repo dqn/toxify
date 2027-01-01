@@ -135,7 +135,7 @@ impl JsonFile {
 /// How many workers Vitest starts by default.
 pub static WORKERS: LazyLock<usize> = LazyLock::new(|| (cores() - 1).max(1));
 
-/// `karaburi` checks the types itself, and only where that matters.
+/// `toxify` checks the types itself, and only where that matters.
 pub const NO_TYPE_CHECK: &str = "--typecheck.enabled=false";
 
 pattern! {
@@ -155,7 +155,7 @@ pub fn require_vitest(root: &Path, directory: &Path) -> Result<()> {
     if within.any(|above| above.join("node_modules/.bin/vitest").exists()) {
         return Ok(());
     }
-    let to_do = "install the packages, or run karaburi in the package that has the tests";
+    let to_do = "install the packages, or run toxify in the package that has the tests";
     Err(Error::exit(format!("no node_modules/.bin/vitest in {} or above it; {to_do}", directory.display())))
 }
 
@@ -165,7 +165,7 @@ pub fn require_vitest_by_name(root: &Path, directory: &Path) -> Result<()> {
 }
 
 /// A reporter that writes what went wrong apart from the tests, which the JSON report leaves out, to
-/// the file `karaburi-errors.json` beside it.
+/// the file `toxify-errors.json` beside it.
 const REPORTER: &str = include_str!("error_reporter.mjs");
 
 /// Run test files, given and reported relative to `root`, which is a copy, with the Vitest nearest
@@ -173,9 +173,9 @@ const REPORTER: &str = include_str!("error_reporter.mjs");
 pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String], limits: Limits) -> Result<Option<Report>> {
     let bin = find_up(cwd, "node_modules/.bin/vitest")
         .ok_or_else(|| Error::exit(format!("no node_modules/.bin/vitest in {} or above it", cwd.display())))?;
-    let out = root.join(".git/karaburi-vitest.json");
+    let out = root.join(".git/toxify-vitest.json");
     let _ = fs::remove_file(&out);
-    let reporter = root.join(".git/karaburi-errors.mjs");
+    let reporter = root.join(".git/toxify-errors.mjs");
     fs::write(&reporter, REPORTER)?;
     let _ = fs::remove_file(reporter.with_extension("json"));
     let mut words = vec!["run".to_owned()];
@@ -195,7 +195,7 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
 /// What the Vitest that `run_vitest` started last in `root` says went wrong apart from the tests, which
 /// can be why it ran none. Nothing when it started none there.
 pub fn run_errors(root: &Path) -> Vec<String> {
-    let errors = fs::read(root.join(".git/karaburi-errors.json")).ok().and_then(|errors| serde_json::from_slice(&errors).ok());
+    let errors = fs::read(root.join(".git/toxify-errors.json")).ok().and_then(|errors| serde_json::from_slice(&errors).ok());
     let within = format!("{}/", text(root));
     errors.map_or_else(Vec::new, |errors: Vec<String>| errors.iter().map(|error| error.replace(&within, "")).collect())
 }
@@ -234,7 +234,7 @@ fn version_of(bin: &Path) -> Option<u32> {
 /// The names of the tests in the files, without running any, or None when Vitest does not tell.
 pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String]) -> Result<Option<Names>> {
     let Some(bin) = find_up(cwd, "node_modules/.bin/vitest") else { return Ok(None) };
-    let out = root.join(".git/karaburi-names.json");
+    let out = root.join(".git/toxify-names.json");
     let _ = fs::remove_file(&out);
     let mut words = vec!["list".to_owned()];
     words.extend(files.iter().map(|name| text(&root.join(name))));

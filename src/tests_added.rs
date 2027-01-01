@@ -18,9 +18,9 @@ use crate::paths::{directory_in, text as path_text};
 use crate::verdict::{Judged, Verdict};
 use crate::vitest::require_vitest;
 
-pub const HELP: &str = r#"usage: karaburi [options] [<commit> | <base>..<head>] [-- <vitest args>]
-       karaburi lines [options] [<commit> | <base>..<head>] [-- <command>]   (see karaburi lines --help)
-       karaburi report <log>   (sums up what --log wrote)
+pub const HELP: &str = r#"usage: toxify [options] [<commit> | <base>..<head>] [-- <vitest args>]
+       toxify lines [options] [<commit> | <base>..<head>] [-- <command>]   (see toxify lines --help)
+       toxify report <log>   (sums up what --log wrote)
 
 Runs the tests a change adds or edits with the change and with its source files reverted, and lists
 the ones that pass both times. Without a commit or a range, the change is what HEAD adds since its

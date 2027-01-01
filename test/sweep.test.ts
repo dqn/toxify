@@ -6,7 +6,7 @@ import { Repo } from "./repo.ts";
 
 const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
 
-describe.concurrent("karaburi lines where the tests try one change after another", () => {
+describe.concurrent("toxify lines where the tests try one change after another", () => {
   const through = (from: string, name: string) => `import { ${from} } from "./${from}.ts";\nexport const ${name} = (n: number) => ${from}(n);\n`;
   const FAR = {
     "src/one.ts": "export const one = (n: number) => 0;\n",
@@ -314,7 +314,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
 
   test("leaves no process behind that does not end with a change", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
-    const mark = `karaburi-left-${process.pid}`;
+    const mark = `toxify-left-${process.pid}`;
     repo.commit({
       "src/main.ts": "const timer = setInterval(() => {}, 100);\nsetTimeout(() => {\n  clearInterval(timer);\n}, 300);\n",
       "src/main.test.ts": testOf(

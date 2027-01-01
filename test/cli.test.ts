@@ -24,7 +24,7 @@ type Json = { tests: { file: string; line: number; name: string; added: boolean;
 const verdicts = (stdout: string) =>
   Object.fromEntries((JSON.parse(stdout) as Json).tests.map((t) => [t.name, t.verdict]));
 
-describe.concurrent("karaburi", () => {
+describe.concurrent("toxify", () => {
   test("passes when each added test fails without the change, and never touches the checkout", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
@@ -222,7 +222,7 @@ describe.concurrent("karaburi", () => {
     expect(stdout.match(/src\/sub\.test\.ts.*/)?.[0]).toBe("src/sub.test.ts 3 test(s)");
     expect(stdout.match(/Cannot find module/g)).toHaveLength(1);
     expect(stdout).toContain("4 added: 1 fail without the change, 0 pass, 3 not judged");
-    expect(stdout).toContain("karaburi lines");
+    expect(stdout).toContain("toxify lines");
     expect(status).toBe(0);
   });
 
@@ -268,7 +268,7 @@ describe.concurrent("karaburi", () => {
     const notes = `import { writeFileSync } from "node:fs";\ntest("notes", () => {\n  writeFileSync(${JSON.stringify(seen)}, String(process.env.PWD));\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + notes });
     await repo.run(["HEAD"]);
-    expect(fs.readFileSync(seen, "utf8")).toMatch(/\/karaburi-[^/]+$/);
+    expect(fs.readFileSync(seen, "utf8")).toMatch(/\/toxify-[^/]+$/);
   });
 
   test("does not count a test that fails with the change too", async ({ expect }) => {
@@ -486,7 +486,7 @@ describe.concurrent("karaburi", () => {
 
     const one = await repo.run(["--json", "HEAD", "--", "--exclude", "**/*.spec.ts"]);
     expect(verdicts(one.stdout)).toEqual({ clamps: "proved" });
-    expect(one.stderr).toContain("karaburi: Vitest runs no test of src/add.spec.ts: its config or the arguments after -- leave it out\n");
+    expect(one.stderr).toContain("toxify: Vitest runs no test of src/add.spec.ts: its config or the arguments after -- leave it out\n");
     expect(one.status).toBe(0);
 
     repo.commit({ "src/add.ts": CLAMPED.replace("a + b", "b + a"), "src/add.test.ts": `// The sum.\n${repo.read("src/add.test.ts")}` });
@@ -621,7 +621,7 @@ describe.concurrent("karaburi", () => {
     const named = VACUOUS.replace("adds zero", "adds 100%, zero");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + named });
     const { stdout, status } = await repo.run(["--github", "HEAD"]);
-    expect(stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.test.ts,line=9,title=karaburi::adds 100%25, zero passes without the change"]);
+    expect(stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.test.ts,line=9,title=toxify::adds 100%25, zero passes without the change"]);
     expect(stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
     expect(status).toBe(1);
 
@@ -634,7 +634,7 @@ describe.concurrent("karaburi", () => {
     using repo = new Repo(base);
     for (const args of [["--nope"], ["HEAD", "main"], ["no-such-ref"], ["HEAD"]]) {
       const { status, stderr } = await repo.run(args);
-      expect(stderr).toMatch(/^karaburi: /);
+      expect(stderr).toMatch(/^toxify: /);
       expect(status).toBe(2);
     }
   });
@@ -645,7 +645,7 @@ describe.concurrent("karaburi", () => {
     repo.git("commit", "-q", "-m", "alone");
     for (const args of [[], ["main..HEAD"], ["lines", "--list"]]) {
       const { status, stderr } = await repo.run(args);
-      expect(stderr).toContain("karaburi: main and HEAD have no commit in common here; in a shallow clone, fetch more history\n");
+      expect(stderr).toContain("toxify: main and HEAD have no commit in common here; in a shallow clone, fetch more history\n");
       expect(status).toBe(2);
     }
   });
@@ -684,7 +684,7 @@ describe.concurrent("karaburi", () => {
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     for (const args of [["HEAD"], ["HEAD", "--", "--reporter=default"]]) {
       const { status, stdout, stderr } = await repo.run(args);
-      expect(stderr).toContain("karaburi: Vitest ran no test: no database\n");
+      expect(stderr).toContain("toxify: Vitest ran no test: no database\n");
       expect(stdout).toBe("");
       expect(status).toBe(2);
     }
@@ -705,12 +705,12 @@ describe.concurrent("karaburi", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     fs.rmSync(path.join(repo.dir, "node_modules"));
-    // `karaburi lines` would take a Vitest that is on the PATH.
+    // `toxify lines` would take a Vitest that is on the PATH.
     const dirs = (process.env.PATH ?? "").split(path.delimiter).filter((dir) => !fs.existsSync(path.join(dir, "vitest")));
     for (const args of [["HEAD"], ["lines", "HEAD"]]) {
       const { status, stderr } = await repo.run(args, "src", { PATH: dirs.join(path.delimiter) });
       expect(stderr).toBe(
-        `karaburi: no node_modules/.bin/vitest in ${repo.dir}/src or above it; install the packages, or run karaburi in the package that has the tests\n`,
+        `toxify: no node_modules/.bin/vitest in ${repo.dir}/src or above it; install the packages, or run toxify in the package that has the tests\n`,
       );
       expect(status).toBe(2);
       expect(fs.readdirSync(repo.tmp)).toEqual([]);
@@ -845,7 +845,7 @@ describe.concurrent("karaburi", () => {
 
   test("appends each run to the log it is given", async ({ expect }) => {
     using repo = new Repo(base);
-    const log = path.join(repo.dir, ".git/new/karaburi.jsonl");
+    const log = path.join(repo.dir, ".git/new/toxify.jsonl");
     const records = () => fs.readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
     repo.git("checkout", "-q", "-b", "fix");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });

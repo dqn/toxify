@@ -62,7 +62,7 @@ function starts(repo: Repo): number {
   return count;
 }
 
-describe.concurrent("karaburi lines with a Vitest that it keeps", () => {
+describe.concurrent("toxify lines with a Vitest that it keeps", () => {
   for (const [name, options] of [["isolated", ""], ["shared", "isolate: false, maxWorkers: 1"], ["threads", 'pool: "threads"'], ["vmThreads", 'pool: "vmThreads"']] as const) {
     test(`gives what a new one for each run gives (${name})`, async ({ expect }) => {
       using repo = new Repo({ ...files, "vitest.config.ts": CONFIG(options) });
@@ -203,7 +203,7 @@ test("all", async () => {
     child.kill("SIGTERM");
     expect((await result).stderr).toContain("stopped by SIGTERM");
     expect(repo.processes()).toEqual([]);
-    expect((await repo.left()).filter((name) => name.startsWith("karaburi"))).toEqual([]);
+    expect((await repo.left()).filter((name) => name.startsWith("toxify"))).toEqual([]);
   });
 
   test("closes it, which ends what the global setup starts", async ({ expect }) => {
@@ -221,7 +221,7 @@ export default () => {
   });
 });
 
-describe.concurrent("karaburi with a Vitest that it keeps", () => {
+describe.concurrent("toxify with a Vitest that it keeps", () => {
   const rows = (more: string) =>
     `const rows = [\n  1,\n${more}];\nfor (const n of rows) {\n  test("row " + n, () => {\n    expect(total([n, 0])).toBe(n);\n  });\n}\n`;
   const types = (type: string) => `export type Limit = ${type};\nexport const most: Limit = 9;\n`;

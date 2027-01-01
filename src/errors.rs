@@ -31,7 +31,7 @@ impl From<io::Error> for Error {
 
 /// Tell the person who runs it, apart from the result, which goes to stdout.
 pub fn log(message: impl AsRef<str>) {
-    let _ = io::stderr().write_all(format!("karaburi: {}\n", message.as_ref()).as_bytes());
+    let _ = io::stderr().write_all(format!("toxify: {}\n", message.as_ref()).as_bytes());
 }
 
 /// Print the result. A reader that is gone, such as `head`, is no failure.

@@ -51,7 +51,7 @@ pub struct Kept {
 const OTHERS: [&str; 3] = ["--typecheck", "--reporter", "--outputFile"];
 
 fn report_in(root: &Path) -> PathBuf {
-    root.join(".git/karaburi-kept.json")
+    root.join(".git/toxify-kept.json")
 }
 
 /// What to say of test files that Vitest runs no test of, while nothing went wrong.

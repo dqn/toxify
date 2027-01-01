@@ -104,7 +104,7 @@ impl Memory {
             env::vars_os().map(|(name, value)| (text(name), text(value))).filter(|(name, _)| TOLD.is_match(name)).collect();
         told.sort();
         rest.push(format!("{} {told:?} {:?}", directory.display(), node().ok()));
-        // Another karaburi can put the changes elsewhere.
+        // Another toxify can put the changes elsewhere.
         rest.extend(env::current_exe().and_then(fs::metadata).map(|own| format!("{} {} {}", own.size(), own.mtime(), own.mtime_nsec())));
         let file = dir.join(format!("{}.json", digest(rest.iter().map(String::as_str))));
         let files = fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();

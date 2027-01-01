@@ -52,7 +52,7 @@ pub struct Swept {
 
 /// Where a byte for each change, of which the first is for none, tells whether a test noticed it (1), or
 /// it is left out (2).
-const NOTICED: &str = "karaburi-noticed";
+const NOTICED: &str = "toxify-noticed";
 
 /// That file for the runs that go on in a copy.
 pub fn noticed_in(root: &Path) -> PathBuf {
@@ -71,7 +71,7 @@ pub fn leave_out(root: &Path, changes: &[usize]) -> Result<()> {
     Ok(changes.iter().try_for_each(|index| noticed.write_all_at(&[2], *index as u64 + 1))?)
 }
 
-/// The files by which karaburi and the runner in the workers of Vitest talk to each other.
+/// The files by which toxify and the runner in the workers of Vitest talk to each other.
 pub struct Plan {
     pub runner: PathBuf,
     plan: PathBuf,
@@ -151,12 +151,12 @@ impl Plan {
     pub fn new(root: &Path, noticed: Option<PathBuf>) -> Result<Self> {
         let file = |name: &str| root.join(".git").join(name);
         let own = Self {
-            runner: file("karaburi-runner.mjs"),
-            plan: file("karaburi-plan.json"),
-            log: file("karaburi-log"),
+            runner: file("toxify-runner.mjs"),
+            plan: file("toxify-plan.json"),
+            log: file("toxify-log"),
             is_shared: noticed.is_some(),
             noticed: noticed.unwrap_or_else(|| noticed_in(root)),
-            claims: file("karaburi-claims"),
+            claims: file("toxify-claims"),
         };
         fs::write(&own.runner, RUNNER.replace("\"PLAN\"", &serde_json::to_string(&own.plan).expect("a path is JSON")))?;
         Ok(own)

@@ -274,7 +274,7 @@ mod tests {
 
     const A: &str = r#"import { size } from "./b.ts";
 declare global {
-  var karaburi: number;
+  var toxify: number;
 }
 export class Box {
   private readonly mark = 1;
@@ -301,7 +301,7 @@ export const free = 1;
         ("other.mark === this.mark", "other.mark !== this.mark", false),
         ("export const wrong: string = 1;", "export const wrong: string = 2;", false),
         ("export const wrong: string = 1;", "\n", false),
-        ("process.pid", "globalThis.karaburi", false),
+        ("process.pid", "globalThis.toxify", false),
         ("process.pid", "\"4\"", true),
         ("side: number", "length: number", true),
         ("export const free = 1;", "export const free = (1;", true),
@@ -310,7 +310,7 @@ export const free = 1;
         // that says the same.
         ("export class Box {\n  private", "export class Box {  private", false),
         ("export class Box {\n", "export class Box {\n\n", false),
-        ("declare global {\n  var karaburi: number;\n}", "export const more: string = 2;", true),
+        ("declare global {\n  var toxify: number;\n}", "export const more: string = 2;", true),
     ];
 
     /// `own` is the directory that has the TypeScript, and `tsc` the script that stands for its tsc. Returns

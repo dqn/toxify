@@ -519,7 +519,7 @@ impl Bench {
     /// stays.
     pub fn probe(&self, command: &Command, trials: &[Arc<Trial>], options: &RunOptions) -> Result<Ran<Probed>> {
         let mut state = self.state.lock().unwrap();
-        let out = self.copy.dir.join(".git/karaburi-reached");
+        let out = self.copy.dir.join(".git/toxify-reached");
         let files = group_by(trials, |trial| trial.line.file.as_str()).into_iter().map(|(file, trials)| {
             let text = self.copy.read(file)?;
             let probe = probed(file, &text, &trials.iter().map(|trial| trial.at).collect::<Vec<_>>(), &out);
@@ -607,7 +607,7 @@ impl Bench {
         self.shared.memory.get_or_init(|| self.copy.memory(&self.shared.directory)).as_ref()
     }
 
-    /// What earlier runs say of the test files that `karaburi` chose itself.
+    /// What earlier runs say of the test files that `toxify` chose itself.
     fn recall(&self, command: &Command, trials: &[Arc<Trial>], places: &[Option<usize>]) -> Recalled {
         let Some((tests, memory)) = command.tests.as_deref().zip(self.memory()) else { return Recalled::default() };
         let changes = placed(trials, places).into_iter().map(|(name, _)| name).collect();
@@ -1114,7 +1114,7 @@ impl Bench {
     }
 
     fn run(&self, state: &mut State, command: &Command, options: &RunOptions) -> Result<Run> {
-        let report = self.copy.dir.join(".git/karaburi-report.json");
+        let report = self.copy.dir.join(".git/toxify-report.json");
         let _ = fs::remove_file(&report);
         let mut words = (command.words)(&self.copy.dir);
         words.extend(self.workers_for(command, options.workers).map(|workers| format!("--maxWorkers={workers}")));

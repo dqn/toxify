@@ -39,7 +39,7 @@ struct Place {
 /// The ID of the place every load of the module reaches.
 const LOADED: usize = 0;
 
-const NAME: &str = "__karaburi";
+const NAME: &str = "__toxify";
 
 /// Have a file note, in the file `out`, which test file reaches the statement or the arrow function's
 /// body around the code at each offset, which can come after blanks there, as in a line that is to go. None

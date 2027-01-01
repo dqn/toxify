@@ -1,5 +1,5 @@
 [package]
-name = "karaburi"
+name = "toxify"
 version = "0.0.0"
 description = "Find the tests a change adds that pass without the change"
 edition = "2024"

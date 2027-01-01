@@ -100,7 +100,7 @@ pub fn delete_later(directories: &[PathBuf]) -> io::Result<()> {
 /// Run a script of the shell with these arguments in a process that can go on after this one.
 pub fn later(script: &str, args: &[PathBuf]) -> io::Result<()> {
     let mut command = Command::new("/bin/sh");
-    command.args(["-c", script, "karaburi"]).args(args).current_dir("/");
+    command.args(["-c", script, "toxify"]).args(args).current_dir("/");
     // Another `rm` on the PATH can ask first.
     let own = ["/bin", "/usr/bin"].map(PathBuf::from).into_iter();
     let path = env::join_paths(own.chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())));
