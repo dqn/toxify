@@ -343,18 +343,20 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
 
   test("gives a test up early whose processes take more and more memory with a change", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
+    // With the change, the process is over what it may take after a few turns of its timer, and stops at 768 MB.
+    // The test may take longer than the usual 5 seconds, which a busy machine can need to get that far.
     repo.commit({
       "src/main.ts": `const kept = [];
 let left = 20;
 const timer = setInterval(() => {
   left -= 1;
   if (left === 0) clearInterval(timer);
-  if (left < 0) kept.push(new Uint8Array(8_000_000).fill(1));
+  if (left < 0 && kept.length < 12) kept.push(new Uint8Array(64_000_000).fill(1));
 }, 50);
 `,
       "src/main.test.ts": testOf(
         'import { spawn } from "node:child_process";',
-        `test("ends", async () => {
+        `test("ends", { timeout: 30_000 }, async () => {
   const child = spawn(process.execPath, ["src/main.ts"]);
   expect(await new Promise((resolve) => child.once("close", resolve))).toBe(0);
 });`,
