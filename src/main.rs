@@ -24,6 +24,7 @@ mod kept_vitest;
 mod leftovers;
 mod lines;
 mod log;
+mod memory;
 mod paths;
 mod pool;
 mod probe;

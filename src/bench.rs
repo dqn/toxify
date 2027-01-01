@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use indexmap::{IndexMap, IndexSet};
@@ -17,6 +17,7 @@ use crate::describe::{short, summary};
 use crate::directories::temporary_in;
 use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
+use crate::memory::{Memory, Recalled};
 use crate::paths::{find_up, name_in, text};
 use crate::probe::{Probe, probed};
 use crate::sweep::{self, Load, Notes, Pair, Plan, Spread, Swept};
@@ -36,6 +37,13 @@ type Words = dyn Fn(&Path) -> Vec<String> + Send + Sync;
 pub struct Command {
     pub words: Arc<Words>,
     pub tests: Option<Vec<String>>,
+}
+
+impl Command {
+    fn without(&self, tests: &[String]) -> Self {
+        let others = self.tests.as_ref().map(|own| own.iter().filter(|name| !tests.contains(name)).cloned().collect());
+        Self { words: Arc::clone(&self.words), tests: others }
+    }
 }
 
 /// What came of a trial.
@@ -130,6 +138,8 @@ pub struct Shared {
     /// Whether a Vitest that stays gives the same results as a new one, as far as is known.
     pub keeps: AtomicBool,
     pub known: Mutex<Known>,
+    /// What earlier runs found, once a bench has asked for it.
+    pub memory: OnceLock<Option<Memory>>,
     /// How many copies to use at the same time.
     pub jobs: AtomicUsize,
     /// What runs tests while others do reads it, and what has to run alone writes it.
@@ -273,6 +283,20 @@ struct SwitchedFile {
     /// What it is otherwise.
     text: String,
     places: Vec<usize>,
+}
+
+/// The changes that can be turned on, by a name that later runs know them by, with the place of each.
+fn placed(trials: &[Arc<Trial>], places: &[Option<usize>]) -> Vec<(String, usize)> {
+    let of = |(trial, place): (&Arc<Trial>, &Option<usize>)| Some((format!("{}:{}", trial.line.file, trial.line.id), (*place)?));
+    trials.iter().zip(places).filter_map(of).collect()
+}
+
+/// The changes to try one after another, and what need not run for that.
+struct Sweeping<'a> {
+    plan: &'a Plan,
+    switching: &'a Switching,
+    trials: &'a [Arc<Trial>],
+    recalled: &'a Recalled,
 }
 
 /// What test files load with that `swept` is not sure of.
@@ -548,13 +572,22 @@ impl Bench {
         let mut state = self.state.lock().unwrap();
         let plan = Plan::new(&self.copy.dir, beside.map(|other| sweep::noticed_in(&other.copy.dir)))?;
         let switching = self.switch(&mut state, &plan, trials)?;
-        let spread = self.spread(command, trials, &switching.places).filter(|_| !options.every_failure);
+        let recalled = self.recall(command, trials, &switching.places);
         let mut swept = Ran::Impossible;
-        if let Some(spread) = &spread {
-            swept = self.sweep_switched(&mut state, &plan, &switching, Some(spread), command, options)?;
-        }
-        if matches!(swept, Ran::Impossible) {
-            swept = self.sweep_switched(&mut state, &plan, &switching, None, command, options)?;
+        // What is known has to do for the tests that run without others, or all of them run.
+        for recalled in [&recalled, &Recalled::default()] {
+            let without = command.without(&recalled.idle);
+            let sweeping = Sweeping { plan: &plan, switching: &switching, trials, recalled };
+            let spread = self.spread(&without, trials, &switching.places).filter(|_| !options.every_failure);
+            if let Some(spread) = &spread {
+                swept = self.sweep_switched(&mut state, &sweeping, Some(spread), &without, options)?;
+            }
+            if matches!(swept, Ran::Impossible) {
+                swept = self.sweep_switched(&mut state, &sweeping, None, &without, options)?;
+            }
+            if !matches!(swept, Ran::Impossible) || (recalled.idle.is_empty() && recalled.spare.is_empty()) {
+                break;
+            }
         }
         self.switch_back(&mut state, &switching)?;
         if let Ran::Done(swept) = &mut swept {
@@ -563,6 +596,21 @@ impl Bench {
             self.find_alike(&state, trials, &switching.places, swept)?;
         }
         Ok(swept)
+    }
+
+    fn memory(&self) -> Option<&Memory> {
+        self.shared.memory.get_or_init(|| self.copy.memory(&self.shared.directory)).as_ref()
+    }
+
+    /// What earlier runs say of the test files that `karaburi` chose itself.
+    fn recall(&self, command: &Command, trials: &[Arc<Trial>], places: &[Option<usize>]) -> Recalled {
+        let Some((tests, memory)) = command.tests.as_deref().zip(self.memory()) else { return Recalled::default() };
+        let changes = placed(trials, places).into_iter().map(|(name, _)| name).collect();
+        let recalled = memory.recall(tests, &changes, &self.waiting(tests), |name| self.copy.dir.join(name));
+        if !recalled.idle.is_empty() {
+            log(format!("left out {} test file(s) that reach none of it, as an earlier run found", recalled.idle.len()));
+        }
+        recalled
     }
 
     /// The test files whose tests mostly wait for other processes, which many workers can share. For that
@@ -607,8 +655,7 @@ impl Bench {
     fn sweep_switched(
         &self,
         state: &mut State,
-        plan: &Plan,
-        Switching { places, files }: &Switching,
+        Sweeping { plan, switching: Switching { places, files }, trials, recalled }: &Sweeping,
         spread: Option<&Spread>,
         command: &Command,
         options: &RunOptions,
@@ -617,13 +664,25 @@ impl Bench {
         let mut late: HashSet<usize> = HashSet::new();
         loop {
             let open: Vec<_> = places.iter().enumerate().map(|(index, place)| place.filter(|_| !late.contains(&(index + 1)))).collect();
-            plan.write(root, &open, options.every_failure, &[], spread)?;
-            let ran = self.run_sweep(state, plan, 0, spread, command, options)?;
-            let notes = Notes::read(root, &plan.read());
+            plan.write(root, &open, options.every_failure, &[], spread, recalled.spare.values().flatten())?;
+            let ran = if command.tests.as_ref().is_some_and(Vec::is_empty) {
+                Ran::Done(Sweep { tests: Vec::new(), repeats: true })
+            } else {
+                self.run_sweep(state, plan, 0, spread, command, options)?
+            };
+            let notes = Notes::read(root, &(recalled.notes.clone() + &plan.read()));
             match ran {
                 Ran::Done(Sweep { tests, repeats }) => {
                     let names = spread.map_or(&[][..], |spread| &spread.names);
                     let others: Vec<String> = tests.into_iter().filter(|name| !names.contains(name)).collect();
+                    // One can need a test that was left out.
+                    if !recalled.spare.keys().all(|name| notes.is_sure(name)) {
+                        return Ok(Ran::Impossible);
+                    }
+                    if let Some(memory) = self.memory().filter(|_| repeats && command.tests.is_some()) {
+                        memory.note(notes.known(&[&others, names].concat(), &placed(trials, &open)));
+                    }
+                    let others = [others, recalled.idle.clone()].concat();
                     let mut swept = notes.sum_up(&open, &others, repeats);
                     if spread.is_some() {
                         // Those that write to the files of the repository could get in each other's way.
@@ -731,7 +790,7 @@ impl Bench {
             (pair, spare)
         };
         let loads: Vec<Load> = pairs.into_iter().map(with_spare).collect();
-        plan.write(&self.copy.dir, places, options.every_failure, &loads, None)?;
+        plan.write(&self.copy.dir, places, options.every_failure, &loads, None, [])?;
         let took = loads.iter().map(|((_, name), _)| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
         let command = Command { tests: Some(loads.into_iter().map(|((_, name), _)| name).collect()), ..(*command).clone() };
         let options = RunOptions { workers: Some(workers), ..(*options).clone() };

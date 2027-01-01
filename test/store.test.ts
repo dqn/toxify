@@ -42,6 +42,61 @@ test("is long", () => {
     expect(await made()).toEqual(new Set(["size.ts", "limit.ts", "size.test.ts"]));
   });
 
+  describe("about the tests that reach a change", () => {
+    const noting = (log: string) => `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(log)}, import.meta.url.split("/").at(-1) + "\\n");\n`;
+    /** What ran the files that note it, since the last call. */
+    const notedIn = (log: string) => {
+      const noted = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
+      fs.rmSync(log, { force: true });
+      return new Set(noted);
+    };
+    const lines = ["lines", "--json", "src/size.ts:3"];
+
+    test("runs those alone, as long as only test files change", async ({ expect }) => {
+      using repo = new Repo(files);
+      const log = `${repo.dir}-ran`;
+      const other = 'import { test } from "vitest";\nimport { isLong } from "./size.ts";\ntest("other", () => void isLong);\n';
+      repo.commit({ "src/size.test.ts": noting(log) + files["src/size.test.ts"], "src/other.test.ts": noting(log) + other });
+      const run = async (expected = found) => {
+        const { stdout, stderr } = await repo.run(lines);
+        expect(changes(stdout)).toMatchObject(expected);
+        return { ran: notedIn(log), isLeftOut: stderr.includes("left out 1 test file(s) that reach none of it") };
+      };
+      const both = new Set(["size.test.ts", "other.test.ts"]);
+      expect(await run()).toEqual({ ran: both, isLeftOut: false });
+      const stricter = repo.read("src/size.test.ts").replace('isLong("a")]).toEqual([true, false])', 'isLong("a"), isLong("abc")]).toEqual([true, false, false])');
+      repo.write({ "src/size.test.ts": stricter });
+      expect(await run({ ...found, "3: > -> >=": "killed" })).toEqual({ ran: new Set(["size.test.ts"]), isLeftOut: true });
+      repo.write({ "src/other.test.ts": `${repo.read("src/other.test.ts")}// Another one.\n` });
+      expect(await run({ ...found, "3: > -> >=": "killed" })).toEqual({ ran: both, isLeftOut: false });
+      repo.write({ "src/unrelated.ts": "export {};\n" });
+      expect(await run({ ...found, "3: > -> >=": "killed" })).toEqual({ ran: both, isLeftOut: false });
+    });
+
+    for (const needs of [false, true]) {
+      test(`leaves out the long ones of a file${needs ? ", but not when another test needs them" : ""}`, async ({ expect }) => {
+        using repo = new Repo(files);
+        const log = `${repo.dir}-ran`;
+        const long = `let state = "";
+test("prepares", async () => {
+  fs.appendFileSync(${JSON.stringify(log)}, "prepares\\n");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  state = "ready";
+});
+`;
+        const test = files["src/size.test.ts"].replace("test(", `${long}test(`).replace("  expect(", needs ? '  expect(state).toBe("ready");\n  expect(' : "  expect(");
+        repo.commit({ "src/size.test.ts": noting(log) + test });
+        const run = async () => {
+          const { stdout } = await repo.run(lines);
+          expect(changes(stdout)).toMatchObject(found);
+          return notedIn(log).has("prepares");
+        };
+        expect(await run()).toBe(true);
+        expect(await run()).toBe(needs);
+      });
+    }
+  });
+
   test("gives runs at the same time a place each, and takes that of a run that was killed", async ({ expect }) => {
     using repo = new Repo(files);
     const { child, result } = repo.start(args);

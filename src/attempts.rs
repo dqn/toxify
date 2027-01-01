@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,7 @@ impl Attempts {
             known: Mutex::new(Known::default()),
             jobs: AtomicUsize::new(options.jobs.unwrap_or(if options.is_vitest { *VITEST_JOBS } else { 1 })),
             turns: RwLock::new(()),
+            memory: OnceLock::new(),
         });
         let benches = Mutex::new(vec![Self::bench(&shared, copy)]);
         let pool = Pool::new(Arc::clone(&shared));

@@ -165,7 +165,7 @@ class SwitchingRunner extends Runner {
     // A worker can have several files at once.
     this.file = test.file.filepath;
     if (test.mode !== "run" && test.mode !== "queued") return;
-    if (this.isSpoilt) {
+    if (this.isSpoilt || plan.spare.includes(test.id)) {
       test.mode = "skip";
       return;
     }

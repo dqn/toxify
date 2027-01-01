@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::errors::Result;
+use crate::memory::{KnownFile, KnownTest};
 use crate::paths::{name_in, text};
 use crate::text::first_line;
 use crate::vitest::{Failure, in_order, ran_out_of_time};
@@ -141,6 +142,8 @@ struct Contents<'a> {
     pairs: Vec<(&'a [usize], PathBuf, &'a HashSet<String>)>,
     claims: &'a Path,
     spread: Option<&'a Spread>,
+    /// The tests to leave out when each test tries one change after another.
+    spare: HashSet<&'a String>,
 }
 
 impl Plan {
@@ -165,8 +168,16 @@ impl Plan {
     }
 
     /// Get ready for a run. `places` has the place of each change. With `loads`, each run of a test file
-    /// has the change on from the start.
-    pub fn write(&self, root: &Path, places: &[Option<usize>], every: bool, loads: &[Load], spread: Option<&Spread>) -> Result<()> {
+    /// has the change on from the start. `spare` are tests to leave out otherwise.
+    pub fn write<'a>(
+        &self,
+        root: &Path,
+        places: &[Option<usize>],
+        every: bool,
+        loads: &[Load],
+        spread: Option<&Spread>,
+        spare: impl IntoIterator<Item = &'a String>,
+    ) -> Result<()> {
         let most = places.iter().flatten().max().copied().unwrap_or(0);
         let mut changes = vec![Vec::new(); most + 1];
         for (index, place) in places.iter().enumerate() {
@@ -179,8 +190,10 @@ impl Plan {
         fs::write(&self.log, "")?;
         let _ = fs::remove_dir_all(&self.claims);
         fs::create_dir(&self.claims)?;
+        let spare = spare.into_iter().collect();
         let pairs = loads.iter().map(|((ids, name), spare)| (ids.as_slice(), root.join(name), spare)).collect();
-        let contents = Contents { log: &self.log, noticed: &self.noticed, places, changes, every, pairs, claims: &self.claims, spread };
+        let contents =
+            Contents { log: &self.log, noticed: &self.noticed, places, changes, every, pairs, claims: &self.claims, spread, spare };
         fs::write(&self.plan, serde_json::to_vec(&contents).expect("the plan is JSON"))?;
         Ok(())
     }
@@ -271,22 +284,26 @@ impl FileNotes {
         self.tests.push(TestNotes { id: id.to_owned(), took, reached: reached.into_iter().collect() });
     }
 
-    /// The longest of the tests that do not reach the place, as long as the others take long too.
+    /// The tests to leave out when the file loads again with a change at the place.
     fn spare(&self, place: usize) -> HashSet<String> {
         if !self.has_ended || self.spoilt || self.is_failing || self.outside.contains(&place) || !self.reached.contains(&place) {
             return HashSet::new();
         }
-        let mut others: Vec<&TestNotes> = self.tests.iter().filter(|test| !test.reached.contains(&place)).collect();
-        others.sort_by(|one, other| other.took.total_cmp(&one.took));
-        let mut left: f64 = others.iter().map(|test| test.took).sum();
-        let is_over = |test: &&&TestNotes| {
-            left > LONG && {
-                left -= test.took;
-                true
-            }
-        };
-        others.iter().take_while(is_over).map(|test| test.id.clone()).collect()
+        spare(self.tests.iter().filter(|test| !test.reached.contains(&place)).map(|test| (test.id.as_str(), test.took)).collect())
     }
+}
+
+/// The longest of the tests that do not matter, as long as the others of them take long too.
+pub fn spare(mut tests: Vec<(&str, f64)>) -> HashSet<String> {
+    tests.sort_by(|(_, one), (_, other)| other.total_cmp(one));
+    let mut left: f64 = tests.iter().map(|(_, took)| took).sum();
+    let is_over = |(_, took): &&(&str, f64)| {
+        left > LONG && {
+            left -= took;
+            true
+        }
+    };
+    tests.iter().take_while(is_over).map(|(id, _)| (*id).to_owned()).collect()
 }
 
 impl Swept {
@@ -413,6 +430,30 @@ impl Notes {
                 Noticed::Alone(tests.clone())
             };
         }
+    }
+
+    /// Whether all tests of the file passed without a change, also after they had run with one.
+    pub fn is_sure(&self, name: &str) -> bool {
+        self.files.get(name).is_some_and(|notes| notes.has_ended && !notes.spoilt && !notes.is_failing)
+    }
+
+    /// What the tests of these files reach, for later runs. `changes` has the name of each change, and where
+    /// it is.
+    pub fn known(&self, tests: &[String], changes: &[(String, usize)]) -> HashMap<String, KnownFile> {
+        // Nobody can tell which test reached those.
+        let changes: Vec<_> = changes.iter().filter(|(_, place)| !self.apart.contains(place)).collect();
+        let at =
+            |places: &HashSet<usize>| changes.iter().filter(|(_, place)| places.contains(place)).map(|(name, _)| name.clone()).collect();
+        let of = |name: &String| {
+            let notes = self.files.get(name)?;
+            let shared = self.spread.get(name).filter(|shared| shared.is_complete() && !notes.is_failing);
+            let outside = shared.and_then(|shared| shared.whole.get(&0)).or_else(|| self.is_sure(name).then_some(&notes.outside))?;
+            let known = changes.iter().map(|(name, _)| name.clone()).collect();
+            let test = |test: &TestNotes| KnownTest { id: test.id.clone(), took: test.took, reached: at(&test.reached) };
+            let own = KnownFile { known, outside: at(outside), tests: notes.tests.iter().map(test).collect(), ..KnownFile::default() };
+            Some((name.clone(), own))
+        };
+        tests.iter().filter_map(of).collect()
     }
 
     /// What the workers that shared the tests of these files say of the changes, or None when the tests do

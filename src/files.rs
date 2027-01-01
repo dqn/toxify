@@ -26,6 +26,9 @@ pattern! {
         | (^|/)[jt]sconfig[^/]*\.json$
         | (^|/)\.(babel|swc|postcss|browserslist)[^/]*$
         | \.config\.[cm]?[jt]s$";
+    FIXTURES = r"(^|/)(_*(tests?[-_])?fixtures?_*|testdata)/";
+    // What tools keep for themselves, and what is for people.
+    ASIDE = r"(^|/)(\.(agents?|claude|codex|cursor|idea|vscode|turbo|cache)|coverage)/|(^|/)\.(DS_Store|eslintcache)$|\.(tsbuildinfo|log)$";
     MOCKS = r"^(?:.*/)?_*mocks?_*/";
     E2E = r"(^|/)e2e/";
 }
@@ -43,6 +46,16 @@ pub fn is_e2e(name: &str) -> bool {
 /// Whether a file decides what tools make of the code in others: a config, or what is installed.
 pub fn decides_code(name: &str) -> bool {
     DECIDES_CODE.is_match(name)
+}
+
+/// Whether a file is for tests to read.
+pub fn is_fixture(name: &str) -> bool {
+    FIXTURES.is_match(name)
+}
+
+/// Whether no test should go by a file that Git ignores.
+pub fn is_aside(name: &str) -> bool {
+    ASIDE.is_match(name)
 }
 
 /// What a changed file is: only `source` files are reverted, unless an option says otherwise.

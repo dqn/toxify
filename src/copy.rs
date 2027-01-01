@@ -11,9 +11,10 @@ use rustix::fs::Timespec;
 use crate::directories::{new_directory, remove, temporary_of};
 use crate::disk::{WORKERS, clone, delete, replace, set_time, time_of, unless_gone};
 use crate::errors::{Error, Result, log};
-use crate::files::decides_code;
+use crate::files::{decides_code, is_aside};
 use crate::git::{Git, names};
 use crate::leftovers;
+use crate::memory::Memory;
 use crate::paths::{is_outside, normalize, relative, text as path_text};
 use crate::store::{Store, digest};
 use crate::task::{Task, at_once, spread, walk};
@@ -48,6 +49,28 @@ type Times = HashMap<String, Timespec>;
 struct Ignored {
     name: String,
     entries: Option<Vec<(String, Metadata)>>,
+}
+
+/// What a package manager writes to node_modules each time that it changes something there.
+const INSTALLED: [&str; 3] = [".modules.yaml", ".package-lock.json", ".yarn-state.yml"];
+
+impl Ignored {
+    /// What tells whether it has changed since another run, as far as that is quick to tell.
+    fn about(&self, root: &Path) -> Vec<String> {
+        let of = |name: &str, stat: &Metadata| format!("{name} {} {} {}", stat.size(), stat.mtime(), stat.mtime_nsec());
+        match &self.entries {
+            Some(entries) => {
+                let files = entries.iter().filter(|(name, stat)| !stat.is_dir() && !is_aside(name));
+                files.map(|(name, stat)| of(name, stat)).collect()
+            }
+            None if is_aside(&format!("{}/", self.name)) => Vec::new(),
+            None => {
+                let stat = |name: &str| fs::metadata(root.join(name)).ok().map(|stat| of(name, &stat));
+                let installed: Vec<String> = INSTALLED.iter().filter_map(|name| stat(&format!("{}/{name}", self.name))).collect();
+                if is_modules(&self.name) && !installed.is_empty() { installed } else { stat(&self.name).into_iter().collect() }
+            }
+        }
+    }
 }
 
 /// What tells whether a file or a directory has changed.
@@ -373,6 +396,14 @@ impl Copy {
         let tree = self.common.tree.wait()?;
         let deciding = tree.iter().filter(|entry| entry.split_once('\t').is_some_and(|(_, name)| decides_code(name)));
         Ok(Some(store.join("modules").join(digest(deciding.map(String::as_str)))))
+    }
+
+    /// What earlier runs in this directory found of the same files.
+    pub fn memory(&self, directory: &Path) -> Option<Memory> {
+        let Common { original, ignored, tree, .. } = &*self.common;
+        let store = original.store.as_ref()?;
+        let about: Vec<String> = ignored.wait().ok()?.iter().flat_map(|one| one.about(&original.git.root)).collect();
+        Some(Memory::load(&store.join("reach"), &tree.wait().ok()?, directory, &about))
     }
 
     pub fn remove(&self) {

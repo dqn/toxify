@@ -234,6 +234,13 @@ With a change, a process of such a test can go on for good and take more and mor
 takes longer than without the change also notices it once its processes take twice the memory and 128 MiB
 more, or 512 MiB when it is too quick to tell what they take.
 
+What the tests reach stays for the next run. As long as nothing but test files changes, that leaves out
+the test files known to reach none of the changes, and of a file that takes long, the longest of the
+tests that reach none. It says how many files it leaves out. This is for the tests that it finds by
+itself, not for those of a command. A test that fails without others that were left out runs again with
+them. A test file counts as changed with its own text and its snapshots, not with that of another test
+file that it reads.
+
 Most memory goes to Vitest, its workers, and what the tests start. `--jobs 1` leaves out the second copy,
 and a lower `maxWorkers` in your config, or in `VITEST_MAX_WORKERS`, runs fewer tests at once. Both take
 less memory and longer.
@@ -290,7 +297,8 @@ What runs in a copy gets a temporary directory of its own in `TMPDIR`, which goe
 test that names its temporary files itself does not get in the way of the same test in another copy.
 
 What a run keeps for the next one is in `~/Library/Caches/karaburi`, or `~/.cache/karaburi` on Linux:
-for Vitest 5, what it makes of the files that no run changed. Vitest finds that by the path of a file, so the copies of a repository are in the same places each time.
+which tests reach which changes, and, for Vitest 5, what it makes of the files that no run changed.
+Vitest finds that by the path of a file, so the copies of a repository are in the same places each time.
 It is the cache that Vitest has by itself, in a place of its own, so `fsModuleCache: false` in your
 config turns it off here too. What is a month old is deleted. `KARABURI_CACHE` names another directory
 for it, and it is safe to delete.
