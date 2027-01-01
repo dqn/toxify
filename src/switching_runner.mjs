@@ -22,8 +22,24 @@ const isOpen = (id) => stateOf(id) === 0 || (stateOf(id) === 1 && plan.every);
 const run = (globalThis.__maomao_run ??= {
   /** The changes that are on, by their places. */
   on: new Map(),
+  /** What the code does at each place: 0 when it only goes on as it is, and otherwise it calls `reach`. */
+  states: new Int32Array(plan.changes.length).fill(-1),
+  /** The places that got 0 there since the last change to what follows. */
+  settled: [],
   /** The places that the test has reached, or undefined while none runs. */
-  reached: undefined,
+  noted: undefined,
+  get reached() {
+    return this.noted;
+  },
+  set reached(places) {
+    this.noted = places;
+    this.unsettle();
+  },
+  /** Have the code call `reach` again wherever it comes. */
+  unsettle() {
+    for (const place of this.settled) this.states[place] = -1;
+    this.settled.length = 0;
+  },
   /** The places that something reached while no test ran, such as the loading of the module. */
   outside: new Set(),
   /** How often the change may be reached, which a loop without an end soon is. */
@@ -33,13 +49,50 @@ const run = (globalThis.__maomao_run ??= {
   /** Whether each change so far gives the same value wherever its code ran, for those that only give one.
    *  This is undefined unless a test runs without a change. */
   seen: undefined,
+  /** How often loops went on since the changes were set, and how often they do before the next look at
+   *  the time. */
+  rounds: 0,
+  next: 0,
+  /** When the changes were set. */
+  since: 0,
+  /** How long the tests take without a change, how often their loops go on, and how long they may take at
+   *  most, as far as that is known. */
+  usual: undefined,
+  /** Whether a loop had to be ended. */
+  isEndless: false,
+  /** Called each time that a loop goes on. Nothing else can end one that waits for nothing. */
+  go() {
+    if (++this.rounds < this.next) return;
+    this.next = this.rounds + ROUNDS.look;
+    if (this.on.size === 0 || this.usual === undefined) return;
+    const took = performance.now() - this.since;
+    const { times, rounds } = this.on.size > 1 ? SHARED : { times: PATIENCE.times, rounds: ROUNDS.times };
+    const isLong = took > this.usual.took * times + ROUNDS.ms && this.rounds > this.usual.rounds * rounds + ROUNDS.more;
+    if (!this.isEndless && !isLong && took < this.usual.most) return;
+    [this.isEndless, this.next] = [true, 0];
+    throw new Error("maomao: a loop does not end");
+  },
   reach(place) {
-    if (this.reached === undefined) this.outside.add(place);
-    else this.reached.add(place);
+    if (this.noted === undefined) this.outside.add(place);
+    else this.noted.add(place);
     const on = this.on.get(place);
-    if (on === undefined) return 0;
-    if (this.left-- < 0) throw new Error("maomao: reached too often");
+    if (on === undefined) {
+      this.states[place] = 0;
+      this.settled.push(place);
+      return 0;
+    }
+    if (this.left-- < 0) this.endUnlessUsual();
     return on;
+  },
+  /** End what reaches the change so often that only a test that takes long as it is can. */
+  endUnlessUsual() {
+    const took = performance.now() - this.since;
+    const isUsual = this.usual !== undefined && took < Math.min(this.usual.took * (this.on.size > 1 ? SHARED : PATIENCE).times + ROUNDS.ms, this.usual.most);
+    if (this.isEndless || !isUsual) {
+      [this.isEndless, this.left] = [true, 0];
+      throw new Error("maomao: reached too often");
+    }
+    this.left = ROUNDS.look;
   },
 });
 
@@ -49,9 +102,14 @@ let turn = 0;
 /** Turn on these changes and no others, here and in the processes that start from now on. */
 function turnOn(ids) {
   run.on = new Map(ids.map((id) => [plan.places[id], id]));
+  run.unsettle();
   run.left = MOST;
+  [run.rounds, run.next, run.since, run.isEndless] = [0, ROUNDS.look, performance.now(), false];
   process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn]);
 }
+
+/** Whether what ran with the changes did not end by itself. */
+const isLate = () => run.isEndless;
 
 /** Where the processes that this worker starts note the places that they reach. */
 const apart = `${plan.log}-${process.pid}-${process.env.VITEST_WORKER_ID ?? 0}`;
@@ -144,6 +202,11 @@ const roomFor = (usual) => (usual > 0 ? usual * ROOM.times + ROOM.more : ROOM.un
 const LOOK = 200;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const MOST = 1e6;
+/** How much more often than without a change the loops of a test may go on once it also takes longer, in
+ *  milliseconds, and how often to look at the time. */
+const ROUNDS = { times: 10, more: 1e5, ms: 100, look: 1e4 };
+/** Several changes at once can make a test take much longer than any of them does, and are then tried apart. */
+const SHARED = { times: 1.5, rounds: 2 };
 turnOn([]);
 
 const failureOf = (test, error) => ({ line: test?.location?.line ?? 0, name: nameOf(test), message: String(error?.stack || error?.message || error) });
@@ -172,7 +235,7 @@ class SwitchingRunner extends Runner {
       task.tasks?.forEach(inOrder);
     };
     files.forEach(inOrder);
-    for (const { filepath, result } of files) note(result?.state === "fail" ? "failing" : "start", filepath);
+    for (const { filepath, result } of files) note(result?.state === "fail" ? "failing" : "start", filepath, run.rounds);
     const caught = (error) => void (this.uncaught ??= error ?? new Error("rejected"));
     process.on("unhandledRejection", caught).on("uncaughtException", caught);
     return super.onCollected?.(files);
@@ -190,7 +253,7 @@ class SwitchingRunner extends Runner {
     // The test itself ends the loop.
     test.repeats = Number.MAX_SAFE_INTEGER;
     test.retry = 0;
-    this.test = { step: "before", queue: [], limit: undefined, started: 0, took: 0, memory: 0, isCut: false };
+    this.test = { step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false };
   }
 
   onBeforeTryTask(test, options) {
@@ -205,6 +268,7 @@ class SwitchingRunner extends Runner {
     if (step === "before") for (const place of reachedApart()) run.outside.add(place);
     [run.reached, run.values] = [new Set(), new Map()];
     run.seen = step === "before" ? new Map() : undefined;
+    run.usual = { took: this.test.took, rounds: this.test.rounds, most: this.test.limit };
     turnOn(step === "change" ? [id] : []);
     this.test.isCut = false;
     this.test.started = performance.now();
@@ -259,23 +323,25 @@ class SwitchingRunner extends Runner {
       for (const id of plan.changes[place] ?? []) seen?.delete(id);
       this.hasChildren = true;
     }
-    if (run.left < 0) note("late", this.file, this.test.id);
+    if (isLate()) note("late", this.file, this.test.id);
+    const { rounds } = run;
     [run.reached, run.seen] = [undefined, undefined];
     turnOn([]);
     const { result } = test;
     if (result.pending || result.state === "skip") return;
     const isFailed = this.uncaught !== undefined || (result.state === "fail") !== Boolean(test.fails);
-    this.next(test, isFailed, reached, seen);
+    this.next(test, isFailed, { reached, seen, rounds });
     if (this.test.step === "over") result.pending = true;
   }
 
   /** Go on after a run of the test. */
-  next(test, isFailed, reached, seen) {
+  next(test, isFailed, { reached, seen, rounds }) {
     const own = this.test;
     if (own.step === "before") {
       own.took = performance.now() - own.started;
+      own.rounds = rounds;
       own.limit = own.took * PATIENCE.times + PATIENCE.more;
-      note("test", this.file, Math.round(own.took), [...reached], test.id);
+      note("test", this.file, Math.round(own.took), [...reached], test.id, rounds);
       if (isFailed) {
         note("failing", this.file);
         own.step = "over";
@@ -321,6 +387,15 @@ class SwitchingRunner extends Runner {
   }
 }
 
+/** How long a file may take to load, in milliseconds, for a loop in it not to count as one without an end. */
+const LOADING = 500;
+
+/** The settings with that much more time for each test, in milliseconds, as others run beside it. */
+const withPatience = (config, ms) => {
+  const longer = (time) => (time > 0 ? time + ms : time);
+  return { ...config, testTimeout: longer(config.testTimeout), hookTimeout: longer(config.hookTimeout) };
+};
+
 /** Runs a test file with changes turned on from the start: one that the loading of the file can reach, or
  *  several at once that its tests pass with one by one. */
 class LoadingRunner extends Runner {
@@ -328,6 +403,8 @@ class LoadingRunner extends Runner {
   ids = [];
   /** The tests to leave out. */
   spare = [];
+  /** As for the run. */
+  usual;
   /** Whether what comes next says nothing more. */
   isOver = false;
   isNoticed = false;
@@ -343,18 +420,21 @@ class LoadingRunner extends Runner {
     const caught = (error) => this.notice(undefined, error ?? new Error("rejected"));
     process.on("unhandledRejection", caught).on("uncaughtException", caught);
     run.reached = new Set();
+    run.usual = this.usual;
+    if (this.usual.took < Infinity) this.config = withPatience(this.config, this.usual.took * (this.ids.length > 1 ? 10 : PATIENCE.times));
     turnOn(this.ids);
     return super.onBeforeCollect?.(paths);
   }
 
   /** Each worker takes others of the changes to try with its file, or none to load it as it is. */
   claim() {
-    for (const [index, [ids, file, spare]] of plan.pairs.entries()) {
+    for (const [index, [ids, file, spare, took, rounds]] of plan.pairs.entries()) {
       const open = ids.filter(isOpen);
       if (file !== this.file || (ids.length > 0 && open.length === 0)) continue;
       try {
         fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
-        this.spare = spare;
+        // It loads the code too, which the time is not known of.
+        [this.spare, this.usual] = [spare, { took: rounds === null ? Infinity : took + LOADING, rounds: rounds ?? 0, most: took * 10 + 15_000 }];
         return open;
       } catch {}
     }
@@ -368,7 +448,7 @@ class LoadingRunner extends Runner {
     const [id, ...others] = this.ids;
     // Any of them can be why, or none.
     if (id === undefined || others.length > 0) return;
-    note(run.left < 0 ? "late" : "noticed", this.file, id, failureOf(test, error));
+    note(isLate() ? "late" : "noticed", this.file, id, failureOf(test, error));
     fs.writeSync(noticed, Buffer.from([1]), 0, 1, id);
   }
 
@@ -400,6 +480,284 @@ class LoadingRunner extends Runner {
     for (const id of this.ids) if (!this.isNoticed) note("passed", this.file, id, run.reached.has(plan.places[id]));
     note("loaded", this.file, this.label);
     this.isOver = true;
+  }
+}
+
+/** What all that runs in a worker shares, and what a test most often leaves behind there. */
+class Surroundings {
+  objects = [
+    ...[globalThis, process, console, Math, JSON, Reflect],
+    ...[Object, Function, Array, Date, Promise, String, Number, RegExp, Map, Set, Error].flatMap((one) => [one, one.prototype]),
+  ];
+  known = this.objects.map((object) => Object.getOwnPropertyDescriptors(object));
+  env = { ...process.env };
+  directory = process.cwd();
+  events = ["unhandledRejection", "uncaughtException", "exit", "beforeExit", "warning", "SIGINT", "SIGTERM", "SIGHUP"];
+  listeners = this.events.map((name) => process.listeners(name));
+
+  /** Put it back as it was, as far as that goes. */
+  restore() {
+    for (const [at, object] of this.objects.entries()) this.restoreObject(object, this.known[at]);
+    for (const name of Object.keys(process.env)) if (!(name in this.env)) delete process.env[name];
+    for (const [name, value] of Object.entries(this.env)) if (process.env[name] !== value) process.env[name] = value;
+    if (process.cwd() !== this.directory) process.chdir(this.directory);
+    for (const [at, name] of this.events.entries()) {
+      for (const listener of process.listeners(name)) if (!this.listeners[at].includes(listener)) process.off(name, listener);
+    }
+    const { document } = globalThis;
+    if (document?.head && document.body) [document.head.innerHTML, document.body.innerHTML] = ["", ""];
+  }
+
+  restoreObject(object, known) {
+    // Those of Vitest, of maomao, and of Node itself are to stay.
+    const isOwn = (key) => typeof key === "string" && (/^__(vitest|vite|maomao)/.test(key) || (object === process && key.startsWith("_")));
+    const isSame = (one, other) => one && ["value", "get", "set"].every((part) => Object.is(one[part], other[part]));
+    for (const key of Reflect.ownKeys(object)) {
+      if (!Object.hasOwn(known, key) && !isOwn(key)) Reflect.deleteProperty(object, key);
+    }
+    for (const key of Reflect.ownKeys(known)) {
+      if (!isOwn(key) && !isSame(Object.getOwnPropertyDescriptor(object, key), known[key])) Reflect.defineProperty(object, key, known[key]);
+    }
+  }
+}
+
+/** Loads a test file once more in a worker that loaded it before, with one change on or with none, and
+ *  tells what came of it. */
+class OnceMoreRunner extends Runner {
+  /** The changes that are on, the tests to leave out, and how many of the others to run. */
+  ids = [];
+  spare = [];
+  most = Infinity;
+  usual;
+  /** The first failure, whether no test caught it, and how many tests had started until then. */
+  failure;
+  isUncaught = false;
+  ran = 0;
+  /** How long each test took, in milliseconds, and how often its loops went on. */
+  tests = new Map();
+
+  onBeforeCollect(paths) {
+    run.reached = new Set();
+    run.usual = this.usual;
+    turnOn(this.ids);
+    return super.onBeforeCollect?.(paths);
+  }
+
+  notice(test, error, isUncaught = false) {
+    if (this.failure) return;
+    [this.failure, this.isUncaught] = [failureOf(test, error), isUncaught];
+  }
+
+  onCollected(files) {
+    for (const { result } of files) if (result?.state === "fail") this.notice(undefined, result.errors?.[0]);
+    return super.onCollected?.(files);
+  }
+
+  async onBeforeRunTask(test) {
+    await super.onBeforeRunTask(test);
+    if (test.mode !== "run" && test.mode !== "queued") return;
+    if (this.failure || this.spare.includes(test.id) || this.ran >= this.most) test.mode = "skip";
+    else this.ran++;
+    this.tests.set(test.id, { took: -performance.now(), rounds: -run.rounds });
+  }
+
+  async onAfterRunTask(test) {
+    const own = this.tests.get(test.id);
+    if (own) this.tests.set(test.id, { took: own.took + performance.now(), rounds: own.rounds + run.rounds });
+    await super.onAfterRunTask(test);
+    if (test.result?.state === "fail") this.notice(test, test.result.errors?.[0]);
+  }
+
+  async onAfterRunSuite(suite) {
+    await super.onAfterRunSuite(suite);
+    if (suite.result?.errors?.length > 0) this.notice(suite, suite.result.errors[0]);
+  }
+}
+
+/** After how many changes that a test file noticed to make sure that it still passes without one. */
+const UNSETTLED = 8;
+/** How long to wait for other workers, in milliseconds, and how often to look. */
+const OTHERS = { most: 30_000, look: 20 };
+/** From how many milliseconds on a test is left to when several changes are on at once, as long as there
+ *  are so many times more others. */
+const SLOW = { ms: 100, others: 5 };
+
+/** How many processes like this one fit in a third of the memory. Beyond what there is, each takes many times
+ *  as long. */
+function roomForMore() {
+  const limit = process.constrainedMemory?.() || Infinity;
+  return Math.max(1, Math.floor(Math.min(os.totalmem(), limit) / 3 / (process.resourceUsage().maxRSS * 1024)));
+}
+
+/** What is usual for a file that took so long with these tests, also without the slow ones. */
+function usualWith(tests, took, rounds) {
+  const slow = [...tests].filter(([, test]) => test.took > SLOW.ms);
+  const isLeft = slow.length * (SLOW.others + 1) <= tests.size;
+  const sum = (part) => (isLeft ? slow : []).reduce((all, [, test]) => all + test[part], 0);
+  return { took: took - sum("took"), rounds: rounds - sum("rounds"), slow: isLeft ? slow.map(([id]) => id) : [], whole: { took, rounds } };
+}
+
+/** Loads test files with one change after another on from the start, all in the same worker, which gets new
+ *  modules each time. What fails counts once the file passes again without a change there. */
+class ReloadingRunner extends Runner {
+  surroundings;
+  startTests;
+  /** What the files noticed since they passed without a change, by the file. */
+  unsettled = new Map();
+  /** Whether a file fails here without a change, after others ran. */
+  isSpoilt = false;
+
+  async onBeforeCollect(paths) {
+    ({ startTests: this.startTests } = await import("BROWSER"));
+    this.surroundings = new Surroundings();
+    const only = fs.existsSync(`${plan.claims}/one-project`) ? undefined : paths[0];
+    for (let next; !this.isSpoilt && (next = this.claim(only)); ) await (next === "wait" ? pause(OTHERS.look) : this.try(next));
+    for (const file of this.unsettled.keys()) await this.settle(file);
+    throw new Error("maomao: nothing to try");
+  }
+
+  nameOf = (kind, file) => `${plan.claims}/${kind}-${plan.pairs.findIndex((pair) => pair[1] === file)}-${encodeURIComponent(this.config.name ?? "")}`;
+  /** Whether the file fails as it is, beside itself in other workers. */
+  isFailing = (file) => fs.existsSync(this.nameOf("fails", file));
+
+  /** The next load that no worker took, or "wait" while all that is left needs to know how its file does. */
+  claim(only) {
+    const files = new Map();
+    let isWaiting = false;
+    for (const [index, [ids, file, spare]] of plan.pairs.entries()) {
+      if (this.taken.has(index) || (only && file !== only)) continue;
+      const isFirst = !files.has(file);
+      if (isFirst) files.set(file, { isFailing: this.isFailing(file), usual: this.usualOf(file) });
+      const { isFailing, usual } = files.get(file);
+      if (isFailing || !ids.every(isOpen)) continue;
+      // The first one of each file is without a change.
+      if (!usual && index !== plan.pairs.findIndex((pair) => pair[1] === file)) {
+        isWaiting = true;
+        continue;
+      }
+      this.taken.add(index);
+      try {
+        fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
+      } catch {
+        continue;
+      }
+      // What does not run without the change does not with it.
+      if (ids.length > 0 && !usual.reached.has(plan.places[ids[0]])) note("unreached", file, ids[0]);
+      else return { id: ids[0], file, spare, usual };
+    }
+    if (isWaiting && (this.waitedSince ??= performance.now()) + OTHERS.most > performance.now()) return "wait";
+    return undefined;
+  }
+
+  /** Those of the pairs that this or another worker took. */
+  taken = new Set();
+  waitedSince;
+
+  /** What is usual for the file, if a run without a change told. */
+  usualOf(file) {
+    const name = this.nameOf("usual", file);
+    if (!this.usuals.has(file) && fs.existsSync(name)) {
+      const usual = JSON.parse(fs.readFileSync(name, "utf8"));
+      this.usuals.set(file, { ...usual, reached: new Set(usual.reached) });
+    }
+    return this.usuals.get(file);
+  }
+  usuals = new Map();
+
+  async try({ id, file, spare: notReaching, usual }) {
+    this.waitedSince = undefined;
+    const label = id === undefined ? `-${process.pid}-${process.env.VITEST_WORKER_ID}` : String(id);
+    note("try", file, label);
+    const started = performance.now();
+    const spare = [...notReaching, ...(usual?.slow ?? [])];
+    const { failure, isUncaught, ran, reached, rounds, isEndless, tests } = await this.load(file, {
+      ids: id === undefined ? [] : [id],
+      spare,
+      usual: usual && { ...usual, most: usual.took * 10 + 15_000 },
+      patience: id === undefined ? 60_000 : usual.took * PATIENCE.times,
+    });
+    note("loaded", file, label);
+    if (id === undefined) return this.learn(file, failure, usual ?? { ...usualWith(tests, performance.now() - started, rounds), reached: [...reached], fits: roomForMore() });
+    if (isEndless) note("late", file, id);
+    else if (!failure) note("passed", file, id, reached.has(plan.places[id]));
+    // What ran before can still go on, so this does not tell.
+    if (!failure || (isUncaught && !isEndless)) return;
+    fs.writeSync(noticed, Buffer.from([1]), 0, 1, id);
+    if (isEndless) return;
+    const unsettled = this.unsettled.get(file) ?? [];
+    this.unsettled.set(file, unsettled);
+    unsettled.push({ id, failure, ran, spare });
+    if (unsettled.length >= UNSETTLED) await this.settle(file);
+  }
+
+  /** Tell the others how the file does as it is. */
+  learn(file, failure, usual) {
+    const name = this.nameOf(failure ? "fails" : "usual", file);
+    fs.writeFileSync(`${name}+${process.pid}-${process.env.VITEST_WORKER_ID}`, JSON.stringify({ ...usual, reached: [...usual.reached] }));
+    fs.renameSync(`${name}+${process.pid}-${process.env.VITEST_WORKER_ID}`, name);
+    fs.appendFileSync(this.nameOf("done", file), ".");
+    if (!failure) note("unchanged", file, usual.whole.took, usual.whole.rounds, usual.fits);
+  }
+
+  /** Make sure that the file passes without the changes that it noticed, also beside itself. */
+  async settle(file) {
+    const found = this.unsettled.get(file);
+    this.unsettled.set(file, []);
+    if (found.length === 0) return;
+    const most = Math.max(...found.map(({ ran }) => ran));
+    const spare = found[0].spare.filter((id) => found.every((one) => one.spare.includes(id)));
+    const label = `-${process.pid}-${process.env.VITEST_WORKER_ID}`;
+    note("try", file, label);
+    const { failure } = await this.load(file, { ids: [], spare, most, patience: 60_000 });
+    note("loaded", file, label);
+    const wanted = plan.pairs.filter(([ids, name]) => ids.length === 0 && name === file).length;
+    const done = this.nameOf("done", file);
+    const count = () => (fs.existsSync(done) ? fs.statSync(done).size : 0);
+    for (const since = performance.now(); count() < wanted && performance.now() - since < OTHERS.most; ) await pause(OTHERS.look);
+    const isSure = !failure && !this.isFailing(file) && count() >= wanted;
+    if (failure) this.isSpoilt = true;
+    for (const { id, failure } of found) {
+      if (isSure) note("noticed", file, id, failure);
+      else fs.writeSync(noticed, Buffer.from([0]), 0, 1, id);
+    }
+  }
+
+  async load(file, { ids, spare, usual, patience, most = Infinity }) {
+    const { vi } = vitest;
+    const state = globalThis.__vitest_worker__;
+    vi.useRealTimers();
+    vi.resetConfig();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    this.moduleRunner.mocker?.reset?.();
+    this.surroundings.restore();
+    vi.resetModules();
+    // That leaves the mocks.
+    state.evaluatedModules?.idToModuleMap?.forEach((node, name) => {
+      if (name.startsWith("mock:")) Object.assign(node, { promise: undefined, exports: undefined, evaluated: false });
+    });
+    const runner = Object.assign(new OnceMoreRunner(this.config), { ids, spare, usual, most, _otel: this._otel, config: withPatience(this.config, patience) });
+    Object.defineProperty(runner, "moduleRunner", { value: this.moduleRunner });
+    runner.onTestAnnotate ??= (_, annotation) => annotation;
+    const caught = (error) => runner.notice(undefined, error ?? new Error("rejected"), true);
+    process.on("unhandledRejection", caught).on("uncaughtException", caught);
+    try {
+      await this.startTests([file], runner);
+      await settled();
+    } catch (error) {
+      runner.notice(undefined, error, true);
+    } finally {
+      process.off("unhandledRejection", caught).off("uncaughtException", caught);
+    }
+    const apartNow = reachedApart();
+    for (const place of apartNow) run.reached.add(place);
+    if (apartNow.length > 0 || hasChildren()) endLeftovers({ all: true });
+    const { failure, isUncaught, ran, tests } = runner;
+    const found = { failure, isUncaught, ran, tests, reached: run.reached, rounds: run.rounds, isEndless: isLate() };
+    run.reached = undefined;
+    turnOn([]);
+    return found;
   }
 }
 
@@ -694,6 +1052,9 @@ class SpreadRunner extends Runner {
     if (this.id > 0) note("try", this.file, this.id, number);
     for (const place of reachedApart()) this.loaded.add(place);
     [this.running, run.reached, this.started, this.memory] = [number, new Set(), performance.now(), 0];
+    const before = this.board.get(`took-${number}`);
+    run.usual = before && { took: before.took, rounds: before.rounds, most: this.limitOf(number) };
+    [run.rounds, run.next, run.since] = [0, ROUNDS.look, this.started];
     this.begin(number);
   }
 
@@ -755,7 +1116,7 @@ class SpreadRunner extends Runner {
       this.board.put(`passed-${this.id}-${number}`);
       note("with", this.file, this.id, number, reached.has(plan.places[this.id]));
     } else if (this.from !== undefined) {
-      this.board.put(`took-${number}`, { took, reached: [...reached], memory: this.memory });
+      this.board.put(`took-${number}`, { took, rounds: run.rounds, reached: [...reached], memory: this.memory });
       note("before", this.file, 0, number, Math.round(took), [...reached], test.id);
     } else if (!this.isLead && this.board.has(`met-${number}`) && took * 2 < this.limitOf(number)) {
       // One that takes long as others run could have run out of time with a change for that alone.
@@ -773,7 +1134,7 @@ class SpreadRunner extends Runner {
     const number = this.running ?? "load";
     // What ran before it here can be why, which is not what runs before it otherwise.
     if (number !== "load" && this.ran > 0) return this.board.put(`doubt-${this.id}-${number}`);
-    if (run.left < 0) return note("late", this.file, this.id);
+    if (isLate()) return note("late", this.file, this.id);
     note("fails", this.file, this.id, String(number), failureOf(test, error));
     fs.writeSync(noticed, Buffer.from([1]), 0, 1, this.id);
     this.board.take(`noticing-${number}`);
@@ -804,4 +1165,4 @@ class SpreadRunner extends Runner {
 const filesOf = () => globalThis.__vitest_worker__?.ctx?.files?.map((file) => file.filepath ?? file) ?? [];
 const isSpread = plan.spread !== null && filesOf().some((file) => plan.spread.files.includes(file));
 
-export default isSpread ? SpreadRunner : plan.pairs.length > 0 ? LoadingRunner : SwitchingRunner;
+export default isSpread ? SpreadRunner : plan.reloads ? ReloadingRunner : plan.pairs.length > 0 ? LoadingRunner : SwitchingRunner;

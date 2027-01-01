@@ -15,7 +15,7 @@ test("is long", () => {
 });
 `,
   };
-  const args = ["--json", "src/size.ts:3", "--", "vitest", "run"];
+  const args = ["run", "--json", "src/size.ts:3", "--", "vitest", "run"];
   const found = { "3: > -> >=": "survived", "3: > -> !=": "killed", "3: name.length > limit -> false": "killed" };
   const filesIn = (dir: string) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => path.join(one.parentPath, one.name));
 
@@ -50,7 +50,7 @@ test("is long", () => {
       fs.rmSync(log, { force: true });
       return new Set(noted);
     };
-    const lines = ["--json", "src/size.ts:3"];
+    const lines = ["run", "--json", "src/size.ts:3"];
 
     test("runs those alone, as long as only test files change", async ({ expect }) => {
       using repo = new Repo(files);

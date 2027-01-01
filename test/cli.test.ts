@@ -31,7 +31,7 @@ describe.concurrent("maomao tests", () => {
     const file = path.join(repo.dir, "src/add.ts");
     const before = fs.statSync(file).mtimeMs;
 
-    const { child, result } = repo.start(["tests", "HEAD"]);
+    const { child, result } = repo.start(["tests", "--commit", "HEAD"]);
     const seen = new Set<string>();
     while (child.exitCode === null) {
       seen.add(repo.read("src/add.ts"));
@@ -54,11 +54,11 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
 
-    const text = await repo.run(["tests", "HEAD"]);
+    const text = await repo.run(["tests", "--commit", "HEAD"]);
     expect(text.stdout).toContain("src/add.test.ts:9 adds zero");
     expect(text.status).toBe(1);
 
-    const json = await repo.run(["tests", "--json", "HEAD"]);
+    const json = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(json.stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
     expect(json.status).toBe(1);
   });
@@ -67,10 +67,10 @@ describe.concurrent("maomao tests", () => {
     for (const table of [looped, each]) {
       using repo = new Repo({ ...base, "src/add.test.ts": IMPORTS + table("") });
       repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + table("  [-1, 0, 0],\n  [0, 0, 0],\n") });
-      const json = await repo.run(["tests", "--json", "HEAD"]);
+      const json = await repo.run(["tests", "--json", "--commit", "HEAD"]);
       expect(verdicts(json.stdout)).toEqual({ "-1 and 0": "proved", "0 and 0": "unproved" });
       expect(json.status).toBe(1);
-      const text = await repo.run(["tests", "HEAD"]);
+      const text = await repo.run(["tests", "--commit", "HEAD"]);
       expect(text.stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
     }
   });
@@ -80,12 +80,12 @@ describe.concurrent("maomao tests", () => {
     const edited = (more: string) => IMPORTS + OLD_TEST.replace("});", `  ${more}\n});`) + VACUOUS.replace("adds zero", "is old");
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS.replace("adds zero", "is old") });
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": edited("expect(add(-1, 0)).toBe(0);") });
-    const proved = await repo.run(["tests", "--json", "HEAD"]);
+    const proved = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect((JSON.parse(proved.stdout) as Json).tests).toMatchObject([{ name: "adds", added: false, verdict: "proved" }]);
     expect(proved.status).toBe(0);
 
     repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": edited("expect(add(0, 0)).toBe(0);") });
-    const unproved = await repo.run(["tests", "HEAD"]);
+    const unproved = await repo.run(["tests", "--commit", "HEAD"]);
     expect(unproved.stdout).toBe(" ✗ src/add.test.ts:3 adds (edited)\n     passes without the change\n\n1 edited: 0 fail without the change, 1 pass\n");
     expect(unproved.status).toBe(0);
   });
@@ -95,7 +95,7 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo({ ...base, "src/add.test.ts": IMPORTS + OLD_TEST + inline("1, 2") });
     const tests = OLD_TEST.replace("() =>", "async () =>") + inline("1, 2, -1") + PROVES;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + tests });
-    const touched = await repo.run(["tests", "--json", "HEAD"]);
+    const touched = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect((JSON.parse(touched.stdout) as Json).tests).toMatchObject([
       { name: "adds", added: false, verdict: "unproved" },
       { name: "inline -1", added: true, verdict: "proved" },
@@ -105,7 +105,7 @@ describe.concurrent("maomao tests", () => {
 
     const inSuite = `import { describe } from "vitest";\ndescribe("add", () => {\n${tests.replace(/^(?=.)/gm, "  ")}});\n`;
     repo.commit({ "src/add.ts": CLAMPED.replace("a + b", "b + a"), "src/add.test.ts": IMPORTS + inSuite });
-    const moved = await repo.run(["tests", "--json", "HEAD"]);
+    const moved = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect((JSON.parse(moved.stdout) as Json).tests.map(({ name, added, verdict }) => [name, added, verdict])).toEqual(
       ["adds", "inline 1", "inline 2", "inline -1", "clamps"].map((name) => [`add ${name}`, false, "unproved"]),
     );
@@ -116,11 +116,11 @@ describe.concurrent("maomao tests", () => {
     const reads = (rows: string) => `${IMPORTS}const rows = [[1, 2, 3]${rows}];\ntest("adds each", () => {\n  for (const [a, b, sum] of rows) expect(add(a, b)).toBe(sum);\n});\n`;
     using repo = new Repo({ ...base, "src/add.test.ts": reads("") });
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": reads(", [-1, 0, 0]") });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect((JSON.parse(stdout) as Json).tests).toMatchObject([{ name: "adds each", added: false, verdict: "proved" }]);
 
     repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": reads(", [0, 0, 0]") });
-    const none = await repo.run(["tests", "HEAD"]);
+    const none = await repo.run(["tests", "--commit", "HEAD"]);
     expect(none.stdout).toBe("HEAD has no added test here, and no test of src/add.test.ts fails without the change\n");
     expect(none.status).toBe(0);
   });
@@ -130,7 +130,7 @@ describe.concurrent("maomao tests", () => {
     const runs = JSON.stringify(path.join(repo.dir, ".git/runs"));
     const second = `import fs from "node:fs";\ntest("fails in the second run", () => {\n  fs.appendFileSync(${runs}, "x");\n  expect(fs.statSync(${runs}).size).not.toBe(2);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + second });
-    const { stdout, status } = await repo.run(["tests", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stdout).toContain(" ✓ src/add.test.ts:6 clamps\n");
     expect(stdout).toContain(" ? src/add.test.ts:10 fails in the second run\n     fails only sometimes without the change\n");
     expect(stdout).toContain("2 added: 1 fail without the change, 0 pass, 1 not judged\n");
@@ -144,7 +144,7 @@ describe.concurrent("maomao tests", () => {
       "src/sub.test.ts": `import { expect, test } from "vitest";\nimport { sub } from "./sub.ts";\ntest("subtracts", () => {\n  expect(sub(2, 1)).toBe(1);\n});\n`,
     });
     const log = path.join(repo.dir, ".git/log.jsonl");
-    const { status, stdout } = await repo.run(["tests", "--json", "--log", log, "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--log", log, "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ subtracts: "inconclusive" });
     expect(stdout).toContain("./sub.ts");
     expect(JSON.parse(fs.readFileSync(log, "utf8")).tests).toMatchObject([{ reason: expect.stringContaining("./sub.ts") }]);
@@ -164,7 +164,7 @@ describe.concurrent("maomao tests", () => {
       "src/add.test.ts": imports + IMPORTS + OLD_TEST + PROVES + limit + second,
       "src/limit.test.ts": imports + IMPORTS + limit.replace("has", "is"),
     });
-    const { status, stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved", "has a limit": "inconclusive", "fails in the second run": "inconclusive", "is a limit": "inconclusive" });
     const { tests } = JSON.parse(stdout) as Json;
     expect(tests.find(({ name }) => name === "clamps")!.reason).toContain("expected -1 to be");
@@ -184,7 +184,7 @@ describe.concurrent("maomao tests", () => {
       "src/add.ts": CLAMPED,
       "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
     });
-    const { status, stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved", ends: "inconclusive" });
     expect(stderr).toContain("src/count.test.ts did not end in time that way, which says nothing about its tests");
     expect(status).toBe(0);
@@ -202,7 +202,7 @@ describe.concurrent("maomao tests", () => {
       "src/add.ts": CLAMPED,
       "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
     });
-    const { status, stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved", ends: "inconclusive" });
     const { tests } = JSON.parse(stdout) as Json;
     expect(tests.find(({ name }) => name === "ends")!.reason).toBe("src/count.test.ts did not end in time without the change");
@@ -220,7 +220,7 @@ describe.concurrent("maomao tests", () => {
       "src/sub.ts": "export const sub = (a: number, b: number) => a - b;\n",
       "src/sub.test.ts": sub,
     });
-    const { stdout, status } = await repo.run(["tests", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stdout.match(/src\/sub\.test\.ts.*/)?.[0]).toBe("src/sub.test.ts 3 test(s)");
     expect(stdout.match(/Cannot find module/g)).toHaveLength(1);
     expect(stdout).toContain("4 added: 1 fail without the change, 0 pass, 3 not judged");
@@ -231,11 +231,11 @@ describe.concurrent("maomao tests", () => {
   test("judges each test when the config stops at the first failure", async ({ expect }) => {
     using repo = new Repo({ ...base, "vitest.config.ts": "export default { test: { bail: 1 } };\n" });
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
-    const { stdout, status } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
     expect(status).toBe(1);
 
-    const chosen = await repo.run(["tests", "--json", "HEAD", "--", "--bail=1"]);
+    const chosen = await repo.run(["tests", "--json", "--commit", "HEAD", "--", "--bail=1"]);
     expect(verdicts(chosen.stdout)).toEqual({ clamps: "proved", "adds zero": "inconclusive" });
   });
 
@@ -249,7 +249,7 @@ describe.concurrent("maomao tests", () => {
     });
     const named = `import { describe } from "vitest";\ndescribe("src/add.test.ts", () => {\n${PROVES}});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + named });
-    const { stdout, status } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved", "src/add.test.ts clamps": "proved" });
     expect(status).toBe(0);
   });
@@ -259,7 +259,7 @@ describe.concurrent("maomao tests", () => {
     const checks = `import fs from "node:fs";\n${IMPORTS}test("clamps", () => {\n  expect(fs.statSync("src/add.ts").mtimeMs, "build first").toBeLessThanOrEqual(fs.statSync("dist/add.js").mtimeMs);\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": checks });
     repo.write({ "dist/add.js": "built" });
-    const { stdout, status } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect((JSON.parse(stdout) as Json).tests).toMatchObject([{ verdict: "proved", reason: expect.stringContaining("expected -1 to be") }]);
     expect(status).toBe(0);
   });
@@ -269,7 +269,7 @@ describe.concurrent("maomao tests", () => {
     const seen = path.join(repo.tmp, "seen");
     const notes = `import { writeFileSync } from "node:fs";\ntest("notes", () => {\n  writeFileSync(${JSON.stringify(seen)}, String(process.env.PWD));\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + notes });
-    await repo.run(["tests", "HEAD"]);
+    await repo.run(["tests", "--commit", "HEAD"]);
     expect(fs.readFileSync(seen, "utf8")).toMatch(/\/maomao-[^/]+$/);
   });
 
@@ -277,12 +277,12 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     const broken = `test("needs a server", () => {\n  expect(add(-1, 0)).toBe(7);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + broken });
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "needs a server": "broken" });
     expect(status).toBe(2);
 
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + broken + VACUOUS });
-    const beside = await repo.run(["tests", "--json", "HEAD~2..HEAD"]);
+    const beside = await repo.run(["tests", "--json", "--commit", "HEAD~2..HEAD"]);
     expect(verdicts(beside.stdout)).toEqual({ "needs a server": "broken", "adds zero": "unproved" });
     expect(beside.stderr).toContain("has to fail without it");
     expect(beside.status).toBe(2);
@@ -304,7 +304,7 @@ describe.concurrent("maomao tests", () => {
       "src/without.test.ts": imports + hook(`if (add(-1, 0) !== 0) throw new Error("not clamped");`) + named("needs the hook"),
     });
     const judged = async (...args: string[]) => {
-      const { status, stdout } = await repo.run(["tests", "--json", "HEAD", ...args]);
+      const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD", ...args]);
       expect(status).toBe(2);
       return Object.fromEntries((JSON.parse(stdout) as Json).tests.map(({ name, verdict, reason }) => [name, [verdict, reason]]));
     };
@@ -349,7 +349,7 @@ describe.concurrent("maomao tests", () => {
         `test("takes a label", () => {\n  expectTypeOf(add).parameter(2).toEqualTypeOf<string | undefined>();\n});\n` +
         `test("ignores the label", () => {\n  expect(add(1, 2, "x")).toBe(3);\n});\n`,
     });
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "takes a label": "proved", "ignores the label": "type-only" });
     expect(status).toBe(0);
     expect(repo.git("status", "--porcelain")).toBe("");
@@ -369,7 +369,7 @@ describe.concurrent("maomao tests", () => {
       "src/add.ts": "export const add = (a: number, b: number, _c?: string) => a + b;\n",
       "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS + helped(`a, 0, "x"`),
     });
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "adds zero": "unproved" });
     expect(status).toBe(1);
   });
@@ -382,7 +382,7 @@ describe.concurrent("maomao tests", () => {
       "src/renamed.ts": "export const name = 'a';\n",
       "src/files.test.ts": `import fs from "node:fs";\nimport { expect, test } from "vitest";\ntest("lists", () => {\n  expect(["old", "name", "renamed"].map((name) => fs.existsSync("src/" + name + ".ts"))).toEqual([false, false, true]);\n});\n`,
     });
-    const { status, stdout } = await repo.run(["tests", "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stdout).toContain("expected [ true, true, false ] to deeply equal");
     expect(status).toBe(0);
     expect(repo.git("status", "--porcelain")).toBe("");
@@ -396,7 +396,7 @@ describe.concurrent("maomao tests", () => {
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     const draft = { "src/add.ts": "export const add = ;\n", "src/add.test.ts": "// moved\n", "src/new.ts": "" };
     repo.write(draft);
-    const { status, stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
     expect(stderr).toContain("uncommitted changes are left out: src/add.test.ts, src/add.ts");
     expect(status).toBe(0);
@@ -408,7 +408,7 @@ describe.concurrent("maomao tests", () => {
     const started = path.join(repo.dir, ".git/started");
     const slow = `import { writeFileSync } from "node:fs";\ntest("waits", async () => {\n  if (add(-1, 0) === 0) return;\n  writeFileSync(${JSON.stringify(started)}, "");\n  await new Promise((r) => setTimeout(r, 40_000));\n}, 50_000);\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + slow });
-    const { child, result } = repo.start(["tests", "HEAD"]);
+    const { child, result } = repo.start(["tests", "--commit", "HEAD"]);
     while (!fs.existsSync(started)) {
       expect(child.exitCode).toBeNull();
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -441,7 +441,7 @@ describe.concurrent("maomao tests", () => {
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     repo.git("checkout", "-q", "main");
     repo.commit({ "src/other.ts": "export const other = 1;\n" });
-    const { status, stdout } = await repo.run(["tests", "--json", "main..feature"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "main..feature"]);
     expect(JSON.parse(stdout)).toMatchObject({ change: "main..feature", reverted: ["src/add.ts"] });
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
     expect(status).toBe(0);
@@ -457,7 +457,7 @@ describe.concurrent("maomao tests", () => {
     repo.commit({ "src/other.ts": "export const other = 1;\n", "src/other.test.ts": other });
     repo.git("merge", "-q", "--no-ff", "-m", "merge", "feature");
     expect(repo.git("rev-list", "--parents", "-n", "1", "HEAD").split(" ")).toHaveLength(3);
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(JSON.parse(stdout)).toMatchObject({ reverted: ["src/add.ts"] });
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
     expect(status).toBe(0);
@@ -466,12 +466,12 @@ describe.concurrent("maomao tests", () => {
   test("passes when there is nothing to judge", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS });
-    const testsOnly = await repo.run(["tests", "HEAD"]);
+    const testsOnly = await repo.run(["tests", "--commit", "HEAD"]);
     expect(testsOnly.stdout).toContain("no source file");
     expect(testsOnly.status).toBe(0);
 
     repo.commit({ "src/add.ts": CLAMPED });
-    const sourceOnly = await repo.run(["tests", "HEAD"]);
+    const sourceOnly = await repo.run(["tests", "--commit", "HEAD"]);
     expect(sourceOnly.stdout).toContain("no added test");
     expect(sourceOnly.status).toBe(0);
   });
@@ -481,18 +481,18 @@ describe.concurrent("maomao tests", () => {
     const spec = `${IMPORTS}test("stays above zero", () => {\n  expect(add(-2, 1)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES, "src/add.spec.ts": spec });
     for (const more of [[], ["--reporter=default"]]) {
-      const none = await repo.run(["tests", "HEAD", "--", "--exclude", "src/**", ...more]);
+      const none = await repo.run(["tests", "--commit", "HEAD", "--", "--exclude", "src/**", ...more]);
       expect(none.stdout).toBe("Vitest runs no test of src/add.spec.ts, src/add.test.ts: its config or the arguments after -- leave them out\n");
       expect(none.status).toBe(0);
     }
 
-    const one = await repo.run(["tests", "--json", "HEAD", "--", "--exclude", "**/*.spec.ts"]);
+    const one = await repo.run(["tests", "--json", "--commit", "HEAD", "--", "--exclude", "**/*.spec.ts"]);
     expect(verdicts(one.stdout)).toEqual({ clamps: "proved" });
     expect(one.stderr).toContain("maomao: Vitest runs no test of src/add.spec.ts: its config or the arguments after -- leave it out\n");
     expect(one.status).toBe(0);
 
     repo.commit({ "src/add.ts": CLAMPED.replace("a + b", "b + a"), "src/add.test.ts": `// The sum.\n${repo.read("src/add.test.ts")}` });
-    const ran = await repo.run(["tests", "HEAD"]);
+    const ran = await repo.run(["tests", "--commit", "HEAD"]);
     expect(ran.stdout).toBe("HEAD has no added test here, and no test of src/add.test.ts fails without the change\n");
     expect(ran.status).toBe(0);
   });
@@ -509,9 +509,9 @@ describe.concurrent("maomao tests", () => {
       "src/test-helpers/limit.ts": "export const limit = 0;\n",
       "src/add.test.ts": helper + IMPORTS + OLD_TEST + PROVES + usesHelper,
     });
-    const plain = await repo.run(["tests", "--json", "HEAD"]);
+    const plain = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(plain.stdout)).toEqual({ clamps: "proved", limits: "unproved" });
-    const options = ["tests", "--json", "--source", "src/test-helpers", "--keep", "src/add.ts", "HEAD"];
+    const options = ["tests", "--json", "--source", "src/test-helpers", "--exclude", "src/add.ts", "--commit", "HEAD"];
     const swapped = await repo.run(options);
     expect(verdicts(swapped.stdout)).toEqual({ clamps: "unproved", limits: "proved" });
   });
@@ -527,7 +527,7 @@ describe.concurrent("maomao tests", () => {
       "lib/mocks/clock.ts": clock(2),
       "lib/a.test.ts": `${user}test("uses it", () => {\n  expect(now()).toBe(2);\n});\n`,
     });
-    const { stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ ticks: "proved", "uses it": "unproved" });
     expect(stderr).toContain("left as they are: lib/mocks/clock.ts");
   });
@@ -545,7 +545,7 @@ describe.concurrent("maomao tests", () => {
       "vitest.setup.ts": setup(isZero),
       "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS.replace("toBe(0)", "toBeZero()"),
     });
-    const { stdout, stderr, status } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr, status } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "adds zero": "unproved" });
     expect(stderr).toContain("left as they are: vitest.setup.ts");
     expect(status).toBe(1);
@@ -554,7 +554,7 @@ describe.concurrent("maomao tests", () => {
   test("names the helpers when a change has nothing else", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/test-helpers/limit.ts": "export const limit = 1;\n" });
     repo.commit({ "src/test-helpers/limit.ts": "export const limit = 2;\n" });
-    const { stdout, stderr, status } = await repo.run(["tests", "HEAD"]);
+    const { stdout, stderr, status } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stdout).toContain("changes no source file");
     expect(stderr).toContain("taken for test helpers: src/test-helpers/limit.ts; --source <pathspec> reverts them");
     expect(status).toBe(0);
@@ -564,7 +564,7 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     repo.commit({ "src/add.ts": null, "src/add.test.ts": `// moved\n${IMPORTS}${OLD_TEST}${PROVES}` });
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD^"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD^"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
     expect(status).toBe(0);
   });
@@ -576,7 +576,7 @@ describe.concurrent("maomao tests", () => {
       "src/add.test.ts": IMPORTS + OLD_TEST + PROVES,
       "b/b.test.ts": `import { expect, test } from "vitest";\nimport { add } from "../src/add.ts";\ntest("b", () => {\n  expect(add(-1, 0)).toBe(0);\n});\n`,
     });
-    const { status, stdout, stderr } = await repo.run(["tests", "--json", "HEAD"], "b");
+    const { status, stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"], "b");
     expect(verdicts(stdout)).toEqual({ b: "proved" });
     expect(stderr).toContain("src/add.test.ts");
     expect(status).toBe(0);
@@ -589,7 +589,7 @@ describe.concurrent("maomao tests", () => {
     const imports = `import { expect, test } from "vitest";\nimport { add } from "./足し算 [1].ts";\n`;
     repo.commit({ "src/add.test.ts": imports + VACUOUS + "\n" });
     repo.commit({ "src/足し算 [1].ts": CLAMPED, "src/add.test.ts": `// top\n${imports}${VACUOUS}\n${PROVES}` });
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
     expect(status).toBe(0);
     expect(repo.git("status", "--porcelain")).toBe("");
@@ -603,17 +603,17 @@ describe.concurrent("maomao tests", () => {
     });
     const onlyA = `test("clamps in a", () => {\n  if (process.env.SIDE === "a") expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + onlyA });
-    const both = await repo.run(["tests", "--json", "HEAD"]);
+    const both = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect((JSON.parse(both.stdout) as Json).tests).toHaveLength(1);
     expect(verdicts(both.stdout)).toEqual({ "clamps in a": "proved" });
-    const b = await repo.run(["tests", "--json", "HEAD", "--", "--project", "b"]);
+    const b = await repo.run(["tests", "--json", "--commit", "HEAD", "--", "--project", "b"]);
     expect(verdicts(b.stdout)).toEqual({ "clamps in a": "unproved" });
   });
 
   test("keeps its report apart from the one that a reporter in the arguments writes", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
-    const { stdout, status } = await repo.run(["tests", "--json", "HEAD", "--", "--reporter=junit"]);
+    const { stdout, status } = await repo.run(["tests", "--json", "--commit", "HEAD", "--", "--reporter=junit"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved", "adds zero": "unproved" });
     expect(status).toBe(1);
   });
@@ -622,19 +622,19 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     const named = VACUOUS.replace("adds zero", "adds 100%, zero");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + named });
-    const { stdout, status } = await repo.run(["tests", "--github", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--github", "--commit", "HEAD"]);
     expect(stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.test.ts,line=9,title=maomao::adds 100%25, zero passes without the change"]);
     expect(stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
     expect(status).toBe(1);
 
-    const both = await repo.start(["tests", "--github", "--json", "HEAD"]).result;
+    const both = await repo.start(["tests", "--github", "--json", "--commit", "HEAD"]).result;
     expect(both.stderr).toContain("--github goes without --json");
     expect(both.status).toBe(2);
   });
 
   test("explains wrong arguments", async ({ expect }) => {
     using repo = new Repo(base);
-    for (const args of [["tests", "--nope"], ["tests", "HEAD", "main"], ["tests", "no-such-ref"], ["tests", "HEAD"]]) {
+    for (const args of [["tests", "--nope"], ["tests", "HEAD"], ["tests", "--since", "main", "--commit", "HEAD"], ["tests", "--commit", "no-such-ref"], ["tests", "--commit", "HEAD"]]) {
       const { status, stderr } = await repo.run(args);
       expect(stderr).toMatch(/^maomao: /);
       expect(status).toBe(2);
@@ -645,7 +645,7 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     repo.git("checkout", "-q", "--orphan", "alone");
     repo.git("commit", "-q", "-m", "alone");
-    for (const args of [["tests"], ["tests", "main..HEAD"], ["--list"]]) {
+    for (const args of [["tests"], ["tests", "--commit", "main..HEAD"], ["tests", "--since", "main"], ["list", "--since", "main"]]) {
       const { status, stderr } = await repo.run(args);
       expect(stderr).toContain("maomao: main and HEAD have no commit in common here; in a shallow clone, fetch more history\n");
       expect(status).toBe(2);
@@ -658,12 +658,12 @@ describe.concurrent("maomao tests", () => {
     const e2e = `import { writeFileSync } from "node:fs";\nimport { expect, test } from "vitest";\nimport { add } from "../src/add.ts";\ntest("deploys", () => {\n  writeFileSync(${JSON.stringify(deployed)}, "");\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES, "e2e/deploy.test.ts": e2e });
 
-    const plain = await repo.run(["tests", "--json", "HEAD"]);
+    const plain = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(plain.stdout)).toEqual({ clamps: "proved" });
     expect(plain.stderr).toContain("e2e/deploy.test.ts");
     expect(fs.existsSync(deployed)).toBe(false);
 
-    const all = await repo.run(["tests", "--json", "--e2e", "HEAD"]);
+    const all = await repo.run(["tests", "--json", "--e2e", "--commit", "HEAD"]);
     expect(verdicts(all.stdout)).toEqual({ clamps: "proved", deploys: "proved" });
     expect(fs.existsSync(deployed)).toBe(true);
   });
@@ -672,7 +672,7 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     const unloadable = `import { expect, test } from "vitest";\nimport { gone } from "not-installed";\ntest("lost", () => {\n  expect(gone).toBe(1);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES, "src/lost.test.ts": unloadable });
-    const { status, stderr } = await repo.run(["tests", "HEAD"]);
+    const { status, stderr } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stderr).toMatch(/src\/lost\.test\.ts does not load with the change: .*not-installed/);
     expect(status).toBe(2);
   });
@@ -684,7 +684,7 @@ describe.concurrent("maomao tests", () => {
       "setup.ts": `export default () => {\n  throw new Error("no database");\n};\n`,
     });
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
-    for (const args of [["tests", "HEAD"], ["tests", "HEAD", "--", "--reporter=default"]]) {
+    for (const args of [["tests", "--commit", "HEAD"], ["tests", "--commit", "HEAD", "--", "--reporter=default"]]) {
       const { status, stdout, stderr } = await repo.run(args);
       expect(stderr).toContain("maomao: Vitest ran no test: no database\n");
       expect(stdout).toBe("");
@@ -696,7 +696,7 @@ describe.concurrent("maomao tests", () => {
     using repo = new Repo(base);
     const throws = `test("clamps", () => {\n  if (add(-1, 0) !== 0) throw { statusCode: 400, message: ["must not be negative"] };\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + throws });
-    for (const args of [["tests", "--json", "HEAD"], ["tests", "--json", "HEAD", "--", "--reporter=default"]]) {
+    for (const args of [["tests", "--json", "--commit", "HEAD"], ["tests", "--json", "--commit", "HEAD", "--", "--reporter=default"]]) {
       const { status, stdout } = await repo.run(args);
       expect((JSON.parse(stdout) as Json).tests).toMatchObject([{ name: "clamps", verdict: "proved", reason: expect.stringContaining("must not be negative") }]);
       expect(status).toBe(0);
@@ -709,7 +709,7 @@ describe.concurrent("maomao tests", () => {
     fs.rmSync(path.join(repo.dir, "node_modules"));
     // `maomao` would take a Vitest that is on the PATH.
     const dirs = (process.env.PATH ?? "").split(path.delimiter).filter((dir) => !fs.existsSync(path.join(dir, "vitest")));
-    for (const args of [["tests", "HEAD"], ["HEAD"]]) {
+    for (const args of [["tests", "--commit", "HEAD"], ["run", "--commit", "HEAD"]]) {
       const { status, stderr } = await repo.run(args, "src", { PATH: dirs.join(path.delimiter) });
       expect(stderr).toBe(
         `maomao: no node_modules/.bin/vitest in ${repo.dir}/src or above it; install the packages, or run maomao in the package that has the tests\n`,
@@ -724,7 +724,7 @@ describe.concurrent("maomao tests", () => {
     repo.write({ "dist/built.js": "export const built = 1;\n", ".env": "A=1\n" });
     const usesBuild = `import { readFileSync } from "node:fs";\nimport { built } from "../dist/built.js";\ntest("uses the build", () => {\n  expect([built, readFileSync(".env", "utf8"), add(-1, 0)]).toEqual([1, "A=1\\n", 0]);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + usesBuild });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "uses the build": "proved" });
     expect(repo.read("dist/built.js")).toBe("export const built = 1;\n");
     expect(repo.read(".env")).toBe("A=1\n");
@@ -736,9 +736,9 @@ describe.concurrent("maomao tests", () => {
     repo.write({ "out/deep/kept.txt": "kept", ".env": "A=1" });
     const writes = `import fs from "node:fs";\ntest("writes", () => {\n  for (const name of ["out/deep/kept.txt", "out/deep/new.txt", ".env"]) fs.writeFileSync(name, "written");\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + writes });
-    const added = await repo.run(["tests", "--json", "HEAD"]);
+    const added = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(added.stdout)).toEqual({ writes: "proved" });
-    const lines = await repo.run(["HEAD"]);
+    const lines = await repo.run(["run", "--commit", "HEAD"]);
     expect(lines.stdout).toContain("1 added line(s) tried: 1 needed");
     expect(fs.readdirSync(path.join(repo.dir, "out/deep"))).toEqual(["kept.txt"]);
     expect([repo.read("out/deep/kept.txt"), repo.read(".env")]).toEqual(["kept", "A=1"]);
@@ -749,7 +749,7 @@ describe.concurrent("maomao tests", () => {
     repo.write({ "out/kept.txt": "kept" });
     const once = `import fs from "node:fs";\ntest("runs once", () => {\n  expect(fs.readdirSync("out")).toEqual(["kept.txt"]);\n  fs.writeFileSync("out/new.txt", "");\n  expect(add(0, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + once });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "runs once": "unproved" });
   });
 
@@ -760,7 +760,7 @@ describe.concurrent("maomao tests", () => {
     fs.symlinkSync("gone.ts", path.join(repo.dir, "out/broken.ts"));
     const imports = `import { expect, test } from "vitest";\nimport { add } from "../out/add.ts";\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/out.test.ts": imports + PROVES });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
   });
 
@@ -769,7 +769,7 @@ describe.concurrent("maomao tests", () => {
     repo.write({ "out/a.txt": "a", ...Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`cache/${i}`, ""])) });
     const writes = `import fs from "node:fs";\ntest("writes", () => {\n  fs.writeFileSync("cache/0", "written");\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + writes });
-    const { stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ writes: "proved" });
     expect(stderr).toContain("linked to, not copied, so what a test writes there stays in the checkout: cache\n");
     expect(repo.read("cache/0")).toBe("written");
@@ -786,7 +786,7 @@ describe.concurrent("maomao tests", () => {
     fs.symlinkSync("../../../math", path.join(modules, "@x/math"));
     const imports = `import { expect, test } from "vitest";\nimport { add } from "@x/math";\n`;
     repo.commit({ "packages/math/add.ts": CLAMPED, "packages/app/add.test.ts": imports + PROVES });
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"], "packages/app");
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"], "packages/app");
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
     expect(status).toBe(0);
     expect(fs.readlinkSync(path.join(modules, "@x/math"))).toBe("../../../math");
@@ -804,10 +804,10 @@ describe.concurrent("maomao tests", () => {
     const script = `#!/bin/sh\nbasedir=$(dirname "$(echo "$0" | sed -e 's,\\\\,/,g')")\nexec node  "$basedir/../.pnpm/vitest@5/node_modules/vitest/vitest.mjs" "$@"\n`;
     fs.writeFileSync(path.join(modules, ".bin/vitest"), script, { mode: 0o755 });
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
-    const { stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(stderr).not.toContain("Cannot find module");
     expect(verdicts(stdout)).toEqual({ clamps: "proved" });
-    const lines = await repo.run(["src/add.ts:1", "--", "vitest", "run"]);
+    const lines = await repo.run(["run", "src/add.ts:1", "--", "vitest", "run"]);
     expect(lines.stdout).toContain("1 line(s) tried");
   });
 
@@ -827,7 +827,7 @@ describe.concurrent("maomao tests", () => {
     repo.commit({ "packages/tool/cli.js": 'console.log("new");\n', "packages/app/tool.test.ts": runsTool });
     for (const script of [fs.readFileSync(bin, "utf8"), older]) {
       fs.writeFileSync(bin, script);
-      const { stdout } = await repo.run(["tests", "--json", "HEAD"], "packages/app");
+      const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"], "packages/app");
       expect(verdicts(stdout), script).toEqual({ prints: "proved" });
     }
   });
@@ -838,7 +838,7 @@ describe.concurrent("maomao tests", () => {
     const usesGit = `import { execFileSync } from "node:child_process";\ntest("asks Git", () => {\n  const dir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], { encoding: "utf8" }).trim();\n  expect([dir === ${JSON.stringify(git)}, add(-1, 0)]).toEqual([false, 0]);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + usesGit });
     const env = { GIT_DIR: git, GIT_WORK_TREE: repo.dir, GIT_INDEX_FILE: path.join(git, "index") };
-    const { status, stdout } = await repo.run(["tests", "--json", "HEAD"], ".", env);
+    const { status, stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"], ".", env);
     expect(verdicts(stdout)).toEqual({ "asks Git": "proved" });
     expect(status).toBe(0);
     expect(repo.git("symbolic-ref", "HEAD")).toBe("refs/heads/main");
@@ -852,7 +852,7 @@ describe.concurrent("maomao tests", () => {
     repo.git("checkout", "-q", "-b", "fix");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });
 
-    const { status, stderr } = await repo.run(["tests", "--log", log, "HEAD"], "src");
+    const { status, stderr } = await repo.run(["tests", "--log", log, "--commit", "HEAD"], "src");
     expect(stderr).toContain("one that pins what the change keeps can stay as it is");
     expect(status).toBe(1);
     expect(records()).toEqual([
@@ -872,7 +872,7 @@ describe.concurrent("maomao tests", () => {
     ]);
 
     repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": `${IMPORTS}test("lost", () => {\n  expect(add(1, 1)).toBe(3);\n});\n` });
-    expect((await repo.run(["tests", "--log", log, "HEAD"])).status).toBe(2);
+    expect((await repo.run(["tests", "--log", log, "--commit", "HEAD"])).status).toBe(2);
     expect(records().map((record) => [record.exit, record.directory, record.tests.length])).toEqual([[1, "src", 2], [2, "", 1]]);
   });
 
@@ -882,7 +882,7 @@ describe.concurrent("maomao tests", () => {
     const slow = `import { writeFileSync } from "node:fs";\ntest("waits", async () => {\n  writeFileSync(${JSON.stringify(started)}, "");\n  await new Promise((r) => setTimeout(r, 40_000));\n}, 50_000);\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + slow });
     const log = path.join(repo.dir, ".git/log.jsonl");
-    const { child, result } = repo.start(["tests", "--log", log, "HEAD"]);
+    const { child, result } = repo.start(["tests", "--log", log, "--commit", "HEAD"]);
     while (!fs.existsSync(started)) {
       expect(child.exitCode).toBeNull();
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -893,7 +893,7 @@ describe.concurrent("maomao tests", () => {
 
     repo.commit({ "src/add.ts": base["src/add.ts"], "src/add.test.ts": IMPORTS + OLD_TEST });
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
-    const unwritable = await repo.run(["tests", "--log", path.join(repo.dir, "package.json/log"), "HEAD"]);
+    const unwritable = await repo.run(["tests", "--log", path.join(repo.dir, "package.json/log"), "--commit", "HEAD"]);
     expect(unwritable.stderr).toContain("could not write the log");
     expect(unwritable.status).toBe(0);
   });
@@ -914,7 +914,7 @@ describe.concurrent("maomao tests", () => {
         .map((name) => `${name} ${fs.lstatSync(path.join(repo.dir, "node_modules", name)).mtimeMs}`);
     const before = installed();
 
-    const { stdout, status } = await repo.run(["tests", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stdout).toContain("expected -1 to be");
     expect(status).toBe(0);
     expect(installed()).toEqual(before);

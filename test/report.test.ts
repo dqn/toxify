@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { describe, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { Repo } from "./repo.ts";
 
 const IMPORTS = `import { expect, test } from "vitest";\nimport { add } from "./add.ts";\n`;
@@ -47,7 +47,7 @@ describe.concurrent("maomao report", () => {
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS.replace("add(0, 0)", "add(-2, 1)") + vacuous("keeps zero") });
     expect((await repo.run(["tests", "--log", log])).status).toBe(1);
 
-    const { status, stdout, stderr } = await repo.run(["report", log]);
+    const { status, stdout, stderr } = await repo.run(["tests", "report", log]);
     expect(stdout.replace(/\d+\.\ds/g, "<time>")).toBe(`4 added test(s) judged
 
 Passed without the change, then changed to fail without it: 1
@@ -64,13 +64,13 @@ Still pass without the change: 1
     expect(status).toBe(0);
 
     repo.git("update-ref", "refs/remotes/origin/fix", "HEAD");
-    expect((await repo.run(["report", log])).stdout).toContain("  fix  src/add.test.ts  keeps zero  (pushed anyway)\n");
+    expect((await repo.run(["tests", "report", log])).stdout).toContain("  fix  src/add.test.ts  keeps zero  (pushed anyway)\n");
   });
 
   test("explains wrong arguments", async ({ expect }) => {
     using repo = new Repo({});
     repo.write({ "a.jsonl": "", "b.jsonl": "", "--odd.jsonl": "" });
-    const one = "report takes the file that --log wrote";
+    const one = "maomao tests report takes the file that --log wrote";
     for (const [args, message] of [
       [["--nope", "a.jsonl"], "Unknown option '--nope'."],
       [["--json", "a.jsonl"], "Unknown option '--json'."],
@@ -79,16 +79,16 @@ Still pass without the change: 1
       [["a.jsonl", "b.jsonl"], one],
       [["a.jsonl", "--", "b.jsonl"], one],
     ] as const) {
-      const { status, stdout, stderr } = await repo.start(["report", ...args]).result;
+      const { status, stdout, stderr } = await repo.start(["tests", "report", ...args]).result;
       expect(stderr, args.join(" ")).toMatch(/^maomao: .*\n\nusage: maomao /);
       expect(stderr).toContain(`maomao: ${message}`);
       expect([stdout, status]).toEqual(["", 2]);
     }
-    const missing = await repo.run(["report", "missing.jsonl"]);
+    const missing = await repo.run(["tests", "report", "missing.jsonl"]);
     expect(missing.stderr).toMatch(/^maomao: cannot read missing\.jsonl: .*\n$/);
     expect(missing.status).toBe(2);
 
-    expect(await repo.run(["report", "--", "--odd.jsonl"])).toEqual({ status: 0, stdout: NOTHING, stderr: "" });
+    expect(await repo.run(["tests", "report", "--", "--odd.jsonl"])).toEqual({ status: 0, stdout: NOTHING, stderr: "" });
   });
 
   test("leaves out the lines that --log did not write, and says which they are", async ({ expect }) => {
@@ -106,7 +106,7 @@ Still pass without the change: 1
     ];
     fs.writeFileSync(path.join(repo.dir, "log.jsonl"), Buffer.concat(lines.map((line) => Buffer.from(line))));
 
-    const { status, stdout, stderr } = await repo.run(["report", "log.jsonl"]);
+    const { status, stdout, stderr } = await repo.run(["tests", "report", "log.jsonl"]);
     expect(stderr).toMatch(
       /^maomao: left out, not a record that --log wrote: line\(s\) 2, 5, 7, 8 of log\.jsonl \(line 2: EOF while parsing a string at column \d+\)\n$/,
     );
@@ -127,16 +127,16 @@ Still pass without the change: 1
   test("takes a file for no log when none of its lines is a record, and an empty one for a log without runs", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS });
-    const result = await repo.run(["tests", "--json", "HEAD"]);
+    const result = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(JSON.parse(result.stdout)).toMatchObject({ tests: [] });
     repo.write({ "result.json": result.stdout, "empty.jsonl": "", "blank.jsonl": "\n\n" });
 
-    const { status, stdout, stderr } = await repo.run(["report", "result.json"]);
+    const { status, stdout, stderr } = await repo.run(["tests", "report", "result.json"]);
     expect(stderr).toBe("maomao: result.json is not a log that --log wrote: line 1: EOF while parsing an object at column 1\n");
     expect([stdout, status]).toEqual(["", 2]);
 
     for (const file of ["empty.jsonl", "blank.jsonl"]) {
-      expect(await repo.run(["report", file]), file).toEqual({ status: 0, stdout: NOTHING, stderr: "" });
+      expect(await repo.run(["tests", "report", file]), file).toEqual({ status: 0, stdout: NOTHING, stderr: "" });
     }
   });
 });
@@ -146,18 +146,42 @@ test("each command prints its help for --help and -h", async ({ expect }) => {
   const help = async (...args: string[]) => {
     const { status, stdout, stderr } = await repo.run(args);
     expect([args, status, stderr]).toEqual([args, 0, ""]);
+    expect(await repo.run([...args.slice(0, -1), "-h"])).toEqual({ status, stdout, stderr });
     return stdout;
   };
-  const added = await help("tests", "--help");
-  expect(added).toMatch(/^usage: maomao tests \[options\] .*\n {7}maomao report <log> /);
-  expect(added).toContain("\nexit status:\n");
-  expect(await help("tests", "-h")).toBe(added);
+  const tests = await help("tests", "--help");
+  expect(tests).toMatch(/^usage: maomao tests \[options\] .*\n {7}maomao tests report <log> /);
+  expect(tests).toContain("\nexit status:\n");
+  expect(await help("tests", "report", "--help")).toBe(tests);
 
-  const lines = await help("--help");
-  expect(lines).toMatch(/^usage: maomao \[options\] .*\n {7}maomao \[options\] <file>.*\n {7}maomao tests \[options\] .*\n {7}maomao report <log> /);
-  expect(lines).toContain("\nexit status:\n");
-  expect(await help("-h")).toBe(lines);
+  const run = await help("run", "--help");
+  expect(run).toMatch(/^usage: maomao run \[options\] \[<path>\[:<lines>\]\.\.\.\] \[-- <command>\]\n/);
+  expect(run).toContain("\nexit status:\n");
+  const list = await help("list", "--help");
+  expect(list).toMatch(/^usage: maomao list \[options\] /);
+  expect(list).not.toContain("--budget");
 
-  expect(await help("report", "--help")).toBe(added);
-  expect(await help("report", "-h")).toBe(added);
+  const all = await help("--help");
+  expect(all).toMatch(/^usage: maomao <command> /);
+  for (const command of ["run", "list", "tests", "tests report"]) expect(all).toContain(`\n  ${command} `);
+});
+
+test("prints its version", async ({ expect }) => {
+  using repo = new Repo({});
+  const version = /^version = "(.+)"$/m.exec(fs.readFileSync(path.resolve(import.meta.dirname, "../Cargo.toml"), "utf8"))![1];
+  for (const option of ["--version", "-v"]) expect(await repo.run([option])).toEqual({ status: 0, stdout: `${version}\n`, stderr: "" });
+});
+
+test.each([
+  ["nothing", [], "maomao: expected a command\n"],
+  ["a path", ["src/a.ts:3"], "maomao: there is no command src/a.ts:3; to try lines, run maomao run src/a.ts:3\n"],
+  ["a commit", ["HEAD"], "maomao: there is no command HEAD; to try lines, run maomao run HEAD\n"],
+  ["an option of a command", ["--since", "main"], "maomao: Unknown option '--since'; it can be one of a command, as in maomao run --since\n"],
+  ["what was a command", ["report", "log"], "maomao: there is no command report; it is maomao tests report\n"],
+])("explains itself when it gets %s in place of a command", async (_, args, message) => {
+  using repo = new Repo({});
+  const { status, stdout, stderr } = await repo.run(args);
+  expect(stderr).toContain(message);
+  expect(stderr).toContain("usage: maomao <command> ");
+  expect([status, stdout]).toEqual([2, ""]);
 });

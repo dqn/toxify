@@ -59,6 +59,16 @@ struct SweepRequest {
     copies: usize,
     /// Whether tests that wait for other processes run at the same time, here or in another copy.
     waits: bool,
+    /// Whether each worker loads the test files again and again.
+    reloads: bool,
+    /// Where the workers note what they take.
+    claims: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ReadsRequest<'a> {
+    reads: PathBuf,
+    texts: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -243,6 +253,8 @@ impl KeptVitest {
             spread: spread.map_or_else(Vec::new, |spread| self.absolute(&spread.names)),
             copies: spread.map_or(0, Spread::most),
             waits: spread.is_some() || plan.is_shared,
+            reloads: plan.reloads.get(),
+            claims: plan.claims.clone(),
         };
         Ok(match self.process.ask::<SweepReply>(&request, limits)? {
             Answer::Reply(SweepReply { tests, repeats }) => {
@@ -263,6 +275,15 @@ impl KeptVitest {
                 Some(files.into_iter().map(|file| Some(name_in(&self.root, &file?)).filter(|name| !name.starts_with(".."))).collect())
             }
             _ => None,
+        })
+    }
+
+    /// Whether Vite can read each text as that of the file, which it may not where the parser here does.
+    pub fn reads(&self, file: &str, texts: &[String]) -> Result<Vec<bool>> {
+        let request = ReadsRequest { reads: self.root.join(file), texts };
+        Ok(match self.process.ask::<Vec<bool>>(&request, Limits::default())? {
+            Answer::Reply(reads) => reads,
+            _ => vec![true; texts.len()],
         })
     }
 

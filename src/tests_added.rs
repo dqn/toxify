@@ -5,32 +5,32 @@ use std::thread;
 use std::time::{Instant, SystemTime};
 
 use crate::args::{Spec, flag, parse, value};
-use crate::change::{Change, committed, read_change};
+use crate::change::{Change, Chosen, committed, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
 use crate::comparison::{Comparison, Kept, left_out};
 use crate::copy::{Copy, Listing};
 use crate::describe_tests::{describe, json, notices};
-use crate::errors::{Error, Result, log, print};
+use crate::errors::{Error, Result, log, only_print, print};
 use crate::files::is_e2e;
 use crate::log::{LogRecord, append_log, iso, logged_tests};
 use crate::paths::{directory_in, text as path_text};
 use crate::verdict::{Judged, Verdict};
 use crate::vitest::require_vitest;
 
-pub const HELP: &str = r#"usage: maomao tests [options] [<commit> | <base>..<head>] [-- <vitest args>]
-       maomao report <log>   (sums up what --log wrote)
+pub const HELP: &str = r#"usage: maomao tests [options] [-- <vitest args>]
+       maomao tests report <log>   (sums up what --log wrote)
 
 Runs the tests a change adds or edits with the change and with its source files reverted, and lists
-the ones that pass both times. Without a commit or a range, the change is what HEAD adds since its
-merge base with the default branch. Run it in the package that has the tests. It works on a
+the ones that pass both times. The change is what HEAD adds since its merge base with the default
+branch, unless an option says otherwise. Run it in the package that has the tests. It works on a
 temporary copy of the commit, so it neither edits the checkout nor sees uncommitted changes.
 
 options:
-  --source <pathspec>  also revert the changed files it matches; it counts from the root of the
-                       repository (repeatable)
-  --keep <pathspec>    do not revert the changed files it matches; it counts from the root of the
-                       repository (repeatable)
+  --since <commit>     take the merge base with this commit, not with the default branch
+  --commit <commit>    judge what this commit adds, or a range as <base>..<head>
+  --source <pathspec>  also revert the changed files it matches (repeatable)
+  --exclude <pathspec> do not revert the changed files it matches (repeatable)
   --e2e                also run the added tests in e2e directories, which may act on real services
   --json               print the result as JSON
   --github             also print a notice for GitHub Actions to show at each test that passes
@@ -44,7 +44,17 @@ exit status:
   1  an added test passes without the change
   2  cannot tell: wrong usage, or an added test that fails with the change"#;
 
-const SPECS: &[Spec] = &[value("source"), value("keep"), flag("e2e"), flag("json"), flag("github"), value("log"), flag("help")];
+const SPECS: &[Spec] = &[
+    value("since"),
+    value("commit"),
+    value("source"),
+    value("exclude"),
+    flag("e2e"),
+    flag("json"),
+    flag("github"),
+    value("log"),
+    flag("help"),
+];
 
 /// Where to note the run, and what is known of it.
 type Logged = Option<(PathBuf, LogRecord)>;
@@ -67,11 +77,13 @@ pub fn judge_and_log(given: &[String], status_of: impl Fn(&Result<i32>) -> i32) 
 fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<i32> {
     let args = parse(SPECS, given)?;
     if args.has("help") {
-        print(&format!("{HELP}\n"));
-        return Ok(0);
+        return only_print(HELP);
     }
-    if args.positionals.len() > 1 {
-        return Err(Error::exit(format!("expected one commit or range, got {}", args.positionals.join(" "))));
+    if let Some(name) = args.positionals.first() {
+        return Err(Error::exit(format!("maomao tests takes no path, got {name}; a commit goes after --commit")));
+    }
+    if args.has("since") && args.has("commit") {
+        return Err(Error::exit("--since goes without --commit"));
     }
     if args.has("github") && args.has("json") {
         return Err(Error::exit("--github goes without --json"));
@@ -79,8 +91,10 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
 
     let here = Checkout::current()?;
     let listing = Listing::start(&here.git, true);
-    let range = committed(&here.git, args.positionals.first().map(String::as_str))?;
-    let change = read_change(&here.git, &range.base.base, &range.head, &args.all("source"), &args.all("keep"))?;
+    let named = args.get("commit").map(str::to_owned).or_else(|| args.get("since").map(|since| format!("{since}...HEAD")));
+    let range = committed(&here.git, named.as_deref())?;
+    let chosen = Chosen { directory: &here.directory(), source: &args.all("source"), exclude: &args.all("exclude") };
+    let change = read_change(&here.git, &range.base.base, &range.head, &chosen)?;
     let label = range.base.label.as_str();
     if let Some(file) = args.get("log") {
         *logged = Some((here.cwd.join(file), started_record(&here, &range.head, at)?));

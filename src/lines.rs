@@ -6,20 +6,21 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use serde::Serialize;
 
-use crate::asked::{Asked, HELP, Target};
+use crate::asked::{Asked, HELP, LIST_HELP, Target};
 use crate::attempts::{Attempts, Options, Scope, runs_vitest};
 use crate::batch::batch_of;
-use crate::change::{Base, Range, added_lines, committed, in_checkout, moved_lines, read_change};
+use crate::change::{Base, Chosen as ChosenFiles, Range, added_lines, committed, in_checkout, moved_lines, read_change, sources};
 use crate::checkout::Checkout;
 use crate::child::Runner;
 use crate::copy::{Copy, Listing};
-use crate::describe::{Called, describe, list, notices, untried};
-use crate::errors::{Error, Result, log, print};
-use crate::files::is_e2e;
+use crate::describe::{Called, describe, list, notices, ranges, untried};
+use crate::errors::{Error, Result, log, only_print, print};
+use crate::files::{is_declaration, is_e2e};
 use crate::functions::lines_around;
 use crate::paths::{is_outside, relative, text as path_text};
 use crate::syntax::{Lines, is_parsed, parses};
 use crate::trials::{Trial, Tried, Verdict, Wanted, chosen, each_of, replacements_in, trials_in};
+use crate::type_lines::type_lines;
 use crate::vitest::require_vitest_by_name;
 
 /// The lines to try by file, and the tests to run when no command is given.
@@ -34,20 +35,14 @@ struct Found {
 }
 
 /// Try the lines, or the changes to them, that the arguments ask for.
-pub fn judge_lines(given: &[String]) -> Result<i32> {
-    let Some(asked) = Asked::read(given)? else {
-        print(&format!("{HELP}\n"));
-        return Ok(0);
-    };
+pub fn run(given: &[String]) -> Result<i32> {
+    let Some(asked) = Asked::read(given, true)? else { return only_print(HELP) };
     let here = Checkout::current()?;
-    if asked.args.has("list") {
-        return print_list(&asked, &here);
-    }
     // Without a command, it calls `vitest`.
     if asked.given.is_empty() {
         require_vitest_by_name(&here.git.root, &here.cwd)?;
     }
-    let listing = Listing::start(&here.git, asked.commits.is_some());
+    let listing = Listing::start(&here.git, asked.args.has("commit"));
     let commits = commits_of(&asked, &here)?;
 
     let runner = Arc::new(Runner::new()?);
@@ -68,11 +63,15 @@ pub fn judge_lines(given: &[String]) -> Result<i32> {
 }
 
 /// Print what there is to try, which takes no run and only the files that it is in.
-fn print_list(asked: &Asked, here: &Checkout) -> Result<i32> {
-    let commits = commits_of(asked, here)?;
+pub fn print_list(given: &[String]) -> Result<i32> {
+    let Some(asked) = Asked::read(given, false)? else { return only_print(LIST_HELP) };
+    let here = Checkout::current()?;
+    let commits = commits_of(&asked, &here)?;
     let runner = Runner::new()?;
     let copy = Copy::to_read(&here.git, commits.as_ref().map(|range| range.head.as_str()))?;
-    let chosen = choose(asked, &copy, here, commits.map(|range| range.base));
+    // Pathspecs count from there.
+    fs::create_dir_all(copy.dir.join(here.directory()))?;
+    let chosen = choose(&asked, &copy, &here, commits.map(|range| range.base));
     copy.remove();
     let Chosen { found, trials, .. } = runner.unless_stopped(chosen)?;
     let listed: Vec<_> = trials.into_iter().filter(|trial| trial.runs() > 0).collect();
@@ -81,21 +80,15 @@ fn print_list(asked: &Asked, here: &Checkout) -> Result<i32> {
     Ok(0)
 }
 
-/// The commits that the arguments name, if they name any. A word that is no commit but starts with the
-/// name of a file was meant to be lines of it.
+/// The commits that the arguments name, if they name any, so that its files are tried.
 fn commits_of(asked: &Asked, here: &Checkout) -> Result<Option<Range>> {
-    let Some(spec) = asked.commits.as_deref() else { return Ok(None) };
-    let file = spec.rsplit_once(':').map_or(spec, |(file, _)| file);
-    let is_commit = || here.git.attempt(&["rev-parse", "--verify", "-q", &format!("{spec}^{{commit}}")]).is_some();
-    let is_lines = || [&here.cwd, &here.git.root].iter().any(|from| from.join(file).is_file()) && !is_commit();
-    let expected = || Error::exit(format!("expected <file>:<lines>, such as {file}:3 or {file}:3,10-20, got {spec}"));
-    committed(&here.git, Some(spec)).map(Some).map_err(|error| if is_lines() { expected() } else { error })
+    asked.args.get("commit").map(|spec| committed(&here.git, Some(spec))).transpose()
 }
 
 /// What the arguments choose to try.
 struct Chosen {
     found: Found,
-    /// The ones that take a run, in all batches.
+    /// The ones that take a run, in all shards.
     to_try: Vec<Arc<Trial>>,
     trials: Vec<Arc<Trial>>,
 }
@@ -107,9 +100,9 @@ fn choose(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<Base>) 
     let found = lines_to_try(asked, copy, here, committed)?;
     let all = trials_for(asked, copy, here, &found)?;
     let to_try: Vec<Arc<Trial>> = all.iter().filter(|trial| trial.runs() > 0).cloned().collect();
-    let trials = if args.has("batch") { batch_of(&to_try, |trial| trial.runs(), asked.batch) } else { all };
+    let trials = if args.has("shard") { batch_of(&to_try, |trial| trial.runs(), asked.batch) } else { all };
     if !to_try.is_empty() && trials.is_empty() {
-        return Err(Error::exit(format!("batch {} holds no line of {}", args.get("batch").unwrap_or_default(), found.label)));
+        return Err(Error::exit(format!("shard {} holds no line of {}", args.get("shard").unwrap_or_default(), found.label)));
     }
     Ok(Chosen { found, to_try, trials })
 }
@@ -130,14 +123,14 @@ fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<
     report(asked, &found.label, &trials)
 }
 
-/// The lines that the arguments name, or that the change adds.
+/// The lines that the change adds, or those in what the arguments name.
 fn lines_to_try(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<Base>) -> Result<Found> {
+    let places = asked.targets.iter().map(|target| Place::of(target, copy, here)).collect::<Result<Vec<_>>>()?;
     let is_committed = committed.is_some();
-    let found = if asked.targets.is_empty() {
-        let base = committed.map_or_else(|| in_checkout(&here.git, asked.args.get("since")), Ok)?;
-        changed_lines(asked, copy, here, base)?
-    } else {
-        given_lines(copy, here, &asked.targets)?
+    let found = match (committed, asked.args.get("since")) {
+        (Some(base), _) => changed_lines(asked, copy, here, base, &places)?,
+        (None, Some(since)) => changed_lines(asked, copy, here, in_checkout(&here.git, since)?, &places)?,
+        (None, None) => lines_in(asked, copy, here, places)?,
     };
     if is_committed {
         here.log_uncommitted(found.files.keys().chain(&found.tests))?;
@@ -148,7 +141,7 @@ fn lines_to_try(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<B
 /// The trials on the lines, or the ones among them that the arguments choose.
 fn trials_for(asked: &Asked, copy: &Copy, here: &Checkout, found: &Found) -> Result<Vec<Arc<Trial>>> {
     let Asked { args, replacements, .. } = asked;
-    let skip = given_lines(copy, here, &asked.skip)?.files;
+    let excluded = excluded_lines(asked, copy, here)?;
     let mut trials = Vec::new();
     for (file, wanted) in &found.files {
         let bytes = copy.bytes(file)?;
@@ -160,9 +153,9 @@ fn trials_for(asked: &Asked, copy: &Copy, here: &Checkout, found: &Found) -> Res
             continue;
         };
         let none = Lines::new();
-        let skip = skip.get(file).unwrap_or(&none);
-        let around = if args.has("around") { &(&lines_around(file, &text, wanted) - wanted) - skip } else { Lines::new() };
-        let lines = wanted - skip;
+        let excluded = excluded.get(file).unwrap_or(&none);
+        let around = if args.has("around") { &(&lines_around(file, &text, wanted) - wanted) - excluded } else { Lines::new() };
+        let lines = wanted - excluded;
         let with_variants = replacements.is_empty() && !args.has("whole-lines");
         if with_variants && parses(file, &text) == Some(false) {
             log(format!("changes inside a line are not tried, the file does not parse: {file}"));
@@ -186,7 +179,7 @@ fn trials_for(asked: &Asked, copy: &Copy, here: &Checkout, found: &Found) -> Res
 
 /// Print what came of the trials, and give the exit status.
 fn report(asked: &Asked, label: &str, trials: &[Arc<Trial>]) -> Result<i32> {
-    let Asked { args, replacements, targets, .. } = asked;
+    let Asked { args, replacements, .. } = asked;
     let is_tried = |one: &Tried| one.outcome.verdict != Verdict::Skipped;
     let lines: Vec<Tried> = trials
         .iter()
@@ -196,15 +189,17 @@ fn report(asked: &Asked, label: &str, trials: &[Arc<Trial>]) -> Result<i32> {
         if !replacements.is_empty() {
             return Err(Error::exit(format!("nothing to change in {label}")));
         }
-        if !targets.is_empty() {
+        if !asked.is_of_change() {
+            let types = if asked.has_whole() { " only a type," } else { "" };
             return Err(Error::exit(format!(
-                "no line to try in {label}: each is blank, a comment, or one the code does not parse or build without"
+                "no line to try in {label}: each is blank, a comment,{types} or one the code does not parse or build without"
             )));
         }
     }
     let called = Called {
-        whole: if targets.is_empty() && !args.has("around") { "added line(s) tried" } else { "line(s) tried" },
+        whole: if asked.is_of_change() && !args.has("around") { "added line(s) tried" } else { "line(s) tried" },
         changed: if replacements.is_empty() { "change(s) inside a line" } else { "change(s) tried" },
+        by_file: !asked.is_of_change() && asked.has_whole(),
     };
     let shown = if args.has("json") { json(label, &lines) } else { describe(&lines, args.has("only"), &called) };
     print(&if shown.is_empty() { format!("{label} adds no line to try here\n") } else { shown });
@@ -235,47 +230,176 @@ fn still_there(trials: &[Arc<Trial>], ids: &HashSet<String>, file: &str, label: 
     Ok(found)
 }
 
-/// The lines the change up to the copy's commit adds to source files in the current directory.
-fn changed_lines(asked: &Asked, copy: &Copy, here: &Checkout, Base { label, base }: Base) -> Result<Found> {
-    let change = read_change(&copy.git, &base, &copy.commit, &asked.args.all("source"), &asked.args.all("keep"))?;
-    let (sources, outside): (Vec<String>, Vec<String>) = change.reverted.into_iter().partition(|name| here.is_here(name));
+/// Part of the copy, by what it is relative to the root.
+enum Place {
+    /// It is empty for the root.
+    Directory(String),
+    File(String),
+    Lines(String, Lines),
+}
+
+impl Place {
+    fn of(Target { path, ranges }: &Target, copy: &Copy, here: &Checkout) -> Result<Self> {
+        let ignored = || Error::exit(format!("cannot try {path}: Git ignores it, or it is not a regular file of this repository"));
+        if let Some(name) = file_named(copy, here, path)? {
+            let Some(ranges) = ranges else { return Ok(Self::File(name)) };
+            let lines = lines_within(&name, &copy.read(&name)?, ranges)?;
+            return Ok(Self::Lines(name, lines));
+        }
+        if ranges.is_some() {
+            return Err(ignored());
+        }
+        for from in [&here.cwd, &here.git.root] {
+            let within = relative(&here.git.root, &resolved(&from.join(path)));
+            let name = path_text(&within);
+            if !is_outside(&within) && (name.is_empty() || !copy.files_in(&name)?.is_empty()) {
+                return Ok(Self::Directory(name));
+            }
+        }
+        let is_there = |file: &str| [&here.cwd, &here.git.root].iter().any(|from| from.join(file).exists());
+        if is_there(path) {
+            return Err(ignored());
+        }
+        if let Some((file, _)) = path.rsplit_once(':').filter(|(file, _)| is_there(file)) {
+            return Err(Error::exit(format!("expected <path>:<lines>, such as {file}:3 or {file}:3,10-20, got {path}")));
+        }
+        let is_commit = here.git.attempt(&["rev-parse", "--verify", "-q", &format!("{path}^{{commit}}")]).is_some();
+        let hint = if is_commit { "; a commit goes after --commit, or after --since for what changed since then" } else { "" };
+        Err(Error::exit(format!("there is no {path} here{hint}")))
+    }
+
+    /// The lines that it has of a file.
+    fn lines_of(&self, file: &str, lines: &Lines) -> Lines {
+        match self {
+            Self::Directory(name) if name.is_empty() || file.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/')) => {
+                lines.clone()
+            }
+            Self::File(name) if name == file => lines.clone(),
+            Self::Lines(name, own) if name == file => lines & own,
+            _ => Lines::new(),
+        }
+    }
+
+    /// How a label names it.
+    fn name(&self) -> String {
+        match self {
+            Self::Directory(name) if name.is_empty() => ".".to_owned(),
+            Self::Directory(name) | Self::File(name) => name.clone(),
+            Self::Lines(name, lines) => format!("{name}:{}", ranges(lines.iter().copied().collect())),
+        }
+    }
+}
+
+/// The lines the change up to the copy's commit adds to source files in the current directory, and in
+/// the places if there are any.
+fn changed_lines(asked: &Asked, copy: &Copy, here: &Checkout, Base { label, base }: Base, places: &[Place]) -> Result<Found> {
+    // A file that is named is one to try, whatever it looks like.
+    let named = places.iter().filter_map(|place| match place {
+        Place::File(name) | Place::Lines(name, _) => Some(format!(":(top,literal){name}")),
+        Place::Directory(_) => None,
+    });
+    let source: Vec<String> = asked.args.all("source").into_iter().chain(named).collect();
+    let chosen = ChosenFiles { directory: &here.directory(), source: &source, exclude: &asked.excluded_files() };
+    let change = read_change(&copy.git, &base, &copy.commit, &chosen)?;
+    let is_in = |name: &String| here.is_here(name) || !places.is_empty();
+    let (sources, outside): (Vec<String>, Vec<String>) = change.reverted.into_iter().partition(is_in);
     if !outside.is_empty() {
         log(format!("not tried, outside the current directory: {}", outside.join(", ")));
     }
-    let helpers: Vec<String> = change.helpers.into_iter().filter(|name| here.is_here(name)).collect();
+    let all = Lines::from([1]);
+    let is_asked = |name: &String| is_in(name) && (places.is_empty() || places.iter().any(|place| !place.lines_of(name, &all).is_empty()));
+    let helpers: Vec<String> = change.helpers.into_iter().filter(is_asked).collect();
     if !helpers.is_empty() {
         log(format!("not tried, taken for test helpers: {}; --source <pathspec> tries them", helpers.join(", ")));
     }
     let (e2e, tests): (Vec<String>, Vec<String>) =
         change.added_lines.into_keys().filter(|name| here.is_here(name)).partition(|name| is_e2e(name));
     let others = change.kept.into_iter().filter(|name| here.is_here(name) && is_parsed(name)).chain(e2e).collect();
-    let files = copy.files_among(&sources)?.into_iter().map(|name| Ok((name.clone(), added_lines(&copy.git, &base, &copy.commit, &name)?)));
-    Ok(Found { label, files: files.collect::<Result<_>>()?, tests, others, moved: moved_lines(&copy.git, &base, &copy.commit)? })
+    let mut files = IndexMap::new();
+    for name in copy.files_among(&sources)? {
+        let added = added_lines(&copy.git, &base, &copy.commit, &name)?;
+        let lines = if places.is_empty() { added } else { places.iter().flat_map(|place| place.lines_of(&name, &added)).collect() };
+        if places.is_empty() || !lines.is_empty() {
+            files.insert(name, lines);
+        }
+    }
+    Ok(Found { label, files, tests, others, moved: moved_lines(&copy.git, &base, &copy.commit)? })
 }
 
-/// The lines that the targets name, in files of the copy.
-fn given_lines(copy: &Copy, here: &Checkout, targets: &[Target]) -> Result<Found> {
-    let mut found = Found::default();
-    let mut labels = Vec::new();
-    for Target { file, ranges } in targets {
-        let Some(name) = file_named(copy, here, file)? else {
-            return Err(Error::exit(format!("cannot try {file}: Git ignores it, or it is not a regular file of this repository")));
-        };
-        let text = copy.read(&name)?;
-        let count = text.strip_suffix('\n').unwrap_or(&text).split('\n').count();
-        let lines = found.files.entry(name.clone()).or_default();
-        for range in ranges.split(',') {
-            let number = |text: &str| text.parse().unwrap_or(usize::MAX);
-            let (start, end) =
-                range.split_once('-').map_or_else(|| (number(range), number(range)), |(start, end)| (number(start), number(end)));
-            if start < 1 || end < start || end > count {
-                return Err(Error::exit(format!("{name} has {count} line(s), not {range}")));
+/// The lines in the places, or else in the current directory: of its source files, which a parser has to
+/// read when no command is given, and apart from types, unless they are lines that are named.
+fn lines_in(asked: &Asked, copy: &Copy, here: &Checkout, places: Vec<Place>) -> Result<Found> {
+    let places = if places.is_empty() { vec![Place::Directory(path_text(&here.directory()))] } else { places };
+    let label = places.iter().map(Place::name).collect::<Vec<_>>().join(" ");
+    let chosen = ChosenFiles { directory: &here.directory(), source: &asked.args.all("source"), exclude: &asked.excluded_files() };
+    let mut whole = Vec::new();
+    let mut files: IndexMap<String, Lines> = IndexMap::new();
+    for place in places {
+        let found = match place {
+            Place::Lines(name, lines) => {
+                files.entry(name).or_default().extend(lines);
+                continue;
             }
-            lines.extend(start..=end);
+            Place::File(name) => vec![name],
+            Place::Directory(name) => {
+                let is_wanted = |name: &String| !asked.given.is_empty() || (is_parsed(name) && !is_declaration(name));
+                sources(&copy.git, &copy.commit, copy.files_in(&name)?.into_iter().filter(is_wanted).collect(), &chosen)?
+            }
+        };
+        for name in &found {
+            files.entry(name.clone()).or_default();
         }
-        labels.push(format!("{name}:{ranges}"));
+        whole.extend(found);
     }
-    Ok(Found { label: labels.join(" "), ..found })
+    if files.is_empty() {
+        let what = if asked.given.is_empty() { "JavaScript or TypeScript source file" } else { "source file" };
+        return Err(Error::exit(format!("there is no {what} to try in {label}")));
+    }
+    let mut types = Vec::new();
+    for name in copy.files_among(&whole)? {
+        let text = copy.read(&name)?;
+        let of_types = type_lines(&name, &text);
+        let others = (1..=lines_of(&text)).filter(|line| !of_types.contains(line));
+        files.entry(name).or_default().extend(others);
+        types.extend(Some(of_types.len()).filter(|count| *count > 0));
+    }
+    if !types.is_empty() {
+        let (count, of) = (types.iter().sum::<usize>(), types.len());
+        log(format!("not tried, as they hold only types: {count} line(s) of {of} file(s); --since tries those of a change"));
+    }
+    Ok(Found { label, files, ..Found::default() })
+}
+
+/// How many lines a text has.
+fn lines_of(text: &str) -> usize {
+    text.strip_suffix('\n').unwrap_or(text).split('\n').count()
+}
+
+/// The lines that ranges name in the text of a file.
+fn lines_within(name: &str, text: &str, ranges: &str) -> Result<Lines> {
+    let count = lines_of(text);
+    let mut lines = Lines::new();
+    for range in ranges.split(',') {
+        let number = |text: &str| text.parse().unwrap_or(usize::MAX);
+        let (start, end) =
+            range.split_once('-').map_or_else(|| (number(range), number(range)), |(start, end)| (number(start), number(end)));
+        if start < 1 || end < start || end > count {
+            return Err(Error::exit(format!("{name} has {count} line(s), not {range}")));
+        }
+        lines.extend(start..=end);
+    }
+    Ok(lines)
+}
+
+/// The lines to leave out, by file.
+fn excluded_lines(asked: &Asked, copy: &Copy, here: &Checkout) -> Result<HashMap<String, Lines>> {
+    let mut found: HashMap<String, Lines> = HashMap::new();
+    for target in asked.exclude.iter().filter(|target| target.ranges.is_some()) {
+        if let Place::Lines(name, lines) = Place::of(target, copy, here)? {
+            found.entry(name).or_default().extend(lines);
+        }
+    }
+    Ok(found)
 }
 
 /// The regular file of the copy that a name is of. It counts from the current directory, or else from

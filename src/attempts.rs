@@ -504,7 +504,7 @@ impl Attempts {
         let runs: usize = trials.iter().map(|trial| trial.runs()).sum();
         let advice = match split(scope.to_try, |trial| trial.runs(), scope.batch, fitting(budget, spent, about, runs)) {
             Some(batches) => {
-                let named: Vec<String> = batches.iter().map(|name| format!("--batch {name}")).collect();
+                let named: Vec<String> = batches.iter().map(|name| format!("--shard {name}")).collect();
                 format!("run these one after another: {}", named.join(", "))
             }
             None => "name a command that runs only the tests for these lines, or raise it".to_owned(),
@@ -572,6 +572,13 @@ impl Attempts {
             found = by_others.into_iter().map(|(trial, noticed)| (trial, together(found.get(&trial), noticed))).collect();
         }
         let is_all = has_near && using.far.is_empty();
+        // Without a part of a file that nothing loads, the tests do as they did with it.
+        let is_loaded =
+            |trial: &Arc<Trial>| !matches!(found.get(&address(trial)), Some(Noticed::Alone(_) | Noticed::Not { is_reached: false }));
+        let loaded: HashSet<&String> = each.iter().filter(|trial| is_loaded(trial)).map(|trial| &trial.line.file).collect();
+        let unloaded = each.iter().filter(|trial| using.unused.contains(&trial.line.file) && !loaded.contains(&trial.line.file));
+        let unloaded: Vec<usize> = unloaded.map(address).collect();
+        found.extend(unloaded.into_iter().map(|trial| (trial, Noticed::Not { is_reached: false })));
         self.log_failing(&swept);
         if let Some(over) = self.with_found(&command, trials, &mut found, &swept, is_all)? {
             return Err(self.too_long(trials, scope, over));
@@ -649,13 +656,13 @@ impl Attempts {
     /// The test files other than `tests` that use the code of any of the trials, all of which are near when
     /// `every` is set. None when that cannot be told.
     fn using(&self, tests: &[String], trials: Trials, every: bool) -> Result<Option<Using>> {
-        let Some(using) = self.first()?.using(&self.vitest(None), trials)? else { return Ok(None) };
+        let Some((using, unused)) = self.first()?.using(&self.vitest(None), trials)? else { return Ok(None) };
         let others: Vec<(String, usize)> = using.into_iter().filter(|(name, _)| !tests.contains(name) && !is_e2e(name)).collect();
         // Without others, the nearest ones have to do.
         let nearest = others.iter().map(|(_, away)| *away).min().filter(|_| tests.is_empty()).unwrap_or(0);
         let (near, far): (Vec<_>, Vec<_>) = others.into_iter().partition(|(_, away)| every || *away <= nearest.max(NEAR));
         let names = |some: Vec<(String, usize)>| some.into_iter().map(|(name, _)| name).collect();
-        Ok(Some(Using { near: names(near), far: names(far) }))
+        Ok(Some(Using { near: names(near), far: names(far), unused }))
     }
 
     /// Try what is open after `tests` with every other test that imports the file and runs the line.
@@ -836,6 +843,8 @@ struct Using {
     near: Vec<String>,
     /// Those that use it only through several modules.
     far: Vec<String>,
+    /// The files of the trials that no test uses.
+    unused: HashSet<String>,
 }
 
 /// What is to be tried with other tests than `tests`, which said this.

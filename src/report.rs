@@ -5,7 +5,7 @@ use std::fs;
 use indexmap::IndexMap;
 
 use crate::args::{Spec, flag, parse};
-use crate::errors::{Error, Result, log, print};
+use crate::errors::{Error, Result, log, only_print, print};
 use crate::git::Git;
 use crate::log::{LogRecord, LoggedTest};
 use crate::tests_added::HELP;
@@ -139,11 +139,10 @@ fn records_in(file: &str) -> Result<Vec<LogRecord>> {
 pub fn print_report(given: &[String]) -> Result<i32> {
     let args = parse(SPECS, given)?;
     if args.has("help") {
-        print(&format!("{HELP}\n"));
-        return Ok(0);
+        return only_print(HELP);
     }
     let files: Vec<_> = args.positionals.iter().chain(args.rest.iter().flatten()).collect();
-    let [file] = files[..] else { return Err(Error::Usage("report takes the file that --log wrote".to_owned())) };
+    let [file] = files[..] else { return Err(Error::Usage("maomao tests report takes the file that --log wrote".to_owned())) };
     let records = records_in(file)?;
     let known = RefCell::new(HashMap::new());
     let is_pushed = |repository: &str, head: &str| {

@@ -36,6 +36,7 @@ pattern! {
     FIXTURES = r"(^|/)(_*(tests?[-_])?fixtures?_*|testdata)/";
     // What tools keep for themselves, and what is for people.
     ASIDE = r"(^|/)(\.(agents?|claude|codex|cursor|idea|vscode|turbo|cache)|coverage)/|(^|/)\.(DS_Store|eslintcache)$|\.(tsbuildinfo|log)$";
+    DECLARATION = r"\.d(\.[^/.]+)?\.[cm]?ts$";
     MOCKS = r"^(?:.*/)?_*mocks?_*/";
     E2E = r"(^|/)e2e/";
 }
@@ -43,6 +44,11 @@ pattern! {
 /// The innermost directory of mocks that holds the file, up to its slash.
 pub fn mocks_dir(name: &str) -> Option<&str> {
     MOCKS.find(name).map(|found| found.as_str())
+}
+
+/// Whether a file only declares types for other code.
+pub fn is_declaration(name: &str) -> bool {
+    DECLARATION.is_match(name)
 }
 
 /// Whether a test may act on real services, going by its directory.

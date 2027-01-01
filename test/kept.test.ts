@@ -67,10 +67,10 @@ describe.concurrent("maomao with a Vitest that it keeps", () => {
     // It starts Vitest once for each line, which takes far longer while other tests run.
     test(`gives what a new one for each run gives (${name})`, { timeout: 180_000 }, async ({ expect }) => {
       using repo = new Repo({ ...files, "vitest.config.ts": CONFIG(options) });
-      const args = ["--jobs", "1", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src"];
-      const kept = await repo.run([...args]);
+      const args = ["--concurrency", "1", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src"];
+      const kept = await repo.run(["run", ...args]);
       const some = starts(repo);
-      const fresh = await repo.run(["--fresh", ...args]);
+      const fresh = await repo.run(["run", "--fresh", ...args]);
       const { lines } = JSON.parse(kept.stdout) as { lines: { verdict: string }[] };
       expect(JSON.parse(kept.stdout)).toEqual(JSON.parse(fresh.stdout));
       expect(some).toBe(1);
@@ -87,7 +87,7 @@ export default () => {
 };
 `;
     using repo = new Repo({ ...files, "vitest.config.ts": CONFIG('globalSetup: "src/test-setup.ts"'), "src/test-setup.ts": setup, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, ""), "src/b.test.ts": "" });
-    const { stdout } = await repo.run(["--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+    const { stdout } = await repo.run(["run", "--json", "--concurrency", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
     const { lines } = JSON.parse(stdout) as { lines: { line: number; verdict: string }[] };
     expect(lines.map(({ line, verdict }) => [line, verdict])).toEqual([[1, "killed"], [7, "survived"]]);
   });
@@ -104,7 +104,7 @@ test("once", () => {
 });
 `;
     using repo = new Repo({ ...files, "src/a.test.ts": once });
-    const { stdout, stderr } = await repo.run(["--jobs", "1", "--whole-lines", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src/a.test.ts"]);
+    const { stdout, stderr } = await repo.run(["run", "--concurrency", "1", "--whole-lines", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src/a.test.ts"]);
     expect(verdicts(stdout)).toMatchObject({ "src/a.ts:1": "killed", "src/a.ts:3": "survived", "src/a.ts:7": "survived" });
     expect(stderr).toContain("starting Vitest for each run, since the tests fail in one that keeps running");
   });
@@ -116,7 +116,7 @@ test("once", () => {
     test(`tries what passes again with a new one when the config ${name} the file`, async ({ expect }) => {
       const config = CONFIG().replace("export default", `${loads}if (count !== 2) throw new Error("limits");\nexport default`);
       using repo = new Repo({ ...files, "vitest.config.ts": config, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, "") });
-      const { stdout } = await repo.run(["--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+      const { stdout } = await repo.run(["run", "--json", "--concurrency", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
       expect(linesOf(stdout)).toEqual([[1, "killed"], [7, "survived"]]);
     });
   }
@@ -131,7 +131,7 @@ const load = (id) => {
 `;
     const config = CONFIG().replace("export default {", `${plugin}export default { plugins: [{ name: "seen", enforce: "pre", load }],`);
     using repo = new Repo({ ...files, "vitest.config.ts": config });
-    const { stdout } = await repo.run(["--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
+    const { stdout } = await repo.run(["run", "--json", "--concurrency", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub", "unused = 1", "--to", "unused = 2", "--", "vitest", "run", "src/a.test.ts"]);
     expect(linesOf(stdout)).toEqual([[1, "killed"], [7, "survived"]]);
   });
 
@@ -140,21 +140,21 @@ const load = (id) => {
     const subs = [["[1, 2]", "[1]"], ["unused = 1", "unused = 2"], ["i++", "i += 0"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
     // The loop ends by how often it turns. The timeout is for the run in a new Vitest, which takes a fraction of
     // a second, and many times that while other tests run.
-    const { stdout } = await repo.run(["--jobs", "1", "--timeout", "30", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
+    const { stdout } = await repo.run(["run", "--concurrency", "1", "--timeout", "30", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
     expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"], [7, "timeout"]]);
     expect(await repo.left()).toEqual([]);
   });
 
   test("tries those again once, before the parts of the lines", async ({ expect }) => {
     using repo = new Repo({ ...files, "src/a.ts": LOOP, "src/b.test.ts": "" });
-    const { stdout, stderr } = await repo.run(["--jobs", "1", "--timeout", "3", "--json", "src/a.ts:1-7", "--skip", "src/a.ts:2-6"]);
+    const { stdout, stderr } = await repo.run(["run", "--concurrency", "1", "--timeout", "3", "--json", "src/a.ts:1-7", "--exclude", "src/a.ts:2-6"]);
     expect(stderr).not.toContain("TypeError");
     expect(linesOf(stdout)).toEqual(expect.arrayContaining([[1, "killed"], [7, "timeout"]]));
   });
 
   test("keeps no Vitest in which the tests fail without a change, also without a command", async ({ expect }) => {
     using repo = new Repo({ ...files, "src/a.ts": LOOP, "src/a.test.ts": LASTING, "src/b.test.ts": "" });
-    const { stdout, stderr } = await repo.run(["--jobs", "1", "--whole-lines", "--json", "src/a.ts:1-2"]);
+    const { stdout, stderr } = await repo.run(["run", "--concurrency", "1", "--whole-lines", "--json", "src/a.ts:1-2"]);
     expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"]]);
     expect(stderr).toContain("starting Vitest for each run, since the tests fail in one that keeps running");
   });
@@ -162,7 +162,7 @@ const load = (id) => {
   test("goes on after a run that does not finish", async ({ expect }) => {
     using repo = new Repo(files);
     const command = ["src/a.ts:4-7", "--sub-literal", "i++", "--to", "i += 0", "--sub-literal", "sum;", "--to", "sum + 1;", "--", "vitest", "run", "src/a.test.ts"];
-    const { stdout } = await repo.run(["--jobs", "1", "--timeout", "5", "--json", ...command]);
+    const { stdout } = await repo.run(["run", "--concurrency", "1", "--timeout", "5", "--json", ...command]);
     const { lines } = JSON.parse(stdout) as { lines: { line: number; verdict: string }[] };
     expect(lines.map(({ line, verdict }) => [line, verdict])).toEqual([[4, "timeout"], [5, "killed"]]);
     expect(repo.processes()).toEqual([]);
@@ -171,7 +171,7 @@ const load = (id) => {
   test("runs only the tests that the command chooses", async ({ expect }) => {
     using repo = new Repo(files);
     const run = async (...choice: string[]) => {
-      const { stdout } = await repo.run(["--json", "--jobs", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub-literal", "return sum", "--to", "return 0", "--", "vitest", "run", ...choice]);
+      const { stdout } = await repo.run(["run", "--json", "--concurrency", "1", "src/a.ts:1-7", "--sub-literal", "[1, 2]", "--to", "[1]", "--sub-literal", "return sum", "--to", "return 0", "--", "vitest", "run", ...choice]);
       const found = Object.fromEntries(linesOf(stdout));
       return { found, starts: starts(repo) };
     };
@@ -192,17 +192,17 @@ test("all", async () => {
 `;
     using repo = new Repo({ ...files, "src/a.ts": source, "src/a.test.ts": slow });
     const run = async (...options: string[]) => {
-      const { stdout } = await repo.run(["--json", "--whole-lines", ...options, "src/a.ts:1-36", "--", "vitest", "run", "src/a.test.ts"]);
+      const { stdout } = await repo.run(["run", "--json", "--whole-lines", ...options, "src/a.ts:1-36", "--", "vitest", "run", "src/a.test.ts"]);
       return { found: new Set(linesOf(stdout).map(([, verdict]) => verdict)), starts: starts(repo) };
     };
     // A second copy takes a worker of its own.
     expect(await run()).toEqual({ found: new Set(["killed"]), starts: Math.min(WORKERS, 2) });
-    expect(await run("--jobs", "1", "--skip", "src/a.ts:6-36")).toEqual({ found: new Set(["killed"]), starts: 1 });
+    expect(await run("--concurrency", "1", "--exclude", "src/a.ts:6-36")).toEqual({ found: new Set(["killed"]), starts: 1 });
   });
 
   test("leaves no process when it is stopped", async ({ expect }) => {
     using repo = new Repo({ ...files, "src/b.test.ts": TESTS.replace("() => {\n  expect(total", "async () => {\n  await new Promise((resolve) => setTimeout(resolve, 2000));\n  expect(total") });
-    const { child, result } = repo.start(["--jobs", "2", "src/a.ts:1-7", "--", "vitest", "run", "src"]);
+    const { child, result } = repo.start(["run", "--concurrency", "2", "src/a.ts:1-7", "--", "vitest", "run", "src"]);
     await new Promise((resolve) => setTimeout(resolve, 6000));
     child.kill("SIGTERM");
     expect((await result).stderr).toContain("stopped by SIGTERM");
@@ -219,7 +219,7 @@ export default () => {
 };
 `;
     using repo = new Repo({ ...files, "vitest.config.ts": CONFIG('globalSetup: "src/test-setup.ts"'), "src/test-setup.ts": setup });
-    await repo.run(["--jobs", "1", "src/a.ts:3-5", "--", "vitest", "run", "src/a.test.ts"]);
+    await repo.run(["run", "--concurrency", "1", "src/a.ts:3-5", "--", "vitest", "run", "src/a.test.ts"]);
     const noted = fs.readFileSync(path.join(repo.tmp, "../setups"), "utf8");
     expect(noted.replaceAll("+", "").length).toBe(noted.replaceAll("-", "").length);
   });
@@ -238,7 +238,7 @@ describe.concurrent("maomao tests with a Vitest that it keeps", () => {
   test("starts it once to judge the tests of a change", async ({ expect }) => {
     using repo = new Repo(before);
     repo.commit(after);
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ limits: "proved", most: "unproved", "row 2": "unproved" });
     expect(starts(repo)).toBe(1);
   });
@@ -253,7 +253,7 @@ describe.concurrent("maomao tests with a Vitest that it keeps", () => {
       using repo = new Repo({ ...before, "vitest.config.ts": config, "src/test-setup.ts": setup });
       const fromSetup = 'test("from the setup", () => {\n  expect(process.env.LIMITS).toBe("2");\n});\n';
       repo.commit({ "src/a.ts": SOURCE, "src/a.test.ts": `${TESTS}${fromSetup}` });
-      const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+      const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
       expect(judged(stdout)).toEqual({ limits: "proved", "from the setup": "proved" });
       expect(starts(repo)).toBe(3);
     });
@@ -271,7 +271,7 @@ const load = (id) => {
     using repo = new Repo({ ...before, "vitest.config.ts": config });
     const outdated = 'test("outdated", () => {\n  expect(limits).toHaveLength(1);\n});\n';
     repo.commit({ "src/a.ts": SOURCE, "src/a.test.ts": TESTS.replace(/test\("limits"[^]*/, outdated) });
-    const { stdout, status } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, status } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ outdated: "broken" });
     expect(status).toBe(2);
   });

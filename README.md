@@ -1,9 +1,9 @@
 # maomao
 
-Mutation testing for the lines you change.
+Mutation testing for a whole project, or for the lines you change.
 
-`maomao` removes the lines a change adds one at a time, runs the tests each time, and lists the lines
-they pass without. In JavaScript and TypeScript it also changes one part of a line at a time, such as a
+`maomao` removes the lines of your code one at a time, runs the tests each time, and lists the lines they
+pass without. In JavaScript and TypeScript it also changes one part of a line at a time, such as a
 condition, an argument, or an `await`. What no test notices is where a test is missing.
 
 - **Fast**: the tests load once and try one change after another, each test only those that it reaches.
@@ -22,10 +22,12 @@ other command. To run it with `npx`, use `npx @dqn/maomao`: on npm, `maomao` is 
 Run it in the package that has the tests.
 
 ```sh
-maomao                       # what you changed since the default branch, committed or not
-maomao <commit>              # one commit, or a range as <base>..<head>
-maomao src/add.ts:2,10-20    # these lines, changed or not
-maomao -- go test ./...      # with any command, for any language
+maomao run                         # all source files in the current directory
+maomao run src/add.ts lib          # these files and directories
+maomao run src/add.ts:2,10-20      # these lines
+maomao run --since main            # what you changed since main, committed or not
+maomao run --commit <commit>       # one commit, or a range as <base>..<head>
+maomao run src -- go test ./...    # with any command, for any language
 ```
 
 ```text
@@ -37,7 +39,7 @@ maomao -- go test ./...      # with any command, for any language
  ✗ src/add.ts:6 return Math.max(a + b, -1e15);
      with `1e15` replaced by `1000000000000001` [f4e4157e]
 
-3 added line(s) tried: 2 needed, 1 not needed for the command to pass
+3 line(s) tried: 2 needed, 1 not needed for the command to pass
 12 change(s) inside a line: 8 noticed, 4 not noticed
 ```
 
@@ -47,20 +49,21 @@ limit. Not every result is a missing test: a change that leaves the behavior as 
 After you change a test, try again only what it is for:
 
 ```sh
-maomao --list                # what there is to try, with IDs, without running anything
-maomao --only 9dd0d463       # one of them, with the tests that fail
+maomao list src/add.ts                   # what there is to try, with IDs, without running anything
+maomao run src/add.ts --only 9dd0d463    # one of them, with the tests that fail
 
 # After changing only the tests, what they no longer notice:
-maomao --json src/add.ts:1-9 > before.json
-maomao --again before.json src/add.ts:1-9
+maomao run src/add.ts --json > before.json
+maomao run src/add.ts --again before.json
 
 # A change of your own, in any language:
-maomao ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
+maomao run ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
 ```
 
 A run can take minutes. `--budget <seconds>` limits it, and a command that runs only the tests that
-matter makes it faster. Use `--jobs 1` when the tests cannot run beside themselves, such as when they
-need the same port, or to take less memory. The other options are in `maomao --help`.
+matter makes it faster. `--shard 1/3` tries one of three parts, for several machines to share a run. Use
+`--concurrency 1` when the tests cannot run beside themselves, such as when they need the same port, or
+to take less memory. The other options are in `maomao run --help`.
 
 ## Check the added tests
 
@@ -70,8 +73,9 @@ tests with the change and with all of its source files reverted, and lists the o
 It needs Vitest, and judges only what is committed.
 
 ```sh
-maomao tests                 # what HEAD adds since its merge base with the default branch
-maomao tests <commit> -- --project unit   # one commit or a range, with arguments for Vitest
+maomao tests                      # what HEAD adds since its merge base with the default branch
+maomao tests --since develop      # since its merge base with another one
+maomao tests --commit <commit> -- --project unit   # one commit or a range, with arguments for Vitest
 ```
 
 ```text
@@ -101,9 +105,13 @@ act on real services. The other options are in `maomao tests --help`.
 
 ## What counts as source
 
-Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles, `package.json`,
-`tsconfig` files, `*.config.*` files in JavaScript or TypeScript, and lockfiles. Correct that with
-`--source <pathspec>` and `--keep <pathspec>`, which count from the root of the repository.
+Every file, except tests, test helpers and fixtures, Markdown, dotfiles, `package.json`, `tsconfig` files,
+`*.config.*` files in JavaScript or TypeScript, and lockfiles. Correct that with `--source <path>` and
+`--exclude <path>`, which count from the current directory, or else from the root of the repository. A file
+that you name is always tried.
+
+Without a change to go by, only files in JavaScript and TypeScript count unless you name a command, and
+lines that hold only types are left out.
 
 ## Where it runs
 
@@ -118,7 +126,7 @@ Linux, or in `<dir>/maomao` with `MAOMAO_CACHE=<dir>`. It is safe to delete.
 
 `maomao tests` is quick enough for a pre-push hook. Tests that pin what a change keeps stop a push as
 well. Where they are common, run it in the background with `--log <file>` instead, and sum up what it
-finds with `maomao report <file>`.
+finds with `maomao tests report <file>`.
 
 In GitHub Actions, `--github` also prints a notice at the line of each `✗`, for both commands. Let the
 step pass with one, and fail only when `maomao` cannot tell:

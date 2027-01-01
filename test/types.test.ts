@@ -60,7 +60,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo(FILES);
     const ran = useTypeScript(repo, installed);
     repo.commit({ "src/b.ts": changed, "src/b.test.ts": added("") });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(JSON.parse(stdout).tests).toMatchObject([{ name: "measures", verdict: "unproved" }]);
     expect([ran(), ran("show")]).toEqual([runs, runs]);
   });
@@ -69,7 +69,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo(FILES);
     const ran = useTypeScript(repo, installed);
     repo.commit({ "src/b.ts": changed, "src/b.test.ts": added("const text: string = 1;") });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(JSON.parse(stdout).tests).toMatchObject([{ name: "measures", verdict: "unproved" }]);
     expect(ran()).toBe(runs);
   });
@@ -92,7 +92,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
     useTypeScript(repo, installed, { ...OPTIONS, rootDir: "lib" });
     repo.commit(labelled);
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "takes a label": "proved" });
   });
 
@@ -100,7 +100,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
     useTypeScript(repo, installed);
     repo.commit({ ...labelled, "src/test/sum.test.js": `${imports}test("adds", () => {\n  expect(add(1, 2)).toBe(3);\n});\n` });
-    const { stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "takes a label": "proved", adds: "unproved" });
     expect(stderr).not.toContain("the type check stops");
   });
@@ -109,7 +109,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
     useTypeScript(repo, installed, { ...OPTIONS, allowJs: true, checkJs: true });
     repo.commit(ignores);
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "ignores the label": "type-only" });
   });
 
@@ -117,7 +117,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
     useTypeScript(repo, installed);
     repo.commit(ignores);
-    const { stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "ignores the label": "unproved" });
     expect(stderr).not.toContain("the type check stops");
   });
@@ -126,7 +126,7 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
     useTypeScript(repo, installed, { ...OPTIONS, types: ["node", "none-such"] });
     repo.commit(labelled);
-    const { stdout, stderr } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "takes a label": "unproved" });
     expect(stderr.split("\n").filter((line) => line.includes("error TS2688: Cannot find type definition file for 'none-such'."))).toHaveLength(1);
   });
@@ -139,7 +139,7 @@ describe.concurrent("the type check of added tests", () => {
       "src/app/first.ts": 'export const first = (items: string[]) => items[0] ?? "";\n',
       "src/app/first.test.ts": `import { expect, expectTypeOf, test } from "vitest";\nimport { first } from "./first.ts";\ntest("gives a text", () => {\n  expectTypeOf(first).returns.toEqualTypeOf<string>();\n  expect(first(["a"])).toBe("a");\n});\n`,
     });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "gives a text": "proved" });
   });
 
@@ -155,7 +155,7 @@ describe.concurrent("the type check of added tests", () => {
       "src/port.ts": 'export const port = (given?: string): string => given ?? "80";\n',
       "src/port.test.ts": `import { expect, test, vi } from "vitest";\nimport { port } from "./port.ts";\nvi.stubGlobal("__PORT__", undefined);\ntest("gives a port", () => {\n  expect(port(__PORT__) ?? "80").toBe("80");\n});\n`,
     });
-    const { stdout } = await repo.run(["tests", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ "gives a port": "type-only" });
   });
 });
@@ -169,7 +169,7 @@ describe.concurrent("the type check of changes", () => {
     fs.mkdirSync(main);
     fs.writeFileSync(path.join(main, "package.json"), '{"name":"typescript","version":"6.0.3","main":"index.js"}');
     fs.writeFileSync(path.join(main, "index.js"), "process.exit(1);\n");
-    const { stdout } = await repo.run(["--json", "--whole-lines", "src/a.ts:13-13", "src/c.ts:3-3", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "src/a.ts:13-13", "src/c.ts:3-3", "--", "node", "--version"]);
     expect(verdicts(stdout)).toEqual({ "src/a.ts:13": "types", "src/c.ts:3": "survived" });
     expect(ran()).toBeGreaterThan(0);
   });
@@ -177,7 +177,7 @@ describe.concurrent("the type check of changes", () => {
   test("goes on with other changes while it checks one", async ({ expect }) => {
     using repo = new Repo(FILES);
     const ran = useTypeScript(repo);
-    const { stdout, status } = await repo.run(["--json", "--whole-lines", "src/a.ts:5-13", "--", "node", "--version"]);
+    const { stdout, status } = await repo.run(["run", "--json", "--whole-lines", "src/a.ts:5-13", "--", "node", "--version"]);
     expect(verdicts(stdout)).toMatchObject({ "src/a.ts:6": "types", "src/a.ts:9": "survived", "src/a.ts:10": "survived", "src/a.ts:13": "survived" });
     expect(status).toBe(1);
     expect(ran()).toBe(0);
@@ -190,7 +190,7 @@ describe.concurrent("the type check of changes", () => {
       "src/lib/size.ts": "export const size = {\n  width: 1,\n};\n",
       "src/test/use.ts": 'import { size } from "../lib/size.ts";\nexport const twice: number = size.width * 2;\n',
     });
-    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD", "--", "node", "--version"]);
     expect(verdicts(stdout)).toMatchObject({ "src/lib/size.ts:2": "types" });
   });
 
@@ -202,7 +202,7 @@ describe.concurrent("the type check of changes", () => {
       "src/app/ends.ts": 'export const first = (items: string[]): string => items[0] ?? "";\nexport const last = (items: string[]): string => items[items.length - 1] ?? "";\n',
       "src/app/ends.test.ts": `import { expect, test } from "vitest";\nimport { first, last } from "./ends.ts";\ntest("gives the ends", () => {\n  expect(first(["a", "b"])).toBe("a");\n  expect(last(["a", "b"])).toBe("b");\n});\n`,
     });
-    const { stdout } = await repo.run(["--json", "HEAD"]);
+    const { stdout } = await repo.run(["run", "--json", "--commit", "HEAD"]);
     expect(changes(stdout)).toMatchObject({ '1: items[0] ?? "" -> items[0]': "types", '2: items[items.length - 1] ?? "" -> items[items.length - 1]': "types" });
   });
 
@@ -214,7 +214,7 @@ describe.concurrent("the type check of changes", () => {
       "src/port.ts": 'export const port = (): string => __PORT__ ?? "80";\nexport const host = (): string => __HOST__ ?? "localhost";\n',
       "src/port.test.ts": `import { expect, test, vi } from "vitest";\nimport { host, port } from "./port.ts";\nvi.stubGlobal("__PORT__", "8080");\nvi.stubGlobal("__HOST__", "example.com");\ntest("gives the address", () => {\n  expect(port()).toBe("8080");\n  expect(host()).toBe("example.com");\n});\n`,
     });
-    const { stdout } = await repo.run(["--json", "HEAD"]);
+    const { stdout } = await repo.run(["run", "--json", "--commit", "HEAD"]);
     // No file declares `__HOST__`, so the second line is wrong with and without a change.
     expect(changes(stdout)).toMatchObject({ '1: __PORT__ ?? "80" -> __PORT__': "types", '2: __HOST__ ?? "localhost" -> __HOST__': "survived" });
   });
@@ -232,7 +232,7 @@ describe.concurrent("the type check of changes", () => {
       "src/lib/size.ts": 'import { unit } from "#unit";\nexport const size = (n: number): string => {\n  const width = n + unit;\n  const twice = n + n;\n  return String(width) + String(twice * 0);\n};\n',
       "src/lib/size.test.ts": `import { expect, test } from "vitest";\nimport { size } from "./size.ts";\ntest("gives a text", () => {\n  expect(size(1)).toBeTypeOf("string");\n});\n`,
     });
-    const { stdout } = await repo.run(["--json", "HEAD"]);
+    const { stdout } = await repo.run(["run", "--json", "--commit", "HEAD"]);
     // A number less a text is wrong only where `unit` is known to be one.
     expect(changes(stdout)).toMatchObject({ "3: + -> -": "types", "4: + -> -": "survived" });
   });
@@ -246,7 +246,7 @@ describe.concurrent("the type check of changes", () => {
       "src/other/sum.test.ts": `import { expect, test } from "vitest";\nimport { sum } from "./sum.ts";\ntest("adds nothing", () => {\n  expect(sum(1, 0)).toBe(1);\n});\n`,
     });
     useTypeScript(repo, installed);
-    const { stdout, stderr } = await repo.run(["--json", "--whole-lines", "src/c.ts:3-3", `src/other/sum.ts:${lines}`]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "src/c.ts:3-3", `src/other/sum.ts:${lines}`]);
     expect(verdicts(stdout)).toMatchObject({ "src/c.ts:3": "survived", "src/other/sum.ts:3": "survived" });
     const stops = "maomao: the type check stops before it checks a file, so it finds no type error: error TS2688: Cannot find type definition file for 'none-such'.";
     expect(stderr.split("\n").filter((line) => line.includes("the type check stops"))).toEqual([stops]);

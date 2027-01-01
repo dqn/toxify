@@ -25,10 +25,10 @@ describe.concurrent("maomao where the tests try one change after another", () =>
       "src/two.test.ts": testOf('import { two } from "./two.ts";', 'test("is positive", () => expect(two(1)).toBeGreaterThan(0));'),
     });
 
-    const near = await repo.run(["--json", "HEAD"]);
+    const near = await repo.run(["run", "--json", "--commit", "HEAD"]);
     expect(changes(near.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "survived" });
     expect(near.stderr).toContain("not tried with 1 test file(s) that use them only through several modules; --far tries those too");
-    const far = await repo.run(["--json", "--far", "HEAD"]);
+    const far = await repo.run(["run", "--json", "--far", "--commit", "HEAD"]);
     expect(changes(far.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "killed" });
     expect(far.stderr).not.toContain("not tried");
   });
@@ -37,7 +37,7 @@ describe.concurrent("maomao where the tests try one change after another", () =>
     using repo = new Repo(FAR);
     repo.commit({ "src/one.ts": "export const one = (n: number) => {\n  if (n > 99) {\n    return 7;\n  }\n  return n + 1;\n};\n" });
 
-    const { stdout, stderr } = await repo.run(["HEAD"]);
+    const { stdout, stderr } = await repo.run(["run", "--commit", "HEAD"]);
     expect(stderr).toMatch(/trying .* with 1 test file\(s\)\n[^]*trying .* of them again with the 1 test file\(s\) that use them/);
     expect(stderr).not.toContain("not tried");
     expect(stdout).toContain("src/one.ts:3 return 7;");
@@ -49,7 +49,7 @@ describe.concurrent("maomao where the tests try one change after another", () =>
     using repo = new Repo(FAR);
     repo.commit({ "src/one.ts": "export const one = (n: number) => n;\nexport const idle = (n: number) => {\n  return n;\n};\n" });
 
-    const { stdout, stderr } = await repo.run(["HEAD"]);
+    const { stdout, stderr } = await repo.run(["run", "--commit", "HEAD"]);
     expect(stdout).toMatch(/src\/one\.ts:3 .*\(no test runs it\)/);
     expect(stdout).not.toContain("src/one.ts:1");
     expect(stderr).not.toContain("not tried");
@@ -99,7 +99,7 @@ export type Routes = typeof routes;\n`,
     fs.symlinkSync("linked.ts", `${repo.dir}/src/link.ts`);
     repo.commit({ ...sources(5), "src/other.test.ts": testOf("", 'test("is", () => expect(2).toBe(2));') });
 
-    const { stdout } = await repo.run(["--json", "--whole-lines", "--far", "HEAD"]);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--far", "--commit", "HEAD"]);
     const first = ["src/barrel.ts:1", "src/most.ts:1", "src/routes.ts:3"];
     const second = ["index.ts:2", ...["config", "globbed", "ignored", "linked", "named", "real", "shown"].map((name) => `src/${name}.ts:2`)];
     expect(verdicts(stdout)).toEqual(Object.fromEntries([...first, ...second].map((line) => [line, "killed"])));
@@ -129,7 +129,7 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(2));
 test("starts", () => expect(state).toBe("started"));`,
       ),
     });
-    const { stdout, stderr } = await repo.run(["--json", "src/size.ts:1-9", "--", "vitest", "run"]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/size.ts:1-9", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({
       "1: 1 -> 2": "killed",
       "1: 5 -> 6": "survived",
@@ -139,6 +139,42 @@ test("starts", () => expect(state).toBe("started"));`,
     });
     expect(verdicts(stdout)).toMatchObject({ "src/size.ts:5": "killed", "src/size.ts:9": "killed" });
     expect(stderr).toMatch(/making sure of \d+ of them, with test files that load again/);
+  });
+
+  test.for([
+    ["", "starts"],
+    // Nothing undoes that, so the file fails when the same worker loads it again.
+    ["builtin.loaded = (builtin.loaded ?? 0) + 1;\n  expect(builtin.loaded).toBe(1);", "starts once in a process"],
+  ])("loads a file with each of many changes as if nothing had run before (%#)", async ([start, name], { expect }) => {
+    const rows = Array.from({ length: 40 }, (_, index) => `table.n${index + 2} = 100 + ${index + 2};\n`).join("");
+    using repo = new Repo({
+      "src/table.ts": `export const table: Record<string, number> = {};\n${rows}`,
+      "src/table.test.ts": testOf(
+        'import events from "node:events";\nimport { table } from "./table.ts";',
+        `const kept = globalThis as { first?: number };
+const builtin = events as unknown as { loaded?: number };
+test("${name}", () => {
+  ${start}
+});
+test.each([2, 3, 4, 5, 6, 7, 8, 9])("has %i", (n) => expect(table[\`n\${n}\`]).toBe(100 + n));
+test("keeps the first one", () => {
+  kept.first ??= table.n20;
+  process.env.FIRST ??= String(table.n21);
+  expect([kept.first, process.env.FIRST]).toEqual([120, "121"]);
+});
+test("takes long", async () => {
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(table.n30).toBe(130);
+});`,
+      ),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/table.ts:2-41"]);
+    const noticed = [2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 30];
+    const lines = Array.from({ length: 40 }, (_, index) => index + 2);
+    expect(verdicts(stdout)).toEqual(Object.fromEntries(lines.map((n) => [`src/table.ts:${n}`, noticed.includes(n) ? "killed" : "survived"])));
+    expect(changes(stdout)).toMatchObject(Object.fromEntries(noticed.map((n) => [`${n}: + -> -`, "killed"])));
+    expect(stderr).toMatch(/making sure of \d{2} of them, with test files that load again/);
+    expect(stderr).not.toContain("by themselves");
   });
 
   const SIZES = `export const sizeOf = (name: string) => {
@@ -164,7 +200,7 @@ test("knows sizes", () => {
     using repo = new Repo({ "src/size.ts": SIZES });
     const runs = `${repo.dir}-runs`;
     repo.write({ "src/size.test.ts": lasting(runs, "") });
-    const { stdout } = await repo.run(["--json", "src/size.ts:1-4", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/size.ts:1-4", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "2: 1 -> 2": "killed", "3: 0 -> 1": "survived", "3: 5 -> 6": "killed" });
     expect(fs.readFileSync(runs, "utf8")).toBe("x");
   });
@@ -172,7 +208,7 @@ test("knows sizes", () => {
   test("does not take it for noticing a change that a test fails without the ones before it", async ({ expect }) => {
     using repo = new Repo({ "src/size.ts": SIZES });
     repo.write({ "src/size.test.ts": lasting(`${repo.dir}-runs`, "state") });
-    const { stdout, stderr } = await repo.run(["--json", "src/size.ts:1-4", "--", "vitest", "run"]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/size.ts:1-4", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "2: 1 -> 2": "killed", "3: 0 -> 1": "survived", "3: 5 -> 6": "killed" });
     expect(stderr).not.toContain("by themselves");
   });
@@ -190,7 +226,7 @@ test("knows sizes", () => {
 test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "src/size.ts:1", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/size.ts:1", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 5 -> 6": "survived", "1: 9 -> 10": "survived" });
   });
 
@@ -205,7 +241,7 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
       ),
     });
     const subs = ["n >= most", "n < most"].flatMap((to) => ["--sub-literal", "n > most", "--to", to]);
-    const { stdout } = await repo.run(["--json", "src/clamp.ts:2", ...subs, "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/clamp.ts:2", ...subs, "--", "vitest", "run"]);
     expect(changes(stdout)).toEqual({ "2: n > most -> n >= most": "survived", "2: n > most -> n < most": "killed" });
     // Each runs without a change, with "<", and once more, and both load with ">=".
     expect(fs.readFileSync(runs, "utf8")).toBe("ssslllsl");
@@ -228,7 +264,7 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
 test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([1, 2, 3, 4]));`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "src/size.ts:1", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/size.ts:1", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 4 -> 5": "killed" });
     // One after another, each ends before the next one starts, which is what one worker does.
     if (WORKERS > 1) expect(fs.readFileSync(runs, "utf8")).not.toMatch(/(\(\)){8}$/);
@@ -247,10 +283,10 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
       "src/bare.test.ts": run(", env: {}"),
     });
     const expected = { '2: "hi " + name -> "hi "': "killed", "3: > -> >=": "survived", "3: text.length > 3 -> false": "killed" };
-    const told = await repo.run(["--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/main.test.ts"]);
+    const told = await repo.run(["run", "--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/main.test.ts"]);
     expect(changes(told.stdout)).toMatchObject(expected);
     expect(told.stderr).not.toContain("by themselves");
-    const bare = await repo.run(["--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/bare.test.ts"]);
+    const bare = await repo.run(["run", "--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/bare.test.ts"]);
     expect(changes(bare.stdout)).toMatchObject(expected);
     expect(bare.stderr).toContain("by themselves");
   });
@@ -268,7 +304,7 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
         `test("waits", async () => {\n  appendFileSync(${JSON.stringify(runs)}, "x");\n  expect(await wait(1500)).toBe(8);\n});`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "src/wait.ts:2-9", "--sub-literal", " = 0", "--to", ' = "0"', "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/wait.ts:2-9", "--sub-literal", " = 0", "--to", ' = "0"', "--", "vitest", "run"]);
     expect(Object.values(changes(stdout))).toEqual(names.map(() => "types"));
     // Once without a change, and with those that it had tried by then.
     expect(fs.readFileSync(runs, "utf8").length).toBeLessThan(8);
@@ -305,7 +341,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     using repo = new Repo({ "a.txt": "" });
     const noted = `${repo.dir}-waits`;
     repo.commit(waiting("", noted));
-    const { stdout, stderr } = await repo.run(["--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD", "--exclude", "src/main.ts"]);
     expect(linesOf(stdout)).toMatchObject(said);
     expect(stderr).toContain("over many workers");
     const waits = fs.readFileSync(noted, "utf8").trim().split("\n").map((line) => line.split(" ").map(Number) as [number, number]);
@@ -319,7 +355,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
   test("does not trust many workers at once with tests that fail beside themselves", { timeout: 180_000 }, async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
     repo.commit(waiting("lock"));
-    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD", "--exclude", "src/main.ts"]);
     expect(linesOf(stdout)).toMatchObject(said);
   });
 
@@ -337,7 +373,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
 });`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"]);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD"]);
     expect(linesOf(stdout)).toMatchObject({ "3": "killed" });
     const left = spawnSync("ps", ["-Awwo", "command="], { encoding: "utf8" }).stdout.split("\n").filter((command) => command.endsWith(`src/main.ts ${mark}`));
     expect(left).toEqual([]);
@@ -371,7 +407,7 @@ const timer = setInterval(() => {
 });`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"], undefined, env);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD"], undefined, env);
     const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 6);
     expect(verdict).toBe("killed");
     expect(failed[0].message).toMatch(/^Error: Test took more than \d+ MiB/);
@@ -395,7 +431,7 @@ test("looks", () => {
 });`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"], undefined, ONE_WORKER);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD"], undefined, ONE_WORKER);
     expect(linesOf(stdout)).toMatchObject({ "3": "killed" });
     expect(new Set(fs.readFileSync(noted, "utf8").trim().split("\n"))).toEqual(new Set(["0"]));
   });
@@ -428,7 +464,7 @@ setTimeout(() => clearInterval(reading), 8000);
 });`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "--whole-lines", "src/main.ts:4-6", "--", "vitest", "run"], undefined, ONE_WORKER);
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "src/main.ts:4-6", "--", "vitest", "run"], undefined, ONE_WORKER);
     expect(linesOf(stdout)).toEqual({ "4": "survived", "5": "survived", "6": "survived" });
   });
 
@@ -451,8 +487,22 @@ export const add = (a: number, b: number) => {
       ),
     });
     const subs = [["return 3", "return -1"], ["sum = a", "sum = 0"], ["i++", "i--"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
-    const { stdout } = await repo.run(["--json", "src/steps.ts:1-8", ...subs, "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/steps.ts:1-8", ...subs, "--", "vitest", "run"]);
     expect(changes(stdout)).toEqual({ "2: return 3 -> return -1": "timeout", "5: sum = a -> sum = 0": "killed", "6: i++ -> i--": "timeout" });
     expect(repo.processes()).toEqual([]);
+  });
+
+  test("ends each loop that goes on for good where it is", async ({ expect }) => {
+    const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    const loops = names.map((name) => `export const ${name} = (n: number) => {\n  let at = 0;\n  while (at < n) at++;\n  do {\n    at += 1;\n  } while (at < n + 2);\n  return at;\n};\n`);
+    using repo = new Repo({
+      "src/loops.ts": loops.join(""),
+      "src/loops.test.ts": testOf(`import { ${names.join(", ")} } from "./loops.ts";`, `test.each([${names.join(", ")}])("counts", (count) => expect(count(3)).toBe(5));`),
+    });
+    const subs = [["at++", "at--"], ["at += 1", "at += 0"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/loops.ts", ...subs]);
+    const found = (JSON.parse(stdout) as { lines: { verdict: string }[] }).lines.map(({ verdict }) => verdict);
+    expect(found).toEqual(Array.from({ length: 16 }, () => "timeout"));
+    expect(stderr).not.toContain("with the tests that run them");
   });
 });

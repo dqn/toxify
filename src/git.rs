@@ -37,6 +37,11 @@ impl Git {
         Self { root: root.into(), env }
     }
 
+    /// The same, with its commands run in a directory of the work tree.
+    pub fn within(&self, directory: &Path) -> Self {
+        Self { root: self.root.join(directory), env: self.env.clone() }
+    }
+
     pub fn containing(directory: &Path) -> Result<Self> {
         Ok(Self::new(Self::new(directory).run(&["rev-parse", "--show-toplevel"])?.trim_end_matches('\n')))
     }

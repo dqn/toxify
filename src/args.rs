@@ -1,6 +1,7 @@
 use crate::errors::{Error, Result};
 
 /// An option, and whether it takes a value. `help` is `-h` too.
+#[derive(Clone)]
 pub struct Spec {
     pub name: &'static str,
     pub takes_value: bool,

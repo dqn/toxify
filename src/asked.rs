@@ -13,56 +13,64 @@ use crate::paths::{normalize, text as path_text};
 use crate::replace::{Replacement, read_replacements};
 use crate::text::pattern;
 
-pub const HELP: &str = r#"usage: maomao [options] [<commit> | <base>..<head>] [-- <command>]
-       maomao [options] <file>:<lines>... [-- <command>]
-       maomao tests [options] [<commit> | <base>..<head>] [-- <vitest args>]   (see maomao tests --help)
-       maomao report <log>   (sums up a log of maomao tests)
-
-Removes each line a change adds to a source file, one at a time, runs the command each time, and
-lists the lines it still passes without. In JavaScript and TypeScript it then changes the parts of
-the lines the command needs, such as a condition, an argument, or an await, one at a time, and lists
-the changes it still passes with.
-
-Without a command, it runs Vitest: the tests the change adds or edits, and those that use the changed
-code themselves or through one other module. When the change edits no tests, it then tries what
-survives with every other test that uses the code. It never runs a test in an e2e directory by itself.
-
-Without a commit or a range, the change is what the files in the checkout, committed or not, add
-since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
-tries those lines of the file in the checkout, changed or not. A <file> counts from the current
-directory, or the way a result names it, from the root of the repository.
-
-It works on a temporary copy, and tries the changed files in the current directory. The command runs
-in the copy, also where it names the checkout by its full path, and must read those files, not a
-build of them. It first prints the Git tree of the files in the copy to stderr, which tells what the
-result is for.
-
-options:
-  --since <commit>     take the merge base with this commit, not with the default branch
-  --source <pathspec>  also try the changed files it matches, such as .github; it counts from the
-                       root of the repository (repeatable)
-  --keep <pathspec>    do not try the changed files it matches; it counts from the root of the
-                       repository (repeatable)
-  --skip <file>:<lines>
-                       do not try these lines (repeatable)
-  --around             in JavaScript and TypeScript, also try the other lines of each function of at
-                       most 60 lines that the change adds to
+/// The options that choose what to try, for `run` and `list`.
+macro_rules! choosing {
+    () => {
+        r#"  --since <commit>     try what the files in the checkout, committed or not, add since the merge base
+                       of HEAD and this commit
+  --commit <commit>    try what this commit adds, or a range as <base>..<head>, in the files as they are
+                       there
+  --source <pathspec>  also try the files it matches that are not taken for source, such as .github or
+                       helpers of tests (repeatable)
+  --exclude <pathspec>[:<lines>]
+                       do not try the files it matches, or these lines of a file (repeatable)
+  --around             with --since or --commit, also try the other lines of each function of at most 60
+                       lines that the change adds to, in JavaScript and TypeScript
   --whole-lines        only remove lines
   --sub <regex>        only try the lines without each match of this (repeatable)
   --sub-literal <text> the same, for plain text
   --to <text>          put this in place of the matches of the --sub before it; after a --sub,
                        $1 and $<name> stand for its groups
-  --list               show what it would try, and the ID of each, without a run
   --only <id>          try only this one, whatever the rest of its line does, and show the tests that
                        fail (repeatable; the start of the ID is enough)
   --again <file>       try only what an earlier run, whose --json output the file holds, says that the
                        command notices, such as one from before a change to the tests
-  --timeout <seconds>  stop a run after this long, and count it as one that fails
+  --shard <k>/<n>      only try the k-th of n parts of the lines
+"#
+    };
+}
+
+pub const HELP: &str = concat!(
+    r#"usage: maomao run [options] [<path>[:<lines>]...] [-- <command>]
+
+Removes each line of the source files, one at a time, runs the tests each time, and lists the lines
+they still pass without. In JavaScript and TypeScript it then changes the parts of the lines the tests
+need, such as a condition, an argument, or an await, one at a time, and lists the changes they still
+pass with.
+
+Without a path, it tries every JavaScript and TypeScript source file in the current directory. A path
+is a directory, a file, or lines of one, such as src/a.ts:3,10-20. It counts from the current directory,
+or the way a result names it, from the root of the repository. With --since or --commit, it only tries
+the lines that the change adds, in the paths if there are any. Lines that hold only types are left out,
+unless they are named or a change adds them.
+
+Without a command, it runs Vitest: the tests that use the code themselves or through one other module,
+and then, with what survives, every other test that uses the code. For a change that adds or edits
+tests, those go first, and the ones that use the code only through several modules are left out. It
+never runs a test in an e2e directory by itself. With a command, name what to try: a path, or a change.
+
+It works on a temporary copy. The command runs in the copy, also where it names the checkout by its full
+path, and must read those files, not a build of them. It first prints the Git tree of the files in the
+copy to stderr, which tells what the result is for.
+
+options:
+"#,
+    choosing!(),
+    r#"  --timeout <seconds>  stop a run after this long, and count it as one that fails
                        (default: twice the time the command takes, plus 10)
-  --budget <seconds>   stop before the runs when they would take longer, and name the batches
+  --budget <seconds>   stop before the runs when they would take longer, and name the shards
                        that would not
-  --batch <k>/<n>      only try the k-th of n parts of the lines
-  --jobs <n>           try this many of those that need a run of their own at once, each in a copy of
+  --concurrency <n>    try this many of those that need a run of their own at once, each in a copy of
                        its own (default: 2 or 3 with Vitest, when they take long, and otherwise 1)
   --fresh              try each change in a run of its own, and start Vitest anew for each
   --far                without a command, also try what survives with the tests that use the code only
@@ -72,62 +80,71 @@ options:
   -h, --help           print this help
 
 exit status:
-  0  the command fails without each line and with each change
-  1  it passes without a line or with a change
-  2  cannot tell: wrong usage, or a command that fails with every line in place"#;
+  0  the tests fail without each line and with each change
+  1  they pass without a line or with a change
+  2  cannot tell: wrong usage, or tests that fail with every line in place"#
+);
 
-const SPECS: &[Spec] = &[
+pub const LIST_HELP: &str = concat!(
+    r#"usage: maomao list [options] [<path>[:<lines>]...] [-- <command>]
+
+Shows what maomao run would try with the same arguments, and the ID of each, without running anything.
+
+options:
+"#,
+    choosing!(),
+    r#"  --json               print the result as JSON
+  -h, --help           print this help"#
+);
+
+const CHOOSING: [Spec; 14] = [
     value("since"),
+    value("commit"),
     value("source"),
-    value("keep"),
-    value("skip"),
+    value("exclude"),
     flag("around"),
     flag("whole-lines"),
     value("sub"),
     value("sub-literal"),
     value("to"),
-    flag("list"),
     value("only"),
     value("again"),
-    value("timeout"),
-    value("budget"),
-    value("batch"),
-    value("jobs"),
-    flag("fresh"),
-    flag("far"),
+    value("shard"),
     flag("json"),
-    flag("github"),
     flag("help"),
 ];
 
+const RUNNING: [Spec; 6] = [value("timeout"), value("budget"), value("concurrency"), flag("fresh"), flag("far"), flag("github")];
+
 pattern! {
     TARGET = r"^(.+):([0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*)$";
-    BATCH = r"^([0-9]+)/([0-9]+)$";
+    SHARD = r"^([0-9]+)/([0-9]+)$";
 }
 
-/// Lines of a file, as <file>:<lines> names them.
+/// What <path> or <path>:<lines> names.
 pub struct Target {
     /// As given: it counts from the current directory, or from the root.
-    pub file: String,
-    /// Such as 3,10-20.
-    pub ranges: String,
+    pub path: String,
+    /// Such as 3,10-20, or None for all of it.
+    pub ranges: Option<String>,
 }
 
 impl Target {
-    fn read(given: &str) -> Option<Self> {
-        TARGET.captures(given).map(|found| Self { file: found[1].to_owned(), ranges: found[2].to_owned() })
+    fn read(given: &str) -> Self {
+        match TARGET.captures(given) {
+            Some(found) => Self { path: found[1].to_owned(), ranges: Some(found[2].to_owned()) },
+            None => Self { path: given.to_owned(), ranges: None },
+        }
     }
 }
 
-/// What the arguments of `maomao` ask for, without a command such as `tests`.
+/// What the arguments of `run` or `list` ask for.
 pub struct Asked {
     pub args: Args,
-    /// The commit or the range, if they name one.
-    pub commits: Option<String>,
-    /// The lines to try in place of those of a change.
+    /// What to try, or to which the change is limited. All of the current directory if there is none.
     pub targets: Vec<Target>,
-    /// The lines to leave out.
-    pub skip: Vec<Target>,
+    /// What to leave out.
+    pub exclude: Vec<Target>,
     pub replacements: Vec<Replacement>,
     /// The words of the command, if there is one.
     pub given: Vec<String>,
@@ -142,8 +159,8 @@ pub struct Asked {
 
 impl Asked {
     /// None when they ask for the help.
-    pub fn read(given: &[String]) -> Result<Option<Self>> {
-        let args = parse(SPECS, given)?;
+    pub fn read(given: &[String], runs: bool) -> Result<Option<Self>> {
+        let args = if runs { parse(&[&CHOOSING[..], &RUNNING].concat(), given)? } else { parse(&CHOOSING, given)? };
         if args.has("help") {
             return Ok(None);
         }
@@ -152,32 +169,31 @@ impl Asked {
         if args.has("whole-lines") && !replacements.is_empty() {
             return Err(Error::exit("--whole-lines goes without --sub"));
         }
-        let targets: Vec<Target> = args.positionals.iter().filter_map(|name| Target::read(name)).collect();
-        if args.positionals.len() > targets.len().max(1) {
-            return Err(Error::exit(format!("expected one commit or range, or lines of files, got {}", args.positionals.join(" "))));
+        let read = |names: &[String]| names.iter().map(|name| Target::read(name)).collect::<Vec<_>>();
+        let (targets, exclude) = (read(&args.positionals), read(&args.all("exclude")));
+        if args.has("since") && args.has("commit") {
+            return Err(Error::exit("--since goes without --commit"));
         }
-        let has_targets = !targets.is_empty();
-        let commits = args.positionals.first().filter(|_| !has_targets).cloned();
-        if args.has("since") && !args.positionals.is_empty() {
-            return Err(Error::exit("--since goes without a commit, a range, or lines"));
+        let is_of_change = args.has("since") || args.has("commit");
+        if args.has("around") && !is_of_change {
+            return Err(Error::exit("--around goes with --since or --commit"));
         }
-        if has_targets && (args.has("source") || args.has("keep")) {
-            return Err(Error::exit("--source and --keep choose among changed files, not lines"));
+        if args.has("source") && !is_of_change && !targets.is_empty() && targets.iter().all(|target| target.ranges.is_some()) {
+            return Err(Error::exit("--source chooses among files, not lines"));
         }
-        let read_skip = |name: &String| Target::read(name).ok_or_else(|| Error::exit(format!("--skip takes <file>:<lines>, got {name}")));
-        let skip = args.all("skip").iter().map(read_skip).collect::<Result<_>>()?;
-        if has_targets && args.has("around") {
-            return Err(Error::exit("--around goes with a change, not with lines"));
-        }
-        if let Some(other) = ["json", "list"].iter().find(|other| args.has("github") && args.has(other)) {
-            return Err(Error::exit(format!("--github goes without --{other}")));
+        if args.has("github") && args.has("json") {
+            return Err(Error::exit("--github goes without --json"));
         }
         if args.rest.as_ref().is_some_and(Vec::is_empty) {
             return Err(Error::exit("expected a command after --"));
         }
+        if let Some(command) = args.rest.as_ref().filter(|_| targets.is_empty() && !is_of_change) {
+            let command = command.join(" ");
+            return Err(Error::exit(format!("name what to try, as in maomao run src -- {command}, or a change with --since or --commit")));
+        }
         let timeout = milliseconds("--timeout", args.get("timeout"))?;
         let budget = milliseconds("--budget", args.get("budget"))?;
-        let jobs = args.get("jobs").map(read_jobs).transpose()?;
+        let jobs = args.get("concurrency").map(read_jobs).transpose()?;
         let again = match args.get("again") {
             Some(file) => Some((file.to_owned(), noticed_in(file)?)),
             None => None,
@@ -185,9 +201,24 @@ impl Asked {
         if again.is_some() && args.has("only") {
             return Err(Error::exit("--again goes without --only"));
         }
-        let batch = read_batch(args.get("batch").unwrap_or("1/1"))?;
+        let batch = read_shard(args.get("shard").unwrap_or("1/1"))?;
         let given = args.rest.clone().unwrap_or_default();
-        Ok(Some(Self { args, commits, targets, skip, replacements, given, timeout, budget, jobs, again, batch }))
+        Ok(Some(Self { args, targets, exclude, replacements, given, timeout, budget, jobs, again, batch }))
+    }
+
+    /// The pathspecs of the files to leave out.
+    pub fn excluded_files(&self) -> Vec<String> {
+        self.exclude.iter().filter(|target| target.ranges.is_none()).map(|target| target.path.clone()).collect()
+    }
+
+    /// Whether more than lines that are named is to be tried.
+    pub fn has_whole(&self) -> bool {
+        self.targets.is_empty() || self.targets.iter().any(|target| target.ranges.is_none())
+    }
+
+    /// Whether to try what a change adds.
+    pub fn is_of_change(&self) -> bool {
+        self.args.has("since") || self.args.has("commit")
     }
 
     /// The command, if there is one, for a copy of the checkout. `names` are the full paths that lead
@@ -224,20 +255,20 @@ fn milliseconds(option: &str, seconds: Option<&str>) -> Result<Option<f64>> {
 fn read_jobs(given: &str) -> Result<usize> {
     match number(given) {
         jobs if jobs >= 1.0 && jobs.fract() == 0.0 => Ok(jobs as usize),
-        _ => Err(Error::exit(format!("--jobs takes a whole number from 1, got {given}"))),
+        _ => Err(Error::exit(format!("--concurrency takes a whole number from 1, got {given}"))),
     }
 }
 
-fn read_batch(given: &str) -> Result<Batch> {
-    let batch = BATCH.captures(given).and_then(|found| Some(Batch { k: found[1].parse().ok()?, n: found[2].parse().ok()? }));
-    batch.filter(|Batch { k, n }| (1..=*n).contains(k)).ok_or_else(|| Error::exit(format!("--batch takes <k>/<n>, got {given}")))
+fn read_shard(given: &str) -> Result<Batch> {
+    let batch = SHARD.captures(given).and_then(|found| Some(Batch { k: found[1].parse().ok()?, n: found[2].parse().ok()? }));
+    batch.filter(|Batch { k, n }| (1..=*n).contains(k)).ok_or_else(|| Error::exit(format!("--shard takes <k>/<n>, got {given}")))
 }
 
 /// The IDs of what an earlier run says that the command notices.
 fn noticed_in(file: &str) -> Result<HashSet<String>> {
     let text = fs::read(file).map_err(|error| Error::cannot_read(file, error))?;
     let result: Value = serde_json::from_slice(&text).map_err(|error| Error::cannot_read(file, error))?;
-    let lines = result["lines"].as_array().ok_or_else(|| Error::exit(format!("{file} is not a result of maomao --json")))?;
+    let lines = result["lines"].as_array().ok_or_else(|| Error::exit(format!("{file} is not a result of maomao run --json")))?;
     let is_noticed = |line: &&Value| !matches!(line["verdict"].as_str(), Some("survived" | "skipped"));
     Ok(lines.iter().filter(is_noticed).filter_map(|line| line["id"].as_str().map(str::to_owned)).collect())
 }
@@ -272,7 +303,9 @@ mod tests {
 
     #[test]
     fn names_in_the_help_the_options_it_takes_and_no_other() {
-        assert_eq!(options_in(HELP), SPECS.iter().map(|spec| spec.name).collect());
+        let named = |specs: &[Spec]| specs.iter().map(|spec| spec.name).collect();
+        assert_eq!(options_in(HELP), named(&[&CHOOSING[..], &RUNNING].concat()));
+        assert_eq!(options_in(LIST_HELP), named(&CHOOSING));
     }
 
     #[test]

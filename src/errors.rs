@@ -38,3 +38,9 @@ pub fn log(message: impl AsRef<str>) {
 pub fn print(text: &str) {
     let _ = io::stdout().write_all(text.as_bytes());
 }
+
+/// Print a help or the version, which is all there is to do.
+pub fn only_print(text: &str) -> Result<i32> {
+    print(&format!("{text}\n"));
+    Ok(0)
+}

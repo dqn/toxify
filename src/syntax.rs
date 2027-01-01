@@ -33,7 +33,7 @@ pub fn empty_lines(file: &str, lines: &[&str]) -> Lines {
 }
 
 /// The text with blanks in place of its comments, and of the braces around one in JSX.
-fn without_comments(program: &Program, text: &str) -> String {
+pub fn without_comments(program: &Program, text: &str) -> String {
     let mut braces = Braces(Vec::new());
     braces.visit_program(program);
     let mut code = text.as_bytes().to_vec();

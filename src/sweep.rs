@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -31,6 +32,16 @@ pub enum Noticed {
     Alone(Vec<String>),
 }
 
+/// How a test file does without a change.
+#[derive(Clone, Copy, Debug)]
+pub struct Usual {
+    /// How long it takes, in milliseconds, and how often its loops go on.
+    pub took: f64,
+    pub rounds: u64,
+    /// How many workers can run it at once, for the memory that it takes.
+    pub fits: usize,
+}
+
 /// What a run says of each change, and of the test files.
 #[derive(Debug, Default)]
 pub struct Swept {
@@ -39,6 +50,8 @@ pub struct Swept {
     pub took: HashMap<String, f64>,
     /// The test files in which something fails without a change.
     pub failing: Vec<String>,
+    /// How often the loops of each test file go on, in the code that was switched.
+    pub rounds: HashMap<String, u64>,
     /// How many of the places the tests of each file reach.
     pub reached: HashMap<String, usize>,
     /// How many tests ran.
@@ -79,7 +92,9 @@ pub struct Plan {
     noticed: PathBuf,
     /// Whether that is the file of a run in another copy.
     pub is_shared: bool,
-    claims: PathBuf,
+    pub claims: PathBuf,
+    /// Whether each worker goes on with other loads after the first one.
+    pub reloads: Cell<bool>,
 }
 
 /// How many workers share the tests of a file without a change.
@@ -123,8 +138,20 @@ impl Spread {
 /// Changes, counted from 1, and a test file to load with all of them on.
 pub type Pair = (Vec<usize>, String);
 
-/// The same with the tests to leave out.
-pub type Load = (Pair, HashSet<String>);
+/// What a worker loads.
+pub struct Load {
+    pub pair: Pair,
+    /// The tests to leave out.
+    pub spare: HashSet<String>,
+    /// How long the tests of the file took once, in milliseconds, and how often its loops went on, if all
+    /// of them ran.
+    pub took: f64,
+    pub rounds: Option<u64>,
+}
+
+/// The changes to have on, the test file, the tests of it to leave out, how long it takes, and how often its
+/// loops go on.
+type PlannedLoad<'a> = (&'a [usize], PathBuf, &'a HashSet<String>, f64, Option<u64>);
 
 /// What the runner reads.
 #[derive(Serialize)]
@@ -138,8 +165,9 @@ struct Contents<'a> {
     /// Whether to go on with a change that a test noticed.
     every: bool,
     /// When there are any, each worker takes one, of which it notes that in the directory `claims`. Each has
-    /// the tests to leave out.
-    pairs: Vec<(&'a [usize], PathBuf, &'a HashSet<String>)>,
+    /// the tests to leave out, and what is usual for the file.
+    pairs: Vec<PlannedLoad<'a>>,
+    reloads: bool,
     claims: &'a Path,
     spread: Option<&'a Spread>,
     /// The tests to leave out when each test tries one change after another.
@@ -157,6 +185,7 @@ impl Plan {
             is_shared: noticed.is_some(),
             noticed: noticed.unwrap_or_else(|| noticed_in(root)),
             claims: file("maomao-claims"),
+            reloads: Cell::new(false),
         };
         fs::write(&own.runner, RUNNER.replace("\"PLAN\"", &serde_json::to_string(&own.plan).expect("a path is JSON")))?;
         Ok(own)
@@ -174,7 +203,7 @@ impl Plan {
         root: &Path,
         places: &[Option<usize>],
         every: bool,
-        loads: &[Load],
+        loads: &'a [Load],
         spread: Option<&Spread>,
         spare: impl IntoIterator<Item = &'a String>,
     ) -> Result<()> {
@@ -191,9 +220,20 @@ impl Plan {
         let _ = fs::remove_dir_all(&self.claims);
         fs::create_dir(&self.claims)?;
         let spare = spare.into_iter().collect();
-        let pairs = loads.iter().map(|((ids, name), spare)| (ids.as_slice(), root.join(name), spare)).collect();
-        let contents =
-            Contents { log: &self.log, noticed: &self.noticed, places, changes, every, pairs, claims: &self.claims, spread, spare };
+        let pair = |Load { pair: (ids, name), spare, took, rounds }: &'a Load| (ids.as_slice(), root.join(name), spare, *took, *rounds);
+        let pairs = loads.iter().map(pair).collect();
+        let contents = Contents {
+            log: &self.log,
+            noticed: &self.noticed,
+            places,
+            changes,
+            every,
+            pairs,
+            reloads: self.reloads.get(),
+            claims: &self.claims,
+            spread,
+            spare,
+        };
         fs::write(&self.plan, serde_json::to_vec(&contents).expect("the plan is JSON"))?;
         Ok(())
     }
@@ -211,8 +251,12 @@ pub struct Notes {
     apart: HashSet<usize>,
     /// The test files that pass when they are loaded with a change on.
     passed: HashSet<(usize, String)>,
+    /// The changes that a test file does not reach when it loads without one.
+    unreached: HashSet<(usize, String)>,
     /// How many times a test file passed when it was loaded without a change.
     pub unchanged: usize,
+    /// What those files did then.
+    pub usual: HashMap<String, Usual>,
     /// The changes with which a test does not end.
     pub late: HashSet<usize>,
     spread: HashMap<String, SpreadNotes>,
@@ -268,6 +312,7 @@ struct TestNotes {
 struct FileNotes {
     tests: Vec<TestNotes>,
     took: f64,
+    rounds: u64,
     ran: usize,
     has_ended: bool,
     is_failing: bool,
@@ -312,6 +357,7 @@ impl Swept {
     /// Add what other test files say, apart from the changes.
     pub fn add(&mut self, other: Self) {
         self.took.extend(other.took);
+        self.rounds.extend(other.rounds);
         self.failing.extend(other.failing);
         self.reached.extend(other.reached);
         self.ran += other.ran;
@@ -354,12 +400,21 @@ impl Notes {
             let spread = own.spread.entry(name.clone()).or_default();
             let notes = own.files.entry(name.clone()).or_default();
             match kind {
-                "test" => notes.add(entry[4].as_str().unwrap_or_default(), entry[2].as_f64().unwrap_or(0.0), numbers(3)),
+                "start" => notes.rounds += entry[2].as_u64().unwrap_or(0),
+                "test" => {
+                    notes.add(entry[4].as_str().unwrap_or_default(), entry[2].as_f64().unwrap_or(0.0), numbers(3));
+                    notes.rounds += entry[5].as_u64().unwrap_or(0);
+                }
                 "failing" => notes.is_failing = true,
                 "late" => own.late.extend(number(2)),
                 // One that the file does not reach then says nothing.
                 "passed" if entry[3] == true => own.passed.extend(number(2).map(|id| (id, name))),
-                "unchanged" => own.unchanged += 1,
+                "unreached" => own.unreached.extend(number(2).map(|id| (id, name))),
+                "unchanged" => {
+                    own.unchanged += 1;
+                    let usual = entry[2].as_f64().zip(entry[3].as_u64()).zip(number(4));
+                    own.usual.extend(usual.map(|((took, rounds), fits)| (name, Usual { took, rounds, fits })));
+                }
                 "spoilt" => notes.spoilt = true,
                 "tests" => spread.tests = number(3),
                 "before" => {
@@ -414,6 +469,25 @@ impl Notes {
         }
     }
 
+    /// Add what workers say that loaded the files again and again, and return what passes there, which is
+    /// still to be made sure of.
+    pub fn add_reloaded(&self, changes: &mut [Noticed]) -> HashSet<(usize, String)> {
+        for (index, noticed) in changes.iter_mut().enumerate() {
+            let (id, Noticed::Unsure(tests)) = (index + 1, &mut *noticed) else { continue };
+            tests.retain(|name| !self.unreached.contains(&(id, name.clone())));
+            let is_over = tests.is_empty();
+            let failures = in_order(self.files.values().flat_map(|notes| notes.noticed.get(&id)).flatten().cloned().collect());
+            if self.late.contains(&id) {
+                *noticed = Noticed::Late;
+            } else if !failures.is_empty() && !ran_out_of_time(&failures) {
+                *noticed = Noticed::By(failures);
+            } else if is_over {
+                *noticed = Noticed::Not { is_reached: true };
+            }
+        }
+        self.passed.iter().map(|(id, name)| (id - 1, name.clone())).collect()
+    }
+
     /// Add what a run with one change for each pair says. `has_ended` tells whether all of them ran.
     pub fn add_loaded(&self, changes: &mut [Noticed], places: &[Option<usize>], has_ended: bool) {
         for (index, noticed) in changes.iter_mut().enumerate() {
@@ -426,7 +500,9 @@ impl Notes {
             } else if !failures.is_empty() && !ran_out_of_time(&failures) {
                 Noticed::By(failures)
             } else if !has_ended {
-                continue;
+                let left: Vec<String> =
+                    tests.iter().filter(|name| is_apart || !self.passed.contains(&(id, (*name).clone()))).cloned().collect();
+                if left.is_empty() { Noticed::Not { is_reached: true } } else { Noticed::Unsure(left) }
             } else if failures.is_empty() && !is_apart && tests.iter().all(|name| self.passed.contains(&(id, name.clone()))) {
                 Noticed::Not { is_reached: true }
             } else {
@@ -532,6 +608,7 @@ impl Notes {
             spare,
             changes: places.iter().enumerate().map(of).collect(),
             took: self.files.iter().map(|(name, notes)| (name.clone(), notes.took)).collect(),
+            rounds: self.files.iter().filter(|(name, _)| self.is_sure(name)).map(|(name, notes)| (name.clone(), notes.rounds)).collect(),
             failing: tests.iter().filter(|name| failing(name)).cloned().collect(),
             reached: self.files.iter().map(|(name, notes)| (name.clone(), notes.reached.len())).collect(),
             ran: self.files.values().map(|notes| notes.ran).sum(),

@@ -242,10 +242,19 @@ async function resolveAll({ vitest }, { resolve }) {
   return { files: await Promise.all(resolve.map(find)) };
 }
 
+const containersOf = (vitest) => vitest.projects.map(({ vite }) => (vite.environments.ssr ?? Object.values(vite.environments)[0]).pluginContainer);
+const codesOf = (containers, text, file) => Promise.all(containers.map(async (container) => (await container.transform(text, file)).code));
+
+/** Whether the plugins can read each text as that of the file. */
+async function readsOf({ vitest }, { reads: file, texts }) {
+  const containers = containersOf(vitest);
+  return Promise.all(texts.map((text) => codesOf(containers, text, file).then(() => true, () => false)));
+}
+
 /** Whether the plugins make the same code of each text as of the one that the file has. */
 async function alikeOf({ vitest }, { alike: file, text, texts }) {
-  const containers = vitest.projects.map(({ vite }) => (vite.environments.ssr ?? Object.values(vite.environments)[0]).pluginContainer);
-  const codes = (text) => Promise.all(containers.map(async (container) => (await container.transform(text, file)).code));
+  const containers = containersOf(vitest);
+  const codes = (text) => codesOf(containers, text, file);
   try {
     // One that reads the file by itself does not get to see the text here.
     for (const container of containers) if (await container.load(file)) return texts.map(() => false);
@@ -265,6 +274,9 @@ function testsAmong({ vitest }, { among }) {
 
 /** How long a worker that shares tests may take besides ten times the test, in milliseconds. */
 const SHARED = 20_000;
+
+/** How much longer a file may take without a change, in milliseconds, as that is to end by itself. */
+const UNCHANGED = 60_000;
 
 /** End this process once a test has gone on for too long with a change on, which nothing in its worker
  *  can end, and call `onOver` once nothing is left to do for the tests that workers share. The function
@@ -298,8 +310,9 @@ function watch({ log, patience, spread }, others, onOver) {
       }
     }
     // One that has not ended without a change yet can take as long with it.
-    const limitOf = ({ name, test, took }) =>
-      test === undefined ? patience || 5000 + 10 * took : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
+    const isUnchanged = (number) => String(number).startsWith("-");
+    const limitOf = ({ name, number, test, took }) =>
+      test === undefined ? (patience ? patience + (isUnchanged(number) ? UNCHANGED : 0) : 5000 + 10 * took) : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
     const isLate = (one) => one.kind === "try" && now - one.since > limitOf(one);
     const late = [...files.values()].filter(isLate);
     // It is null for several changes at once, which are then tried one by one.
@@ -314,6 +327,9 @@ function watch({ log, patience, spread }, others, onOver) {
   return () => clearInterval(timer);
 }
 
+/** How many more workers than run at once there are for what is left by one that had to stop. */
+const SPARE = 3;
+
 /** Run the tests with the runner of maomao, which turns on one change after another. */
 async function sweep({ vitest, tests, early }, request) {
   const isHidden = invalidate(vitest, request);
@@ -321,9 +337,18 @@ async function sweep({ vitest, tests, early }, request) {
   const index = path.join(path.dirname(createRequire(path.join(process.cwd(), "-")).resolve("vitest/node")), "index.js");
   const { TestRunner } = await import(pathToFileURL(index).href);
   if (!TestRunner?.getTestFn || configs.some((config) => config.runner || /^vm/.test(String(config.pool)))) return { tests: null };
+  const browser = path.join(path.dirname(index), "browser.js");
   const source = fs.readFileSync(request.sweep, "utf8");
-  if (source.includes('"VITEST"')) fs.writeFileSync(request.sweep, source.replace('"VITEST"', JSON.stringify(index)));
+  if (source.includes('"VITEST"')) fs.writeFileSync(request.sweep, source.replace('"VITEST"', JSON.stringify(index)).replace('"BROWSER"', JSON.stringify(browser)));
   let specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
+  if (request.reloads) {
+    if (!(await import(pathToFileURL(browser).href).catch(() => undefined))?.startTests) return { tests: null };
+    // A worker takes the files of any spec, as long as it is made for them. Some can end early.
+    const isOne = new Set(specs.map((spec) => spec.project)).size === 1;
+    if (isOne) fs.writeFileSync(path.join(request.claims, "one-project"), "");
+    const count = request.workers + SPARE;
+    specs = isOne ? Array.from({ length: count }, (_, at) => specs[at % specs.length]) : specs.flatMap((spec) => Array(count).fill(spec));
+  }
   const shared = specs.filter((spec) => request.spread.includes(spec.moduleId));
   const others = specs.filter((spec) => !shared.includes(spec));
   // Those of several projects would have to be told apart.
@@ -397,6 +422,7 @@ async function answer(request) {
   if ("sweep" in request) return sweep(vitest, request);
   if ("resolve" in request) return resolveAll(vitest, request);
   if ("alike" in request) return alikeOf(vitest, request);
+  if ("reads" in request) return readsOf(vitest, request);
   if ("among" in request) return testsAmong(vitest, request);
   return "list" in request ? list(vitest, request) : run(vitest, request);
 }

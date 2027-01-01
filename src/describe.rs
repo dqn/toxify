@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use crate::github::notice;
 use crate::replace::consecutive;
+use crate::syntax::Lines;
 use crate::text::{group_by, is_space};
 use crate::trials::{Change, Line, Outcome, Trial, Tried, Verdict};
 
@@ -7,6 +10,8 @@ use crate::trials::{Change, Line, Outcome, Trial, Tried, Verdict};
 pub struct Called {
     pub whole: &'static str,
     pub changed: &'static str,
+    /// Whether to sum up the lines that no test runs by file.
+    pub by_file: bool,
 }
 
 /// What was tried, or nothing. Each one that was chosen is shown, and otherwise what survived.
@@ -19,7 +24,17 @@ pub fn describe(lines: &[Tried], chosen: bool, called: &Called) -> String {
     let mut shown = if chosen {
         tried.iter().flat_map(|one| result(one)).collect()
     } else {
-        let mut shown = grouped(survived().filter(|one| !one.line.unchanged), "✗");
+        let of_change: Vec<&Tried> = survived().filter(|one| !one.line.unchanged).collect();
+        let unseen = if called.by_file { lines_no_test_runs(&of_change) } else { HashMap::new() };
+        let mut shown = Vec::new();
+        for (file, found) in group_by(of_change, |one| &one.line.file) {
+            let numbers = unseen.get(file.as_str());
+            if let Some(numbers) = numbers {
+                let (count, named) = (numbers.len(), ranges(numbers.iter().copied().collect()));
+                shown.push(format!(" ✗ {file}:{named} (no test runs these {count} line(s))"));
+            }
+            shown.extend(grouped(found.into_iter().filter(|one| !numbers.is_some_and(|numbers| numbers.contains(&one.line.line))), "✗"));
+        }
         shown.extend(around(survived().filter(|one| one.line.unchanged)));
         shown
     };
@@ -30,6 +45,17 @@ pub fn describe(lines: &[Tried], chosen: bool, called: &Called) -> String {
     shown.extend(sum(&whole, called.whole, "needed", "not needed for the command to pass"));
     shown.extend(sum(&changed, called.changed, "noticed", "not noticed"));
     shown.join("\n") + "\n"
+}
+
+/// The lines of each file of which no test runs anything, where there are several.
+fn lines_no_test_runs<'a>(survived: &[&'a Tried]) -> HashMap<&'a str, Lines> {
+    let by_line = group_by(survived.iter().copied(), |one| (one.line.file.as_str(), one.line.line));
+    let mut found: HashMap<&str, Lines> = HashMap::new();
+    for ((file, line), _) in by_line.iter().filter(|(_, on)| on.iter().all(|one| one.outcome.uncovered)) {
+        found.entry(file).or_default().insert(*line);
+    }
+    found.retain(|_, lines| lines.len() > 1);
+    found
 }
 
 /// A notice for each line of the change that the command passes without, or with a change to.
@@ -82,7 +108,7 @@ fn around<'a>(survived: impl IntoIterator<Item = &'a Tried>) -> Option<String> {
 }
 
 /// Sorted numbers the way <file>:<lines> takes them.
-fn ranges(numbers: Vec<usize>) -> String {
+pub fn ranges(numbers: Vec<usize>) -> String {
     let named =
         consecutive(numbers).into_iter().map(|(start, end)| if start == end { start.to_string() } else { format!("{start}-{end}") });
     named.collect::<Vec<_>>().join(",")

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use indexmap::{IndexMap, IndexSet};
 
@@ -44,7 +45,7 @@ fn default_base(git: &Git) -> Result<String> {
     let remote_head = git.attempt(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).map(|name| name.trim().to_owned());
     let candidates = remote_head.into_iter().chain(["origin/main", "origin/master", "main", "master"].map(str::to_owned));
     let mut found = candidates.filter(|name| git.attempt(&["rev-parse", "--verify", "-q", &format!("{name}^{{commit}}")]).is_some());
-    found.next().ok_or_else(|| Error::exit("no default branch found; name a commit or a <base>..<head> range"))
+    found.next().ok_or_else(|| Error::exit("no default branch found; name a commit with --since or --commit"))
 }
 
 fn merge_base(git: &Git, a: &str, b: &str) -> Result<String> {
@@ -83,9 +84,8 @@ pub fn committed(git: &Git, spec: Option<&str>) -> Result<Range> {
 }
 
 /// What the files in the checkout, committed or not, add to a commit. No commit holds them.
-pub fn in_checkout(git: &Git, since: Option<&str>) -> Result<Base> {
-    let since = since.map_or_else(|| default_base(git), |since| Ok(since.to_owned()))?;
-    let base = merge_base(git, &since, "HEAD")?;
+pub fn in_checkout(git: &Git, since: &str) -> Result<Base> {
+    let base = merge_base(git, since, "HEAD")?;
     Ok(Base { label: format!("the checkout since {since}"), base })
 }
 
@@ -157,21 +157,54 @@ fn kinds(git: &Git, commit: &str, names: &[String]) -> Result<HashMap<String, Fi
     Ok(names.iter().map(|name| (name.clone(), kind(name))).collect())
 }
 
-pub fn read_change(git: &Git, base: &str, head: &str, source: &[String], keep: &[String]) -> Result<Change> {
-    let changed = |args: &[&str]| git.names(&[&["diff", "--no-renames", "--name-only", "-z", base, head], args].concat());
-    let matching = |pathspecs: &[String]| -> Result<HashSet<String>> {
-        if pathspecs.is_empty() {
-            return Ok(HashSet::new());
-        }
-        Ok(changed(&["--"].into_iter().chain(pathspecs.iter().map(String::as_str)).collect::<Vec<_>>())?.into_iter().collect())
-    };
+/// Pathspecs for the files to take for source, and for those to leave out. They count from a directory,
+/// which is relative to the root, or from the root where they match nothing from there.
+pub struct Chosen<'a> {
+    pub directory: &'a Path,
+    pub source: &'a [String],
+    pub exclude: &'a [String],
+}
+
+/// The files of a commit, or those that it has otherwise than `base`, that any of the pathspecs matches.
+fn matching(git: &Git, directory: &Path, pathspecs: &[String], base: &str, head: &str) -> Result<HashSet<String>> {
+    let here = git.within(directory);
+    let mut found = HashSet::new();
+    for pathspec in pathspecs {
+        let names = |git: &Git| git.names(&["diff", "--no-renames", "--no-relative", "--name-only", "-z", base, head, "--", pathspec]);
+        let from_here = if here.root.is_dir() { names(&here)? } else { Vec::new() };
+        found.extend(if from_here.is_empty() { names(git)? } else { from_here });
+    }
+    Ok(found)
+}
+
+/// The files among `names`, all of a commit, that are source: the files to take for it, and no others.
+pub fn sources(git: &Git, commit: &str, names: Vec<String>, chosen: &Chosen) -> Result<Vec<String>> {
+    let (forced, excluded) = among_all(git, commit, chosen)?;
+    let kinds = kinds(git, commit, &names)?;
+    let is_source = |name: &String| !excluded.contains(name) && (forced.contains(name) || kinds[name] == FileKind::Source);
+    Ok(names.into_iter().filter(is_source).collect())
+}
+
+/// The files of a commit that the pathspecs choose: for source, and to leave out.
+pub fn among_all(git: &Git, commit: &str, Chosen { directory, source, exclude }: &Chosen) -> Result<(HashSet<String>, HashSet<String>)> {
+    if source.is_empty() && exclude.is_empty() {
+        return Ok(Default::default());
+    }
+    let nothing = git.run(&["hash-object", "-t", "tree", "/dev/null"])?;
+    let matching = |pathspecs: &[String]| matching(git, directory, pathspecs, nothing.trim(), commit);
+    Ok((matching(source)?, matching(exclude)?))
+}
+
+pub fn read_change(git: &Git, base: &str, head: &str, chosen: &Chosen) -> Result<Change> {
+    let matching = |pathspecs: &[String]| matching(git, chosen.directory, pathspecs, base, head);
     // Each name comes after a letter that tells what happened to the file.
     let listed = git.names(&["diff", "--no-renames", "--name-status", "-z", base, head])?;
     let (letters, all): (Vec<&String>, Vec<String>) = listed.as_chunks().0.iter().map(|[letter, name]| (letter, name.clone())).unzip();
-    let (forced, keep) = (matching(source)?, matching(keep)?);
+    let (forced, excluded) = (matching(chosen.source)?, matching(chosen.exclude)?);
     let kinds = kinds(git, head, &all)?;
-    let is_reverted =
-        |name: &String| !keep.contains(name) && kinds[name] != FileKind::Test && (forced.contains(name) || kinds[name] == FileKind::Source);
+    let is_reverted = |name: &String| {
+        !excluded.contains(name) && kinds[name] != FileKind::Test && (forced.contains(name) || kinds[name] == FileKind::Source)
+    };
     let among = |wanted: &dyn Fn(&String) -> bool| all.iter().filter(|name| wanted(name)).cloned().collect();
 
     let is_there = |(letter, name): &(&&String, &String)| letter.as_str() != "D" && kinds[*name] == FileKind::Test;
@@ -180,7 +213,7 @@ pub fn read_change(git: &Git, base: &str, head: &str, source: &[String], keep: &
     Ok(Change {
         reverted: among(&is_reverted),
         kept: among(&|name| kinds[name] != FileKind::Test && !is_reverted(name)),
-        helpers: among(&|name| kinds[name] == FileKind::Support && !keep.contains(name) && !forced.contains(name)),
+        helpers: among(&|name| kinds[name] == FileKind::Support && !excluded.contains(name) && !forced.contains(name)),
         added_lines: added.into_iter().collect::<Result<_>>()?,
         created: letters.iter().zip(&all).filter(|(letter, _)| letter.as_str() == "A").map(|(_, name)| name.clone()).collect(),
     })

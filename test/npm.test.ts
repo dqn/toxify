@@ -21,7 +21,7 @@ beforeAll(() => {
 afterAll(() => fs.rmSync(dir, { recursive: true }));
 
 test("the npm package runs the program for this system, with its arguments and its exit status", () => {
-  expect(run("--help")).toMatchObject({ status: 0, stdout: expect.stringMatching(/^usage: maomao /), stderr: "" });
+  expect(run("--help")).toMatchObject({ status: 0, stdout: expect.stringMatching(/^usage: maomao <command> /), stderr: "" });
   expect(run("--nope")).toMatchObject({ status: 2, stderr: expect.stringContaining("maomao: Unknown option '--nope'") });
 });
 

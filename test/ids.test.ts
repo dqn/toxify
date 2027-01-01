@@ -13,11 +13,11 @@ describe.concurrent("maomao by ID", () => {
 
   test("lists what it would try, without a command", async ({ expect }) => {
     using repo = new Repo({ "a.js": DOUBLE });
-    const { stdout, status } = await repo.run(["--list", "--json", "a.js:1-3"]);
+    const { stdout, status } = await repo.run(["list", "--json", "a.js:1-3"]);
     expect(status).toBe(0);
     expect(tried(stdout).map(label)).toEqual(["2", "2 n -> true", "2 n -> false", "2 n -> undefined", "3", "3 * -> /", "3 2 -> 3"]);
     expect(tried(stdout).every((one) => /^[0-9a-f]{8}$/.test(one.id) && one.verdict === undefined)).toBe(true);
-    const text = await repo.run(["--list", "a.js:3-4"]);
+    const text = await repo.run(["list", "a.js:3-4"]);
     const known = ids(stdout);
     expect(text.stdout).toBe(
       [
@@ -33,35 +33,35 @@ describe.concurrent("maomao by ID", () => {
 
   test("gives each its own ID, which stays when other lines move", async ({ expect }) => {
     using repo = new Repo({ "a.js": DOUBLE });
-    const first = await repo.run(["--list", "--json", "a.js:1-7"]);
+    const first = await repo.run(["list", "--json", "a.js:1-7"]);
     const all = tried(first.stdout).map(({ id }) => id);
     expect(new Set(all).size).toBe(all.length);
     repo.write({ "a.js": `// Moved.\n\nconst other = [1, 2];\n${DOUBLE}` });
-    const moved = await repo.run(["--list", "--json", "a.js:4-10"]);
+    const moved = await repo.run(["list", "--json", "a.js:4-10"]);
     expect(tried(moved.stdout).map(({ id }) => id)).toEqual(all);
-    const part = await repo.run(["--list", "--json", "a.js:9"]);
+    const part = await repo.run(["list", "--json", "a.js:9"]);
     expect(tried(part.stdout).map(({ id }) => id)).toEqual(all.slice(-tried(part.stdout).length));
-    const sub = await repo.run(["--list", "--json", "a.js:9", "--sub", "2", "--to", "3"]);
+    const sub = await repo.run(["list", "--json", "a.js:9", "--sub", "2", "--to", "3"]);
     expect(tried(sub.stdout).map(({ id }) => id)).toEqual([ids(part.stdout)["9 2 -> 3"]]);
   });
 
   test("keeps the ID of a change over several lines when the indentation changes", async ({ expect }) => {
     const code = "export const twice = (list) => {\n  const more = [\n    1, 2,\n    3, // the last\n  ];\n  return list\n    .filter((n) => n)\n    .map(\n      (n) => n * 2,\n    )\n    .concat(more);\n};\n";
     using repo = new Repo({ "a.js": code });
-    const first = tried((await repo.run(["--list", "--json", "a.js:1-12"])).stdout);
+    const first = tried((await repo.run(["list", "--json", "a.js:1-12"])).stdout);
     expect(first.filter(({ change }) => change && (change.from + change.to).includes("\n"))).toHaveLength(6);
     repo.write({ "a.js": `// Moved.\n${code.replace(/^(?=.)/gm, "\t\t")}`.replaceAll("\n", "\r\n") });
-    const indented = tried((await repo.run(["--list", "--json", "a.js:2-13"])).stdout);
+    const indented = tried((await repo.run(["list", "--json", "a.js:2-13"])).stdout);
     expect(indented.map(({ id }) => id)).toEqual(first.map(({ id }) => id));
   });
 
   test("tries only the ones it is given, and shows the tests that fail", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
-    const list = ids((await repo.run(["--list", "--json", "HEAD"])).stdout);
+    const list = ids((await repo.run(["list", "--json", "--commit", "HEAD"])).stdout);
     const [plus, limit] = [list["5 + -> -"]!, list["3 > -> >="]!];
     const only = ["--only", plus, "--only", limit.slice(0, 6)];
-    const { stdout, status } = await repo.run([...only, "HEAD", "--", "vitest", "run"]);
+    const { stdout, status } = await repo.run(["run", ...only, "--commit", "HEAD", "--", "vitest", "run"]);
     expect(status).toBe(1);
     expect(stdout).toBe(
       [
@@ -76,7 +76,7 @@ describe.concurrent("maomao by ID", () => {
         "",
       ].join("\n"),
     );
-    const json = await repo.run(["--json", "--only", plus, "HEAD"]);
+    const json = await repo.run(["run", "--json", "--only", plus, "--commit", "HEAD"]);
     expect(tried(json.stdout)).toMatchObject([{ id: plus, verdict: "killed", failed: [{ file: "src/add.test.ts", line: 3, name: "adds" }, { line: 6, name: "adds more" }] }]);
     expect(json.status).toBe(0);
   });
@@ -84,15 +84,15 @@ describe.concurrent("maomao by ID", () => {
   test("shows a test file that does not load, with the reporter of the command", async ({ expect }) => {
     using repo = new Repo(base);
     const command = ["src/add.ts:1", "--", "vitest", "run", "--reporter=dot"];
-    const { stdout } = await repo.run(["--json", "--sub-literal", "add =", "--to", "sum =", ...command]);
+    const { stdout } = await repo.run(["run", "--json", "--sub-literal", "add =", "--to", "sum =", ...command]);
     expect(tried(stdout)[0]!.failed![0]).toMatchObject({ file: "src/add.test.ts", line: 3 });
-    const throws = await repo.run(["--json", "--sub", "^export", "--to", "throw 1; export", ...command]);
+    const throws = await repo.run(["run", "--json", "--sub", "^export", "--to", "throw 1; export", ...command]);
     expect(tried(throws.stdout)[0]!.failed).toMatchObject([{ file: "src/add.test.ts", line: 0, name: "" }]);
   });
 
   test("refuses an ID that names nothing, or more than one", async ({ expect }) => {
     using repo = new Repo({ "a.js": DOUBLE });
-    const run = (id: string) => repo.run(["--only", id, "a.js:1-7", "--", "node", "--version"]);
+    const run = (id: string) => repo.run(["run", "--only", id, "a.js:1-7", "--", "node", "--version"]);
     const none = await run("ffffffff");
     expect(none.stderr).toContain("--only ffffffff names nothing in a.js:1-7");
     expect(none.status).toBe(2);
@@ -102,23 +102,23 @@ describe.concurrent("maomao by ID", () => {
   test("tries again what an earlier run noticed, and shows what is lost", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + 'test("throws", () => {\n  expect(() => add(2e15, 1)).toThrow();\n});\n' });
     const command = ["src/add.ts:1-6", "--", "vitest", "run", "src/add.test.ts"];
-    const before = await repo.run(["--json", ...command]);
+    const before = await repo.run(["run", "--json", ...command]);
     const kept = path.join(repo.tmp, "../before.json");
     fs.writeFileSync(kept, before.stdout);
     const noticed = tried(before.stdout).filter(({ verdict }) => verdict === "killed").map(({ id }) => id);
-    const same = await repo.run(["--json", "--again", kept, ...command]);
+    const same = await repo.run(["run", "--json", "--again", kept, ...command]);
     expect(tried(same.stdout).map(({ id, verdict }) => [id, verdict])).toEqual(noticed.map((id) => [id, "killed"]));
     expect(same.status).toBe(0);
 
     repo.write({ "src/add.test.ts": base["src/add.test.ts"], "src/add.ts": GUARDED.replace("a + b", "b + a") });
-    const less = await repo.run(["--again", kept, ...command]);
+    const less = await repo.run(["run", "--again", kept, ...command]);
     expect(less.stdout).toContain(' ✗ src/add.ts:3 if (a > 1e15) throw new Error("too large");');
     expect(less.stdout).not.toContain("✓");
     expect(less.stderr).toMatch(/\d+ of the \d+ that .*before\.json noticed are not in src\/add\.ts:1-6 any more/);
     expect(less.status).toBe(1);
 
-    const wrong = await repo.run(["--again", path.join(repo.dir, "package.json"), ...command]);
-    expect(wrong.stderr).toContain("is not a result of maomao --json");
+    const wrong = await repo.run(["run", "--again", path.join(repo.dir, "package.json"), ...command]);
+    expect(wrong.stderr).toContain("is not a result of maomao run --json");
     expect(wrong.status).toBe(2);
   });
 });

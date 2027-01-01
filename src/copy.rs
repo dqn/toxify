@@ -543,14 +543,26 @@ impl Copy {
         Ok(!self.files_among(&[name.to_owned()])?.is_empty())
     }
 
+    /// The regular files in the commit that the names are of, or that are in the directories they are of.
+    fn files_at<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>> {
+        let args = ["--literal-pathspecs", "ls-files", "-s", "-z", "--"].into_iter().chain(names);
+        let entries = self.git.names(&args.collect::<Vec<_>>())?;
+        Ok(entries.iter().filter_map(|entry| regular_file(entry)).map(str::to_owned).collect())
+    }
+
+    /// The names of the regular files that the commit has in a directory, which is empty for the root.
+    pub fn files_in(&self, directory: &str) -> Result<Vec<String>> {
+        let start = if directory.is_empty() { String::new() } else { format!("{directory}/") };
+        let found = self.files_at([if directory.is_empty() { "." } else { directory }])?;
+        Ok(found.into_iter().filter(|name| name.starts_with(&start)).collect())
+    }
+
     /// The names that are ones of regular files in the commit.
     pub fn files_among(&self, names: &[String]) -> Result<Vec<String>> {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let args = ["--literal-pathspecs", "ls-files", "-s", "-z", "--"].into_iter().chain(names.iter().map(String::as_str));
-        let entries = self.git.names(&args.collect::<Vec<_>>())?;
-        let files: HashSet<&str> = entries.iter().filter_map(|entry| regular_file(entry)).collect();
+        let files: HashSet<String> = self.files_at(names.iter().map(String::as_str))?.into_iter().collect();
         let found: Vec<String> = names.iter().filter(|name| files.contains(name.as_str())).cloned().collect();
         if self.is_partial {
             self.put_from(&self.commit, &found)?;

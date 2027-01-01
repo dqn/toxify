@@ -11,6 +11,7 @@ use oxc_syntax::scope::ScopeFlags;
 
 use crate::edit::Edit;
 use crate::syntax::{parse, parses_with};
+use crate::task::{cores, spread};
 use crate::text::pattern;
 use crate::watch::{Watch, watch_of, watches};
 
@@ -49,6 +50,7 @@ struct Place {
 pattern! {
     BEFORE = r"^\s*$";
     AFTER = r"^[^\S\n]*(//[^\n]*)?\s*$";
+    LOOP = r"\b(while|for|do)\b";
 }
 
 /// Put each edit beside the code that it changes. `ids` has the number of each edit and `first` is that
@@ -62,10 +64,15 @@ pub fn switched(file: &str, text: &str, edits: &[&Edit], ids: &[usize], first: u
     let mut finder = Finder { places: Vec::new(), constants: names.constants(&program), of_module: functions_of(&program) };
     finder.visit_program(&program);
     let watches = watches(&program);
+    let guards = guards(&program);
     let mut within: Vec<Option<usize>> = edits.iter().map(|edit| finder.place_of(text, edit)).collect();
+    let pairs: Vec<(&Edit, Option<&Place>)> =
+        edits.iter().zip(&within).map(|(edit, place)| (*edit, place.map(|place| &finder.places[place]))).collect();
+    let codes = spread(&pairs, cores(), |(edit, place)| place.map(|place| guarded(file, text, place, edit)).unwrap_or_default());
     loop {
         let looks = looks(file, text, &finder.places, (edits, ids), &within, &watches);
-        let result = put(text, &finder.places, (edits, ids), &within, looks, first, out);
+        let inserts = [guards.clone(), looks].concat();
+        let result = put(text, &finder.places, (&codes, ids), &within, inserts, first, out);
         if parse(&Allocator::default(), file, &result.text).is_some() {
             return Some(result);
         }
@@ -101,6 +108,86 @@ fn alone(text: &str, places: &[Place], edit: &Edit, place: Option<usize>) -> Edi
 /// What goes before and after each span.
 type Inserts = Vec<(Span, String, String)>;
 
+/// Where a loop goes on, which tells when it does so for good.
+struct Loops(Inserts);
+
+impl Loops {
+    fn add(&mut self, body: &Statement) {
+        self.0.push(match body {
+            Statement::BlockStatement(block) => {
+                (Span::new(block.span.start + 1, block.span.end - 1), format!("{NAME}_go();"), String::new())
+            }
+            _ => (body.span(), format!("{{{NAME}_go(); "), "}".to_owned()),
+        });
+    }
+}
+
+impl<'a> Visit<'a> for Loops {
+    fn visit_while_statement(&mut self, node: &WhileStatement<'a>) {
+        self.add(&node.body);
+        walk::walk_while_statement(self, node);
+    }
+
+    fn visit_do_while_statement(&mut self, node: &DoWhileStatement<'a>) {
+        self.add(&node.body);
+        walk::walk_do_while_statement(self, node);
+    }
+
+    fn visit_for_statement(&mut self, node: &ForStatement<'a>) {
+        self.add(&node.body);
+        walk::walk_for_statement(self, node);
+    }
+
+    fn visit_for_in_statement(&mut self, node: &ForInStatement<'a>) {
+        self.add(&node.body);
+        walk::walk_for_in_statement(self, node);
+    }
+
+    fn visit_for_of_statement(&mut self, node: &ForOfStatement<'a>) {
+        self.add(&node.body);
+        walk::walk_for_of_statement(self, node);
+    }
+}
+
+fn guards(program: &Program) -> Inserts {
+    let mut loops = Loops(Vec::new());
+    loops.visit_program(program);
+    loops.0
+}
+
+/// The code of a place with the edit made, in which each loop tells that it goes on.
+fn guarded(file: &str, text: &str, place: &Place, edit: &Edit) -> String {
+    let code = changed(text, place, edit);
+    if !LOOP.is_match(&code) {
+        return code;
+    }
+    let whole = edit.apply(text);
+    let start = (place.span.start as usize).min(edit.start);
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, file, &whole).filter(|_| whole[start..].starts_with(&code)) else { return code };
+    let is_within = |(span, ..): &(Span, String, String)| span.start as usize >= start && span.end as usize <= start + code.len();
+    let inserts = guards(&program).into_iter().filter(is_within).collect();
+    with_inserts(&whole[..start + code.len()], start, inserts)
+}
+
+/// The text from an offset, with what goes before and after the spans.
+fn with_inserts(text: &str, mut from: usize, mut inserts: Inserts) -> String {
+    // Outer spans hold the inner ones with all of their changes.
+    inserts.sort_by_key(|(span, ..)| (span.start, Reverse(span.end)));
+    let starts = inserts.iter().enumerate().map(|(order, (span, before, _))| (span.start, 1, order as isize, before));
+    let ends = inserts.iter().enumerate().map(|(order, (span, _, after))| (span.end, 0, -(order as isize), after));
+    let mut in_order: Vec<_> = starts.chain(ends).collect();
+    in_order.sort_by_key(|(at, side, order, _)| (*at, *side, *order));
+    let mut result = String::with_capacity((text.len() - from) * 2);
+    for (at, _, _, code) in in_order {
+        result.push_str(&text[from..at as usize]);
+        result.push_str(code);
+        from = at as usize;
+    }
+    result.push_str(&text[from..]);
+    result
+}
+
 /// Where the code without a change compares its values with those of the changes.
 fn looks(
     file: &str,
@@ -110,26 +197,27 @@ fn looks(
     within: &[Option<usize>],
     watches: &[Watch],
 ) -> Inserts {
-    let mut found: IndexMap<(u32, u32), (Watch, String)> = IndexMap::new();
+    let mut found: IndexMap<(u32, u32), (Watch, usize, String)> = IndexMap::new();
     for ((edit, id), place) in edits.iter().zip(ids).zip(within) {
         // What a constant is gets chosen where it is used.
         let Some(place) = place.map(|place| &places[place]).filter(|place| !matches!(place.kind, Kind::Constant(_))) else { continue };
         if let Some((watch, code)) = watch_of(file, text, watches, place.span, edit) {
-            let (_, others) = found.entry((watch.span.start, watch.span.end)).or_insert((watch, String::new()));
+            let (.., others) = found.entry((watch.span.start, watch.span.end)).or_insert((watch, *id, String::new()));
             others.push_str(&format!("[{id}, () => ({code}\n)], "));
         }
     }
-    let of =
-        |(Watch { span, is_condition }, others)| (span, format!("{NAME}_look(() => ("), format!("\n), {is_condition}, () => [{others}])"));
+    let of = |(Watch { span, is_condition }, key, others)| {
+        (span, format!("{NAME}_look({key}, () => ("), format!("\n), {is_condition}, () => [{others}])"))
+    };
     found.into_values().map(of).collect()
 }
 
 fn put(
     text: &str,
     places: &[Place],
-    (edits, ids): (&[&Edit], &[usize]),
+    (codes, ids): (&[String], &[usize]),
     within: &[Option<usize>],
-    looks: Inserts,
+    others: Inserts,
     first: usize,
     out: &Path,
 ) -> Switched {
@@ -139,16 +227,17 @@ fn put(
             held.entry(*place).or_default().push(edit);
         }
     }
-    let mut inserts = Inserts::new();
+    // What is around a place counts for each of its changes.
+    let mut inserts = others;
     let mut functions = String::new();
     for (number, (place, edits_there)) in held.iter().enumerate() {
         let (place, number) = (&places[*place], first + number);
-        let codes = || edits_there.iter().map(|edit| (ids[*edit], changed(text, place, edits[*edit])));
+        let codes = || edits_there.iter().map(|edit| (ids[*edit], &codes[*edit]));
         let values = |before: &str, after: &str| {
             let others: String = codes().map(|(id, code)| format!(" : {NAME}.on === {id} ? {before}({code}\n){after}")).collect();
             (format!("({NAME}({number}) ? {before}("), format!("\n){after}{others} : 0)"))
         };
-        let statements = |of: &dyn Fn(usize, String) -> String| {
+        let statements = |of: &dyn Fn(usize, &str) -> String| {
             let others: String = codes().map(|(id, code)| format!(" else if ({NAME}.on === {id}) {{{}\n}}", of(id, code))).collect();
             (format!("if ({NAME}({number})) {{"), format!("\n}}{others}"))
         };
@@ -168,7 +257,7 @@ fn put(
                 inserts.extend(uses.iter().map(|used| (*used, format!("({NAME}({number}) ? "), format!("{others} : 0)"))));
             }
             Kind::Statements => {
-                let (before, after) = statements(&|_, code| code);
+                let (before, after) = statements(&|_, code| code.to_owned());
                 inserts.push((place.span, before, after));
             }
             Kind::Function { body, is_generator } => {
@@ -180,21 +269,7 @@ fn put(
             }
         }
     }
-    inserts.extend(looks);
-    // Outer spans hold the inner ones with all of their changes.
-    inserts.sort_by_key(|(span, ..)| (span.start, Reverse(span.end)));
-    let starts = inserts.iter().enumerate().map(|(order, (span, before, _))| (span.start, 1, order as isize, before));
-    let ends = inserts.iter().enumerate().map(|(order, (span, _, after))| (span.end, 0, -(order as isize), after));
-    let mut in_order: Vec<_> = starts.chain(ends).collect();
-    in_order.sort_by_key(|(at, side, order, _)| (*at, *side, *order));
-    let mut result = String::with_capacity(text.len() * 2);
-    let mut from = 0;
-    for (at, _, _, code) in in_order {
-        result.push_str(&text[from..at as usize]);
-        result.push_str(code);
-        from = at as usize;
-    }
-    result.push_str(&text[from..]);
+    let mut result = with_inserts(text, 0, inserts);
     result.push_str(&format!("\n{functions}{}\n", switch(out)));
     let numbers = held.keys().enumerate().map(|(number, place)| (*place, first + number)).collect::<IndexMap<_, _>>();
     Switched { text: result, places: within.iter().map(|place| place.map(|place| numbers[&place])).collect() }
@@ -205,43 +280,62 @@ fn put(
 fn switch(out: &Path) -> String {
     let out = serde_json::to_string(&out.to_string_lossy()).expect("a string is JSON");
     format!(
-        r#"function {NAME}(place) {{
-  let run = globalThis.{NAME}_run;
-  if (!run) {{
-    // In a process that a test started, its environment tells which change is on, and where to note this.
-    const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
-    const [all, file] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
-    const on = new Map(all);
-    const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
-    const seen = new Set();
-    let left = 1e6;
-    const reach = (place) => {{
-      if (!seen.has(place)) note(place);
-      seen.add(place);
-      if (!on.has(place)) return 0;
-      if (left-- < 0) throw new Error("maomao: reached too often");
-      return on.get(place);
-    }};
-    run = globalThis.{NAME}_run = {{ values: new Map(), reach }};
-  }}
-  return ({NAME}.on = run.reach(place)) === 0;
+        r#"var {NAME}_own;
+function {NAME}(place) {{
+  const run = {NAME}_own ?? {NAME}_start();
+  // Most often, it is known already that this is reached, and no change is on here.
+  return run.states[place] === 0 || ({NAME}.on = run.reach(place)) === 0;
+}}
+function {NAME}_start() {{
+  if (globalThis.{NAME}_run) return ({NAME}_own = globalThis.{NAME}_run);
+  // In a process that a test started, its environment tells which change is on, and where to note this.
+  const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
+  const [all, file] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
+  const on = new Map(all);
+  const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
+  const seen = new Set();
+  const states = [];
+  let left = 1e6;
+  const reach = (place) => {{
+    if (!seen.has(place)) note(place);
+    seen.add(place);
+    if (!on.has(place)) return (states[place] = 0);
+    if (left-- < 0) throw new Error("maomao: reached too often");
+    return on.get(place);
+  }};
+  return ({NAME}_own = globalThis.{NAME}_run = {{ values: new Map(), states, reach, go() {{}} }});
 }}
 function {NAME}_value(id, make) {{
-  const {{ values }} = globalThis.{NAME}_run;
+  const {{ values }} = {NAME}_own;
   if (!values.has(id)) values.set(id, make());
   return values.get(id);
 }}
-function {NAME}_look(make, isCondition, others) {{
-  const seen = globalThis.{NAME}_run?.seen;
-  if (!seen) return make();
+function {NAME}_look(key, make, isCondition, others) {{
+  return ({NAME}_own ?? {NAME}_start()).seen === undefined ? make() : {NAME}_compare(key, make, isCondition, others);
+}}
+function {NAME}_compare(key, make, isCondition, others) {{
+  const {{ seen }} = {NAME}_own;
+  // It is no use to go on once none of them is the same, nor worth it in code that runs this often.
+  const count = (seen.get(-key) ?? 0) + 1;
+  if (count > 1000) return make();
+  seen.set(-key, count);
   // Nothing for one that throws, which is never taken for the same.
   const valuesOf = (make) => {{
     try {{ return [make()]; }} catch {{ return []; }}
   }};
   const own = valuesOf(make);
   const isSame = (other) => own.length > 0 && other.length > 0 && (isCondition ? !other[0] === !own[0] : Object.is(other[0], own[0]));
-  for (const [id, change] of others()) seen.set(id, seen.get(id) !== false && isSame(valuesOf(change)));
+  let isOver = true;
+  for (const [id, change] of others()) {{
+    const isStill = count < 1000 && seen.get(id) !== false && isSame(valuesOf(change));
+    seen.set(id, isStill);
+    if (isStill) isOver = false;
+  }}
+  if (isOver) seen.set(-key, 1000);
   return own.length > 0 ? own[0] : make();
+}}
+function {NAME}_go() {{
+  ({NAME}_own ?? {NAME}_start()).go();
 }}
 function {NAME}_named(name, value) {{
   return value.name === "" ? Object.defineProperty(value, "name", {{ value: name, configurable: true }}) : value;
@@ -537,7 +631,7 @@ mod tests {
         let program = format!(
             r#"async function run(name, on) {{
   const reached = new Set();
-  const own = globalThis.__maomao_run = {{ values: new Map(), seen: new Map(), reach: (place) => (reached.add(place), PLACES[on] === place ? on : 0) }};
+  const own = globalThis.__maomao_run = {{ values: new Map(), seen: new Map(), states: [], go() {{}}, reach: (place) => (reached.add(place), PLACES[on] === place ? on : 0) }};
   const seen = [];
   try {{
     const module = await import(name);
@@ -647,7 +741,8 @@ export { SHARED as shared };
         let edits: Vec<&Edit> = trials.iter().map(|trial| &trial.edit).collect();
         let found = switched("m.ts", CODE, &edits, &(1..=edits.len()).collect::<Vec<_>>(), 1, Path::new("out")).unwrap();
         PLACES.set(vec![None]);
-        let seen: Vec<(usize, bool)> = serde_json::from_str(&run(&[(found.text, 0)], "JSON.stringify([...own.seen])")[0]).unwrap();
+        let seen: Vec<(usize, bool)> =
+            serde_json::from_str(&run(&[(found.text, 0)], "JSON.stringify([...own.seen].filter(([id]) => id > 0))")[0]).unwrap();
         let same: Vec<usize> = seen.iter().filter(|(_, is_same)| *is_same).map(|(id, _)| *id).collect();
         assert!(same.len() > 1 && seen.len() > same.len() + 10, "{} of {}", same.len(), seen.len());
         let without = (CODE.to_owned(), 0);
@@ -665,7 +760,7 @@ export { SHARED as shared };
         let edits = [Edit::new(at, at + 11, "word?.length"), Edit::new(at, at + 11, "word.length + 0")];
         let found = switched("m.ts", text, &[&edits[0], &edits[1]], &[1, 2], 1, Path::new("out")).unwrap();
         PLACES.set(vec![None]);
-        assert_eq!(run(&[(found.text, 0)], "JSON.stringify([...own.seen])"), ["[[1,false],[2,false]]"]);
+        assert_eq!(run(&[(found.text, 0)], "JSON.stringify([...own.seen].filter(([id]) => id > 0))"), ["[[1,false],[2,false]]"]);
     }
 
     #[test]
