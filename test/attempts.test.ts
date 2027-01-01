@@ -80,9 +80,10 @@ describe.concurrent("toxify lines without a command", () => {
   });
 
   test("leaves the others out when they would take longer than the budget", async ({ expect }) => {
-    using repo = new Repo({ ...files, "src/old.test.ts": files["src/old.test.ts"].replace("  expect", "  await new Promise((resolve) => setTimeout(resolve, 3000));\n  expect").replace("() =>", "async () =>") });
-    const more = Array.from({ length: 15 }, (_, index) => `export const unused${index} = ${index};\n`).join("");
-    repo.commit({ "src/half.ts": HALF + more, "src/half.test.ts": testOf("expect(half(4)).toBe(2);") });
+    // The other tests take far longer than the budget by themselves, and those of the change far less.
+    const slow = files["src/old.test.ts"].replace("  expect", "  await new Promise((resolve) => setTimeout(resolve, 60_000));\n  expect").replace("() =>", "async () =>").replace("});", "}, 90_000);");
+    using repo = new Repo({ ...files, "src/old.test.ts": slow });
+    repo.commit({ "src/half.ts": HALF, "src/half.test.ts": testOf("expect(half(4)).toBe(2);") });
     const { stdout, stderr } = await repo.run(["lines", "--whole-lines", "--json", "--budget", "8", "HEAD"]);
     expect(verdicts(stdout)).toMatchObject({ "src/half.ts:2": "survived", "src/half.ts:3": "killed" });
     expect(stderr).toContain("not tried with the other tests that use them, over the budget of 8s");
