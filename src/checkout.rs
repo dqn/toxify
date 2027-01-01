@@ -11,8 +11,8 @@ pub struct Checkout {
     pub git: Git,
     /// The current directory, by its real path.
     pub cwd: PathBuf,
-    /// The root as the shell names it, where that is through a link.
-    named: Option<PathBuf>,
+    /// A directory as the shell names it through a link, and what it is, relative to the root.
+    named: Option<(PathBuf, PathBuf)>,
 }
 
 impl Checkout {
@@ -21,13 +21,15 @@ impl Checkout {
         forget_hook_repository();
         let cwd = fs::canonicalize(env::current_dir()?)?;
         let git = Git::containing(&cwd)?;
-        let named = env::var_os("PWD").and_then(|shown| named_root(Path::new(&shown), &cwd, &git.root));
+        let named = env::var_os("PWD").and_then(|shown| named_by_shell(Path::new(&shown), &cwd, &git.root));
         Ok(Self { git, cwd, named })
     }
 
-    /// The full paths of the root: the real one, and the one the shell names it by.
-    pub fn roots(&self) -> Vec<&Path> {
-        [Some(self.git.root.as_path()), self.named.as_deref()].into_iter().flatten().collect()
+    /// The full paths that lead into the checkout, each with what it is, relative to the root: the root
+    /// itself, and a directory as the shell names it.
+    pub fn names(&self) -> Vec<(&Path, &Path)> {
+        let named = self.named.as_ref().map(|(name, within)| (name.as_path(), within.as_path()));
+        [(self.git.root.as_path(), Path::new(""))].into_iter().chain(named).collect()
     }
 
     /// The current directory, relative to the root.
@@ -50,11 +52,13 @@ impl Checkout {
     }
 }
 
-/// The root as a shell names it that shows the current directory as `shown`, unless that is its real path.
-fn named_root(shown: &Path, cwd: &Path, root: &Path) -> Option<PathBuf> {
-    let leads_to = |path: &Path, real: &Path| fs::canonicalize(path).is_ok_and(|found| found == real);
-    if !shown.is_absolute() || !leads_to(shown, cwd) {
+/// The topmost directory of the checkout as a shell names it that shows the current directory as
+/// `shown`, with what it is, relative to the root, unless that is its real path.
+fn named_by_shell(shown: &Path, cwd: &Path, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !shown.is_absolute() || fs::canonicalize(shown).ok()? != cwd {
         return None;
     }
-    shown.ancestors().find(|dir| leads_to(dir, root)).filter(|dir| *dir != root).map(|dir| dir.components().collect())
+    let inside = |dir: &Path| Some(relative(root, &fs::canonicalize(dir).ok()?)).filter(|within| !is_outside(within));
+    let (dir, within) = shown.ancestors().map_while(|dir| Some((dir, inside(dir)?))).last()?;
+    (dir != root.join(&within)).then(|| (dir.components().collect(), within))
 }

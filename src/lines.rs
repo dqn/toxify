@@ -110,7 +110,7 @@ fn choose(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<Base>) 
 }
 
 fn judge(asked: &Asked, attempts: &Attempts, here: &Checkout, committed: Option<Base>) -> Result<i32> {
-    let command = asked.command(&here.roots());
+    let command = asked.command(&here.names());
     attempts.prepare(command.as_ref());
     let copy = Arc::clone(&attempts.first()?.copy);
     let Chosen { found, to_try, trials } = choose(asked, &copy, here, committed)?;

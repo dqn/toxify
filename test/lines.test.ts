@@ -120,15 +120,18 @@ describe.concurrent("karaburi lines", () => {
     }
 
     // A shell that came through a link names the checkout by another path than the real one.
-    const link = path.join(repo.dir, "../link");
+    const [link, below] = [path.join(repo.dir, "../link"), path.join(repo.dir, "../below")];
     fs.symlinkSync(repo.dir, link);
+    fs.symlinkSync(path.join(repo.dir, "a b"), below);
     const linked = path.join(link, "a b/x.txt");
-    for (const [target, named] of [
-      ["a b/x.txt", linked],
-      ["a b/x.txt", file],
-      [linked, linked],
+    for (const [from, target, named] of [
+      [link, "a b/x.txt", linked],
+      [link, "a b/x.txt", file],
+      [link, linked, linked],
+      [below, "x.txt", path.join(below, "x.txt")],
     ] as const) {
-      const { stdout } = await repo.run(["lines", "--json", `${target}:1-2`, "--", "node", "-e", check, named], "../link", { PWD: link });
+      const command = ["--", "node", "-e", check, named];
+      const { stdout } = await repo.run(["lines", "--json", `${target}:1-2`, ...command], path.relative(repo.dir, from), { PWD: from });
       expect(verdicts(stdout), `${target} ${named}`).toEqual({ "a b/x.txt:1": "survived", "a b/x.txt:2": "killed" });
     }
   });

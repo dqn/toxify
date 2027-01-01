@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -9,7 +9,7 @@ use crate::args::{Args, Spec, flag, parse, value};
 use crate::batch::Batch;
 use crate::bench::Command;
 use crate::errors::{Error, Result};
-use crate::paths::text as path_text;
+use crate::paths::{normalize, text as path_text};
 use crate::replace::{Replacement, read_replacements};
 use crate::text::pattern;
 
@@ -188,13 +188,19 @@ impl Asked {
         Ok(Some(Self { args, commits, targets, skip, replacements, given, timeout, budget, jobs, again, batch }))
     }
 
-    /// The command, if there is one, for a copy of the checkout that has these full paths.
-    pub fn command(&self, roots: &[&Path]) -> Option<Command> {
+    /// The command, if there is one, for a copy of the checkout. `names` are the full paths that lead
+    /// into the checkout, each with what it is, relative to the root.
+    pub fn command(&self, names: &[(&Path, &Path)]) -> Option<Command> {
         if self.given.is_empty() {
             return None;
         }
-        let (roots, words): (Vec<String>, _) = (roots.iter().map(|root| path_text(root)).collect(), self.given.clone());
-        let words = Arc::new(move |copy: &Path| words.iter().map(|word| in_copy(word, &roots, &path_text(copy))).collect());
+        let names: Vec<(String, PathBuf)> = names.iter().map(|(name, within)| (path_text(name), within.to_path_buf())).collect();
+        let words = self.given.clone();
+        let words = Arc::new(move |copy: &Path| {
+            let place = |within: &Path| path_text(&normalize(&copy.join(within)));
+            let places: Vec<(&str, String)> = names.iter().map(|(name, within)| (name.as_str(), place(within))).collect();
+            words.iter().map(|word| in_copy(word, &places)).collect()
+        });
         Some(Command { words, tests: None })
     }
 }
@@ -234,16 +240,17 @@ fn noticed_in(file: &str) -> Result<HashSet<String>> {
     Ok(lines.iter().filter(is_noticed).filter_map(|line| line["id"].as_str().map(str::to_owned)).collect())
 }
 
-/// `word` of a command, with each full path of the checkout replaced by that of its copy.
-fn in_copy(word: &str, roots: &[String], copy: &str) -> String {
+/// `word` of a command, with each full path into the checkout replaced by that of the same place in
+/// its copy.
+fn in_copy(word: &str, places: &[(&str, String)]) -> String {
     let goes_on = |after: &str| after.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
     let mut replaced = String::new();
     let mut rest = word;
     while let Some(first) = rest.chars().next() {
         // One of the paths can start with another: the longest that ends there is the one that is meant.
-        let ends = roots.iter().filter_map(|root| rest.strip_prefix(root.as_str())).filter(|after| !goes_on(after));
-        match ends.min_by_key(|after| after.len()) {
-            Some(after) => {
+        let ends = places.iter().filter_map(|(name, copy)| Some((rest.strip_prefix(name)?, copy))).filter(|(after, _)| !goes_on(after));
+        match ends.min_by_key(|(after, _)| after.len()) {
+            Some((after, copy)) => {
                 replaced += copy;
                 rest = after;
             }
@@ -271,20 +278,22 @@ mod tests {
         for (word, replaced) in
             [("/a/b", "/c"), ("--x=/a/b/d:/a/b", "--x=/c/d:/c"), ("/a/b-old/x", "/a/b-old/x"), ("/a/b.x /a/b", "/a/b.x /c"), ("x", "x")]
         {
-            assert_eq!(in_copy(word, &["/a/b".to_owned()], "/c"), replaced);
+            assert_eq!(in_copy(word, &[("/a/b", "/c".to_owned())]), replaced);
         }
         // The real path can end with the one that a link gives, as /private/tmp does with /tmp.
-        let roots = ["/real/a/b", "/a/b"].map(str::to_owned);
+        let both = |copy: &str| ["/real/a/b", "/a/b"].map(|root| (root, copy.to_owned()));
         for (word, replaced) in [
             ("/a/b/d", "/c/d"),
             ("/real/a/b/d:/a/b", "/c/d:/c"),
             ("/real/a/b-old/x /a/b", "/real/a/b-old/x /c"),
             ("/a/b.x:/real/a/b", "/a/b.x:/c"),
         ] {
-            assert_eq!(in_copy(word, &roots, "/c"), replaced);
+            assert_eq!(in_copy(word, &both("/c")), replaced);
         }
         // The copy can be in the checkout.
-        assert_eq!(in_copy("/real/a/b/d", &roots, "/a/b/c"), "/a/b/c/d");
+        assert_eq!(in_copy("/real/a/b/d", &both("/a/b/c")), "/a/b/c/d");
+        // A link can lead below the root.
+        assert_eq!(in_copy("/e/x:/a/b/d/x", &[("/a/b", "/c".to_owned()), ("/e", "/c/d".to_owned())]), "/c/d/x:/c/d/x");
     }
 
     #[test]
