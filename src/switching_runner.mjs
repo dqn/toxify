@@ -179,6 +179,8 @@ class SwitchingRunner extends Runner {
   }
 
   onBeforeTryTask(test, options) {
+    // Before Vitest 5, a test that failed once stays failed for the runs after it.
+    test.result.state = "run";
     test.result.errors = undefined;
     if (test.result.attempts) test.result.attempts.length = 0;
     super.onBeforeTryTask(test, options);
