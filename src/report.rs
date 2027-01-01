@@ -5,7 +5,7 @@ use std::fs;
 use indexmap::IndexMap;
 
 use crate::args::{Spec, flag, parse};
-use crate::errors::{Error, Result, print};
+use crate::errors::{Error, Result, log, print};
 use crate::git::Git;
 use crate::log::{LogRecord, LoggedTest};
 use crate::tests_added::HELP;
@@ -107,8 +107,32 @@ impl Summary {
     }
 }
 
-fn read_records(text: &str) -> serde_json::Result<Vec<LogRecord>> {
-    text.lines().filter(|line| !line.is_empty()).map(serde_json::from_str).collect()
+/// The records in the text of a log, and what is wrong with each other line, by its number.
+fn read_records(text: &str) -> (Vec<LogRecord>, Vec<(usize, serde_json::Error)>) {
+    let (mut records, mut others) = (Vec::new(), Vec::new());
+    for (index, line) in text.lines().enumerate().filter(|(_, line)| !line.is_empty()) {
+        match serde_json::from_str(line) {
+            Ok(record) => records.push(record),
+            Err(error) => others.push((index + 1, error)),
+        }
+    }
+    (records, others)
+}
+
+/// The records in a log. It tells which lines it leaves out: a run that is stopped while it writes
+/// can cut one, also within a character.
+fn records_in(file: &str) -> Result<Vec<LogRecord>> {
+    let text = fs::read(file).map_err(|error| Error::cannot_read(file, error))?;
+    let (records, others) = read_records(&String::from_utf8_lossy(&text));
+    let Some((first, error)) = others.first() else { return Ok(records) };
+    // Each line is read by itself, so the line that the error counts is always the first.
+    let why = format!("line {first}: {}", error.to_string().replace(" at line 1 column ", " at column "));
+    if records.is_empty() {
+        return Err(Error::exit(format!("{file} is not a log that --log wrote: {why}")));
+    }
+    let numbers: Vec<_> = others.iter().map(|(number, _)| number.to_string()).collect();
+    log(format!("left out, not a record that --log wrote: line(s) {} of {file} ({why})", numbers.join(", ")));
+    Ok(records)
 }
 
 /// Print what came of the tests that the runs in a log judged.
@@ -120,8 +144,7 @@ pub fn print_report(given: &[String]) -> Result<i32> {
     }
     let files: Vec<_> = args.positionals.iter().chain(args.rest.iter().flatten()).collect();
     let [file] = files[..] else { return Err(Error::Usage("report takes the file that --log wrote".to_owned())) };
-    let text = fs::read_to_string(file).map_err(|error| Error::cannot_read(file, error))?;
-    let records = read_records(&text).map_err(|error| Error::cannot_read(file, error))?;
+    let records = records_in(file)?;
     let known = RefCell::new(HashMap::new());
     let is_pushed = |repository: &str, head: &str| {
         *known.borrow_mut().entry((repository.to_owned(), head.to_owned())).or_insert_with(|| {
@@ -213,7 +236,7 @@ mod tests {
     #[test]
     fn reads_a_verdict_that_only_an_earlier_version_gives() {
         let line = r#"{"at":"","repository":"","branch":null,"directory":"","head":"","tests":[{"file":"a","name":"b","verdict":"ignored"}],"exit":0,"ms":1}"#;
-        let found = sum_up(read_records(&format!("{line}\n")).unwrap(), |_, _| false);
+        let found = sum_up(read_records(&format!("{line}\n")).0, |_, _| false);
         assert_eq!((found.judged, found.open.len(), found.times), (1, 0, vec![1]));
     }
 
