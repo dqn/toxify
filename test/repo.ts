@@ -6,7 +6,7 @@ import path from "node:path";
 const project = path.resolve(import.meta.dirname, "..");
 const cli = path.join(project, "target/release/karaburi");
 /** The installed packages of each repository: this project's, or those of another Vitest to run the tests with. */
-const modules = process.env.KARABURI_TEST_MODULES ?? path.join(project, "node_modules");
+const modules = process.env.KARABURI_TEST_MODULES || path.join(project, "node_modules");
 
 export type Result = { status: number | null; stdout: string; stderr: string };
 
