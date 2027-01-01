@@ -18,7 +18,7 @@ use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
 use crate::paths::{find_up, name_in, text};
 use crate::probe::{Probe, probed};
-use crate::sweep::{self, Notes, Pair, Plan, Spread, Swept};
+use crate::sweep::{self, Load, Notes, Pair, Plan, Spread, Swept};
 use crate::switched::switched;
 use crate::syntax::is_parsed;
 use crate::text::{distinct, group_by};
@@ -283,6 +283,17 @@ struct Loading<'a> {
     command: &'a Command,
     swept: &'a Swept,
     options: &'a RunOptions,
+    /// Whether to run every test of a file, also the ones that do not reach the trial.
+    is_whole: bool,
+}
+
+impl Loading<'_> {
+    /// The tests of the file to leave out with all of the trials on, which are counted from 1.
+    fn spare(&self, ids: &[usize], name: &str) -> HashSet<String> {
+        let of = |id: &usize| self.swept.spare.get(&(address(&self.trials[id - 1]), name.to_owned())).cloned().unwrap_or_default();
+        let all = ids.iter().filter(|_| !self.is_whole).map(of);
+        all.reduce(|one, other| &one & &other).unwrap_or_default()
+    }
 }
 
 /// The changes and test files to load with them, where `may_share` tells for which of them others can be on
@@ -547,6 +558,7 @@ impl Bench {
         self.switch_back(&mut state, &switching)?;
         if let Ran::Done(swept) = &mut swept {
             swept.passed = swept.passed.drain().map(|(index, name)| (address(&trials[index]), name)).collect();
+            swept.spare = swept.spare.drain().map(|((index, name), tests)| ((address(&trials[index]), name), tests)).collect();
             self.find_alike(&state, trials, &switching.places, swept)?;
         }
         Ok(swept)
@@ -643,11 +655,22 @@ impl Bench {
         let mut state = self.state.lock().unwrap();
         let plan = Plan::new(&self.copy.dir, None)?;
         let switching = self.switch(&mut state, &plan, trials)?;
-        let loading = Loading { plan, trials, places: &switching.places, command, swept, options };
+        let mut loading = Loading { plan, trials, places: &switching.places, command, swept, options, is_whole: false };
         let workers = options.workers.unwrap_or(*WORKERS);
         self.load_shared(&mut state, &loading, &mut found)?;
         let unsure = found.clone();
         while self.load_with(&mut state, &loading, workers, &mut found)? {}
+        // A test can need those before it. So what fails without some of the others has to fail with all.
+        let is_in_part =
+            |index: usize, failures: &[Failure]| failures.iter().any(|failure| !loading.spare(&[index + 1], &failure.file).is_empty());
+        let in_part: Vec<usize> = (0..found.len())
+            .filter(|index| matches!(&found[*index], sweep::Noticed::By(failures) if is_in_part(*index, failures)))
+            .collect();
+        loading.is_whole = true;
+        if !in_part.is_empty() {
+            in_part.iter().for_each(|index| found[*index] = unsure[*index].clone());
+            while self.load_with(&mut state, &loading, workers, &mut found)? {}
+        }
 
         // A test file can also fail for running beside itself, such as when it needs a port. So what
         // failed has to fail again while nothing else runs.
@@ -702,9 +725,14 @@ impl Bench {
 
     fn run_pairs(&self, state: &mut State, loading: &Loading, workers: usize, pairs: Vec<Pair>) -> Result<(Notes, Ran<Sweep>)> {
         let Loading { plan, places, command, swept, options, .. } = loading;
-        plan.write(&self.copy.dir, places, options.every_failure, &pairs, None)?;
-        let took = pairs.iter().map(|(_, name)| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
-        let command = Command { tests: Some(pairs.into_iter().map(|(_, name)| name).collect()), ..(*command).clone() };
+        let with_spare = |pair: Pair| {
+            let spare = loading.spare(&pair.0, &pair.1);
+            (pair, spare)
+        };
+        let loads: Vec<Load> = pairs.into_iter().map(with_spare).collect();
+        plan.write(&self.copy.dir, places, options.every_failure, &loads, None)?;
+        let took = loads.iter().map(|((_, name), _)| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
+        let command = Command { tests: Some(loads.into_iter().map(|((_, name), _)| name).collect()), ..(*command).clone() };
         let options = RunOptions { workers: Some(workers), ..(*options).clone() };
         let ran = self.run_sweep(state, plan, (took * 10.0) as usize + 15_000, None, &command, &options)?;
         Ok((Notes::read(&self.copy.dir, &plan.read()), ran))

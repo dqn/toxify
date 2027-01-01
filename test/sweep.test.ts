@@ -89,6 +89,42 @@ test("starts", () => expect(state).toBe("started"));`,
     expect(stderr).toMatch(/making sure of \d+ of them, with test files that load again/);
   });
 
+  const SIZES = `export const sizeOf = (name: string) => {
+  if (name === "small") return 1;
+  return name.length > 3 ? 5 : 0;
+};
+`;
+  /** The first test takes long, and leaves something for the second one where `state` is what that asks for. */
+  const lasting = (runs: string, state: string) => testOf(
+    'import { appendFileSync } from "node:fs";\nimport { sizeOf } from "./size.ts";',
+    `let state = "";
+test("prepares", async () => {
+  appendFileSync(${JSON.stringify(runs)}, "x");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  state = "ready";
+});
+test("knows sizes", () => {
+  expect([${state}, sizeOf("small"), sizeOf("large")]).toEqual([${state && '"ready"'}, 1, 5]);
+});`,
+  );
+
+  test("loads a file that takes long again without the tests that do not reach what survives", async ({ expect }) => {
+    using repo = new Repo({ "src/size.ts": SIZES });
+    const runs = `${repo.dir}-runs`;
+    repo.write({ "src/size.test.ts": lasting(runs, "") });
+    const { stdout } = await repo.run(["lines", "--json", "src/size.ts:1-4", "--", "vitest", "run"]);
+    expect(changes(stdout)).toMatchObject({ "2: 1 -> 2": "killed", "3: 0 -> 1": "survived", "3: 5 -> 6": "killed" });
+    expect(fs.readFileSync(runs, "utf8")).toBe("x");
+  });
+
+  test("does not take it for noticing a change that a test fails without the ones before it", async ({ expect }) => {
+    using repo = new Repo({ "src/size.ts": SIZES });
+    repo.write({ "src/size.test.ts": lasting(`${repo.dir}-runs`, "state") });
+    const { stdout, stderr } = await repo.run(["lines", "--json", "src/size.ts:1-4", "--", "vitest", "run"]);
+    expect(changes(stdout)).toMatchObject({ "2: 1 -> 2": "killed", "3: 0 -> 1": "survived", "3: 5 -> 6": "killed" });
+    expect(stderr).not.toContain("by themselves");
+  });
+
   test("does not take it for noticing a change that a test file fails beside itself", async ({ expect }) => {
     using repo = new Repo({
       "src/size.ts": 'const sizes = new Map([["small", 1], ["large", 5], ["huge", 9]]);\nexport const sizeOf = (name: string) => sizes.get(name);\n',

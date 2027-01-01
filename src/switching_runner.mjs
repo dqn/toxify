@@ -227,7 +227,7 @@ class SwitchingRunner extends Runner {
     if (own.step === "before") {
       own.took = performance.now() - own.started;
       own.limit = own.took * PATIENCE.times + PATIENCE.more;
-      note("test", this.file, Math.round(own.took), [...reached]);
+      note("test", this.file, Math.round(own.took), [...reached], test.id);
       if (isFailed) {
         note("failing", this.file);
         own.step = "over";
@@ -276,6 +276,8 @@ class SwitchingRunner extends Runner {
 class LoadingRunner extends Runner {
   file = "";
   ids = [];
+  /** The tests to leave out. */
+  spare = [];
   /** Whether what comes next says nothing more. */
   isOver = false;
   isNoticed = false;
@@ -295,11 +297,12 @@ class LoadingRunner extends Runner {
 
   /** Each worker takes others of the changes to try with its file. */
   claim() {
-    for (const [index, [ids, file]] of plan.pairs.entries()) {
+    for (const [index, [ids, file, spare]] of plan.pairs.entries()) {
       const open = ids.filter(isOpen);
       if (file !== this.file || open.length === 0) continue;
       try {
         fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
+        this.spare = spare;
         return open;
       } catch {}
     }
@@ -324,7 +327,7 @@ class LoadingRunner extends Runner {
 
   async onBeforeRunTask(test) {
     await super.onBeforeRunTask(test);
-    if (this.isOver) test.mode = "skip";
+    if (this.isOver || this.spare.includes(test.id)) test.mode = "skip";
   }
 
   async onAfterRunTask(test) {
@@ -702,7 +705,7 @@ class SpreadRunner extends Runner {
       note("with", this.file, this.id, number, reached.has(plan.places[this.id]));
     } else if (this.from !== undefined) {
       this.board.put(`took-${number}`, { took, reached: [...reached], memory: this.memory });
-      note("before", this.file, 0, number, Math.round(took), [...reached]);
+      note("before", this.file, 0, number, Math.round(took), [...reached], test.id);
     } else if (!this.isLead && this.board.has(`met-${number}`) && took * 2 < this.limitOf(number)) {
       // One that takes long as others run could have run out of time with a change for that alone.
       note("again", this.file, 0, String(number));

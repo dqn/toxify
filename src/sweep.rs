@@ -12,7 +12,7 @@ use crate::vitest::{Failure, in_order, ran_out_of_time};
 
 const RUNNER: &str = include_str!("switching_runner.mjs");
 
-/// How long the tests of a file may take for it to be cheap to load again, in milliseconds.
+/// How long the tests of a file may take for it to be cheap to run all of them again, in milliseconds.
 const LONG: f64 = 1000.0;
 
 /// What came of a change in one run of tests that turned on one after another.
@@ -45,6 +45,8 @@ pub struct Swept {
     /// The test files that pass with a change when it is turned on after they loaded. A change is told by
     /// its number, counted from 0, and by the address of its trial once that is known.
     pub passed: HashSet<(usize, String)>,
+    /// The tests to leave out when a file loads again with a change: they do not reach it, and take long.
+    pub spare: HashMap<(usize, String), HashSet<String>>,
 }
 
 /// Where a byte for each change, of which the first is for none, tells whether a test noticed it (1), or
@@ -120,6 +122,9 @@ impl Spread {
 /// Changes, counted from 1, and a test file to load with all of them on.
 pub type Pair = (Vec<usize>, String);
 
+/// The same with the tests to leave out.
+pub type Load = (Pair, HashSet<String>);
+
 /// What the runner reads.
 #[derive(Serialize)]
 struct Contents<'a> {
@@ -131,8 +136,9 @@ struct Contents<'a> {
     changes: Vec<Vec<usize>>,
     /// Whether to go on with a change that a test noticed.
     every: bool,
-    /// When there are any, each worker takes one, of which it notes that in the directory `claims`.
-    pairs: Vec<(&'a [usize], PathBuf)>,
+    /// When there are any, each worker takes one, of which it notes that in the directory `claims`. Each has
+    /// the tests to leave out.
+    pairs: Vec<(&'a [usize], PathBuf, &'a HashSet<String>)>,
     claims: &'a Path,
     spread: Option<&'a Spread>,
 }
@@ -158,9 +164,9 @@ impl Plan {
         &self.log
     }
 
-    /// Get ready for a run. `places` has the place of each change. With `pairs`, each run of a test file
+    /// Get ready for a run. `places` has the place of each change. With `loads`, each run of a test file
     /// has the change on from the start.
-    pub fn write(&self, root: &Path, places: &[Option<usize>], every: bool, pairs: &[Pair], spread: Option<&Spread>) -> Result<()> {
+    pub fn write(&self, root: &Path, places: &[Option<usize>], every: bool, loads: &[Load], spread: Option<&Spread>) -> Result<()> {
         let most = places.iter().flatten().max().copied().unwrap_or(0);
         let mut changes = vec![Vec::new(); most + 1];
         for (index, place) in places.iter().enumerate() {
@@ -173,7 +179,7 @@ impl Plan {
         fs::write(&self.log, "")?;
         let _ = fs::remove_dir_all(&self.claims);
         fs::create_dir(&self.claims)?;
-        let pairs = pairs.iter().map(|(ids, name)| (ids.as_slice(), root.join(name))).collect();
+        let pairs = loads.iter().map(|((ids, name), spare)| (ids.as_slice(), root.join(name), spare)).collect();
         let contents = Contents { log: &self.log, noticed: &self.noticed, places, changes, every, pairs, claims: &self.claims, spread };
         fs::write(&self.plan, serde_json::to_vec(&contents).expect("the plan is JSON"))?;
         Ok(())
@@ -236,8 +242,16 @@ impl SpreadNotes {
     }
 }
 
+/// A test that ran without a change.
+struct TestNotes {
+    id: String,
+    took: f64,
+    reached: HashSet<usize>,
+}
+
 #[derive(Default)]
 struct FileNotes {
+    tests: Vec<TestNotes>,
     took: f64,
     ran: usize,
     has_ended: bool,
@@ -249,6 +263,32 @@ struct FileNotes {
     spoilt: bool,
 }
 
+impl FileNotes {
+    fn add(&mut self, id: &str, took: f64, reached: Vec<usize>) {
+        self.took += took;
+        self.ran += 1;
+        self.reached.extend(&reached);
+        self.tests.push(TestNotes { id: id.to_owned(), took, reached: reached.into_iter().collect() });
+    }
+
+    /// The longest of the tests that do not reach the place, as long as the others take long too.
+    fn spare(&self, place: usize) -> HashSet<String> {
+        if !self.has_ended || self.spoilt || self.is_failing || self.outside.contains(&place) || !self.reached.contains(&place) {
+            return HashSet::new();
+        }
+        let mut others: Vec<&TestNotes> = self.tests.iter().filter(|test| !test.reached.contains(&place)).collect();
+        others.sort_by(|one, other| other.took.total_cmp(&one.took));
+        let mut left: f64 = others.iter().map(|test| test.took).sum();
+        let is_over = |test: &&&TestNotes| {
+            left > LONG && {
+                left -= test.took;
+                true
+            }
+        };
+        others.iter().take_while(is_over).map(|test| test.id.clone()).collect()
+    }
+}
+
 impl Swept {
     /// Add what other test files say, apart from the changes.
     pub fn add(&mut self, other: Self) {
@@ -257,6 +297,7 @@ impl Swept {
         self.reached.extend(other.reached);
         self.ran += other.ran;
         self.passed.extend(other.passed);
+        self.spare.extend(other.spare);
     }
 }
 
@@ -294,11 +335,7 @@ impl Notes {
             let spread = own.spread.entry(name.clone()).or_default();
             let notes = own.files.entry(name.clone()).or_default();
             match kind {
-                "test" => {
-                    notes.took += entry[2].as_f64().unwrap_or(0.0);
-                    notes.ran += 1;
-                    notes.reached.extend(numbers(3));
-                }
+                "test" => notes.add(entry[4].as_str().unwrap_or_default(), entry[2].as_f64().unwrap_or(0.0), numbers(3)),
                 "failing" => notes.is_failing = true,
                 "late" => own.late.extend(number(2)),
                 // One that the file does not reach then says nothing.
@@ -306,9 +343,7 @@ impl Notes {
                 "spoilt" => notes.spoilt = true,
                 "tests" => spread.tests = number(3),
                 "before" => {
-                    notes.took += entry[4].as_f64().unwrap_or(0.0);
-                    notes.ran += 1;
-                    notes.reached.extend(numbers(5));
+                    notes.add(entry[6].as_str().unwrap_or_default(), entry[4].as_f64().unwrap_or(0.0), numbers(5));
                     spread.before.extend(number(3).map(|test| (test, numbers(5).into_iter().collect())));
                 }
                 "again" => spread.again.extend([entry[3].to_string()]),
@@ -443,8 +478,14 @@ impl Notes {
             let tried = places.iter().enumerate().filter(|(_, place)| place.as_ref().is_some_and(is_tried));
             passed.extend(tried.filter(|(index, _)| !notes.noticed.contains_key(&(index + 1))).map(|(index, _)| (index, name.clone())));
         }
+        let mut spare = HashMap::new();
+        for (name, notes) in self.files.iter().filter(|(_, notes)| notes.took > LONG) {
+            let of = |(index, place): (usize, &Option<usize>)| Some(((index, name.clone()), notes.spare((*place)?)));
+            spare.extend(places.iter().enumerate().filter_map(of).filter(|(_, tests)| !tests.is_empty()));
+        }
         Swept {
             passed,
+            spare,
             changes: places.iter().enumerate().map(of).collect(),
             took: self.files.iter().map(|(name, notes)| (name.clone(), notes.took)).collect(),
             failing: tests.iter().filter(|name| failing(name)).cloned().collect(),
@@ -476,6 +517,26 @@ mod tests {
         assert!(matches!(&found[0], Noticed::Unsure(tests) if tests[..] == ["all.test.ts", "quick.test.ts"]), "{found:?}");
         assert!(matches!(&found[1], Noticed::Unsure(tests) if tests[..] == ["one.test.ts"]), "{found:?}");
         assert!(matches!(found[2], Noticed::Not { is_reached: false }), "{found:?}");
+    }
+
+    #[test]
+    fn leaves_out_the_longest_tests_that_do_not_reach_a_change_when_a_file_loads_again() {
+        let log = r#"["test","/copy/all.test.ts",900,[1],"reaches"]
+["test","/copy/all.test.ts",2000,[2],"long"]
+["test","/copy/all.test.ts",700,[],"shorter"]
+["test","/copy/all.test.ts",600,[3],"shortest"]
+["end","/copy/all.test.ts",[4]]
+["test","/copy/one.test.ts",1500,[1],"only"]
+["end","/copy/one.test.ts",[]]
+["test","/copy/quick.test.ts",5,[1],"one"]
+["test","/copy/quick.test.ts",900,[],"two"]
+["end","/copy/quick.test.ts",[]]
+"#;
+        let tests = ["all", "one", "quick"].map(|name| format!("{name}.test.ts"));
+        let swept = Notes::read(Path::new("/copy"), log).sum_up(&[Some(1), Some(4), None], &tests, true);
+        // What the loading of the file reaches can matter to every test.
+        let expected = [((0, tests[0].clone()), HashSet::from(["long", "shorter"].map(str::to_owned)))];
+        assert_eq!(swept.spare, HashMap::from(expected));
     }
 
     #[test]

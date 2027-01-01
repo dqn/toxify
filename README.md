@@ -217,10 +217,11 @@ left out as they go on.
 A test that passes with a change can do so for what an earlier one left, such
 as in a cache, and code that runs as a module loads has run by then. So what survives counts only after
 the test files that reach it load with the change on from the start, in workers of their own. Of the
-files that take more than a second, only the one that runs the most of the code does so. A file first
-loads with all of those changes on at once, and with each one only where that fails or one change hides
-another. What fails there has to fail again with nothing else running, since a test file can fail for
-running beside itself.
+files that take more than a second, only the one that runs the most of the code does so, without the
+longest of its tests that do not reach the change. A file first loads with all of those changes on at
+once, and with each one only where that fails or one change hides another. What fails there has to fail
+again with all of its tests and nothing else running, since a test can need the ones before it, and a
+test file can fail for running beside itself.
 
 Tests of a file that imports `child_process` mostly wait for other processes. So many workers share them,
 up to the `maxWorkers` of your config: each loads the file with one change on from the start, and runs one
