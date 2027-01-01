@@ -182,6 +182,21 @@ describe.concurrent("karaburi lines", () => {
     expect(verdicts(stdout)).toEqual({ "x.txt:1": "survived" });
   });
 
+  test.each([
+    ["empty", ""],
+    ["relative", "."],
+  ])("keeps its copy out of the checkout when TMPDIR is %s", async (_, TMPDIR) => {
+    using repo = new Repo({ "a.txt": "1\n" });
+    const seen = path.join(repo.tmp, "seen");
+    const note = 'printf "%s\\n" "$PWD" "$TMPDIR" > "$0"';
+    const { stdout } = await repo.run(["lines", "--json", "a.txt:1", "--", "sh", "-c", note, seen], ".", { TMPDIR });
+    expect(verdicts(stdout)).toEqual({ "a.txt:1": "survived" });
+    const places = fs.readFileSync(seen, "utf8").trim().split("\n");
+    const tmp = fs.realpathSync("/tmp");
+    expect(places.map((dir) => fs.realpathSync(path.dirname(dir)))).toEqual([tmp, tmp]);
+    expect(repo.git("status", "--porcelain")).toBe("");
+  });
+
   test("cannot tell when the command runs no test", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });

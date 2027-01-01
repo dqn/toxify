@@ -16,7 +16,7 @@ use crate::store::Store;
 /// other's way where a test names its files itself. It is not in the copy, as what a test finds above
 /// such a file would change with that.
 pub fn temporary_of(dir: &Path) -> PathBuf {
-    env::temp_dir().join(format!("{}-tmp", dir.file_name().unwrap_or_default().display()))
+    parent().join(format!("{}-tmp", dir.file_name().unwrap_or_default().display()))
 }
 
 /// The variable that tells what runs in a copy about that directory.
@@ -29,9 +29,15 @@ pub fn temporary_among(env: &Env) -> Option<&Path> {
     env.iter().find(|(name, _)| name == "TMPDIR").map(|(_, dir)| Path::new(dir))
 }
 
+/// Where the copies and those directories go: the directory for temporary files, or `/tmp` when `TMPDIR`
+/// is not a full path, which would lead into the checkout.
+fn parent() -> PathBuf {
+    Some(env::temp_dir()).filter(|dir| dir.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 /// A name that no other directory has.
 fn unique() -> Result<PathBuf> {
-    Ok(fs::canonicalize(tempfile::Builder::new().prefix("karaburi-").tempdir()?.keep())?)
+    Ok(fs::canonicalize(tempfile::Builder::new().prefix("karaburi-").tempdir_in(parent())?.keep())?)
 }
 
 /// Where a copy is to be, with the directory `within` it already there, for a process to start in. With a
@@ -49,7 +55,7 @@ pub fn new_directory(within: &Path, store: Option<&Store>) -> Result<PathBuf> {
 }
 
 fn take(store: &Store) -> Option<PathBuf> {
-    let parent = fs::canonicalize(env::temp_dir()).ok()?;
+    let parent = fs::canonicalize(parent()).ok()?;
     store.take(|name| {
         let dir = parent.join(name);
         // A run that was killed leaves it there, and nobody else is at work in it.
