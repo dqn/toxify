@@ -367,6 +367,8 @@ and fail only when `karaburi` cannot tell:
   `/bin/sleep`, that a test started in a group of its own.
 - A test that writes to `node_modules`, or to an ignored directory that is too large to copy, can
   write to the one in your checkout.
+- A submodule is an empty directory in the copy, and so is another repository inside your checkout,
+  unless Git ignores it. A test that reads their files fails there, with the change too.
 - The installed packages are the checkout's, whatever the commit's lockfile says. pnpm does not
   reinstall them when a test or command runs a script.
 - Not tried on Windows.
