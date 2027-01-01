@@ -247,6 +247,15 @@ fn gives_a_number_before_or_after_it_changes() {
 }
 
 #[test]
+fn keeps_what_it_puts_in_place_apart_from_what_is_beside_it() {
+    assert_eq!(texts("d = c+a++;\n", "a.ts", 1), ["d = c-a++;\n", "d = c+ ++a;\n", "d = c+a--;\n"]);
+    assert_eq!(texts("d = a-++b;\n", "a.ts", 1), ["d = a+ ++b;\n", "d = a-b++;\n", "d = a- --b;\n"]);
+    assert_eq!(texts("function f(a) { return-a }\n", "a.ts", 1), ["function f(a) { return a }\n"]);
+    assert_eq!(texts("function f(a) { return!a }\n", "a.ts", 1), ["function f(a) { return true }\n", "function f(a) { return false }\n"]);
+    assert_eq!(changes("function f(a) { return-a }\n"), ["1: -a -> a"]);
+}
+
+#[test]
 fn settles_a_negation_unless_something_else_does() {
     assert_eq!(changes("const a = !b;\nif (!c) {}\n"), ["1: !b -> true", "1: !b -> false", "2: !c -> true", "2: !c -> false"]);
     assert_eq!(changes("const a = !!b;\n"), ["1: !!b -> true", "1: !!b -> false"]);

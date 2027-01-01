@@ -155,10 +155,17 @@ impl<'t> Finder<'t> {
         if !self.lines.contains(&line) {
             return;
         }
-        let edit = Edit::new(span.start as usize, span.end as usize, to);
+        let edit = Edit::new(span.start as usize, span.end as usize, self.apart(span, to));
         if edit.result(self.text).is_some_and(|result| self.seen.insert(result)) {
             self.found.push(Variant { line, from: self.code(span).to_owned(), to: to.to_owned(), edit, alike: None });
         }
+    }
+
+    /// The code to put in place of a span, with a blank where it would join what is beside it.
+    fn apart(&self, span: Span, to: &str) -> String {
+        let (before, after) = (self.text[..span.start as usize].chars().next_back(), self.text[span.end as usize..].chars().next());
+        let blank = |pair: Option<(char, char)>| if pair.is_some_and(joins) { " " } else { "" };
+        [blank(before.zip(to.chars().next())), to, blank(to.chars().next_back().zip(after))].concat()
     }
 
     /// Replace the first `from` between two parts of an expression, other than in a comment.
@@ -696,6 +703,12 @@ impl<'a> Visit<'a> for Finder<'_> {
         self.empty_string(node.span, &content, "``");
         walk::walk_template_literal(self, node);
     }
+}
+
+/// Whether two characters side by side are read as one token: as a name, or as `++` or `--`.
+fn joins((one, other): (char, char)) -> bool {
+    let is_of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    if is_of_name(one) { is_of_name(other) } else { one == other && matches!(one, '+' | '-') }
 }
 
 /// Where an expression is, without the parentheses around it.
