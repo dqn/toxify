@@ -11,7 +11,7 @@ use oxc_syntax::scope::ScopeFlags;
 use regex::Regex;
 
 use crate::edit::Edit;
-use crate::regex_cut::shorter_regexes;
+use crate::regex_cut::{shorter_flags, shorter_patterns, shorter_regexes};
 use crate::syntax::{Lines, line_at, line_starts, parse, parses_with};
 use crate::text::{group_by, is_space, pattern};
 
@@ -344,6 +344,52 @@ impl<'t> Finder<'t> {
     fn replace_once(&mut self, regex: Span) {
         if let Some((pattern, flags)) = self.code(regex).rsplit_once('/').filter(|(_, flags)| flags.contains('g')) {
             self.replace(regex, &format!("{pattern}/{}", flags.replace('g', "")));
+        }
+    }
+
+    /// Change the regex that `RegExp` is given as a string or a template, as a literal is changed.
+    fn cut_pattern(&mut self, arguments: &[Argument]) {
+        let Some(pattern) = arguments.first() else { return };
+        let (span, start) = (pattern.span(), pattern.span().start as usize);
+        let pieces = match pattern {
+            Argument::StringLiteral(_) => Vec::from_iter(Some(1..span.size() as usize - 1)),
+            Argument::TemplateLiteral(template) => {
+                let bounds = template.expressions.iter().map(|put_in| (put_in.span().start as usize, put_in.span().end as usize));
+                let bounds = bounds.map(|(from, to)| (self.text[..from].rfind("${"), self.text[to..].find('}').map(|at| to + at + 1)));
+                let mut from = 1;
+                let mut pieces = Vec::new();
+                for (end, next) in bounds {
+                    let (Some(end), Some(next)) = (end, next) else { return };
+                    pieces.push(from..end - start);
+                    from = next - start;
+                }
+                pieces.push(from..span.size() as usize - 1);
+                // A comment beside what is put in can hold what was looked for.
+                let same = pieces.len() == template.quasis.len()
+                    && pieces
+                        .iter()
+                        .zip(&template.quasis)
+                        .all(|(piece, quasi)| self.code(span).get(piece.clone()) == Some(quasi.value.raw.as_str()));
+                if !same {
+                    return;
+                }
+                pieces
+            }
+            _ => return,
+        };
+        let flags = match arguments.get(1) {
+            Some(Argument::StringLiteral(flags)) => flags.value.as_str().map(|value| (flags.span, value)),
+            _ => None,
+        };
+        for shorter in shorter_patterns(self.code(span), &pieces, flags.map_or("", |(_, flags)| flags)).unwrap_or_default() {
+            self.replace(span, &shorter);
+        }
+        if let Some((span, flags)) = flags.filter(|(span, flags)| span.size() as usize == flags.len() + 2) {
+            let quote = &self.code(span)[..1];
+            shorter_flags(flags)
+                .iter()
+                .filter(|flags| !flags.is_empty())
+                .for_each(|flags| self.replace(span, &format!("{quote}{flags}{quote}")));
         }
     }
 
@@ -695,11 +741,17 @@ impl<'a> Visit<'a> for Finder<'_> {
                 self.replace_once(regex.span);
             }
         }
+        if node.callee.is_specific_id("RegExp") {
+            self.cut_pattern(&node.arguments);
+        }
         self.exchange(&node.arguments);
         walk::walk_call_expression(self, node);
     }
 
     fn visit_new_expression(&mut self, node: &NewExpression<'a>) {
+        if node.callee.is_specific_id("RegExp") {
+            self.cut_pattern(&node.arguments);
+        }
         self.exchange(&node.arguments);
         walk::walk_new_expression(self, node);
     }

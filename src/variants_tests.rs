@@ -120,6 +120,34 @@ fn cuts_each_part_of_a_regex() {
 }
 
 #[test]
+fn cuts_each_part_of_a_regex_that_a_string_holds() {
+    assert_eq!(
+        changes("const a = new RegExp(`^${b}c$`, \"gm\");\n"),
+        ["1: `^${b}c$` -> `${b}c$`", "1: `^${b}c$` -> `^${b}c`", "1: \"gm\" -> \"g\"", "1: `^${b}c$` -> ``", "1: \"gm\" -> \"\"",]
+    );
+    assert_eq!(
+        changes("const a = RegExp('^\\\\d\\x24');\n"),
+        ["1: '^\\\\d\\x24' -> '\\\\d\\x24'", "1: '^\\\\d\\x24' -> '^[^]\\x24'", "1: '^\\\\d\\x24' -> '^\\\\d'", "1: '^\\\\d\\x24' -> \"\""]
+    );
+    // What the template puts in goes with the class or the alternative around it, and can be a count.
+    assert_eq!(
+        changes("const a = new RegExp(`[${b}]|c{${d}}`);\n"),
+        [
+            "1: `[${b}]|c{${d}}` -> `[^]|c{${d}}`",
+            "1: `[${b}]|c{${d}}` -> `c{${d}}`",
+            "1: `[${b}]|c{${d}}` -> `[${b}]`",
+            "1: `[${b}]|c{${d}}` -> ``"
+        ]
+    );
+    assert_eq!(changes("const a = new RegExp(b), c = new Set(`^d`);\n"), ["1: `^d` -> ``"]);
+}
+
+#[test]
+fn does_not_have_a_template_put_in_what_it_did_not() {
+    assert!(!changes("const a = new RegExp(`b\\\\$$^{c}`);\n").iter().any(|change| change.ends_with("$${c}`")));
+}
+
+#[test]
 fn removes_each_property_of_an_object_other_than_one_on_a_line_of_its_own() {
     assert_eq!(changes("const a = { b, ...c, d: e };\n"), ["1: b,  -> ", "1: ...c,  -> ", "1: , d: e -> "]);
     assert_eq!(changes("const a = {\n  b,\n  c: d,\n};\nconst { e } = f({ g });\n"), ["5:  g  -> "]);
