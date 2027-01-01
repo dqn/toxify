@@ -338,6 +338,25 @@ describe.concurrent("karaburi", () => {
     expect(repo.git("status", "--porcelain")).toBe("");
   });
 
+  test("does not put a type error between two tests down to the test before it", async ({ expect }) => {
+    const helped = (args: string) => `const labelled = (a: number) => add(${args});\ntest("uses the helper", () => {\n  expect(labelled(1)).toBe(1);\n});\n`;
+    using repo = new Repo({
+      ...base,
+      "src/add.test.ts": IMPORTS + OLD_TEST + helped("a, 0"),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "nodenext", strict: true, skipLibCheck: true, noEmit: true, allowImportingTsExtensions: true, types: [] },
+        include: ["src"],
+      }),
+    });
+    repo.commit({
+      "src/add.ts": "export const add = (a: number, b: number, _c?: string) => a + b;\n",
+      "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS + helped(`a, 0, "x"`),
+    });
+    const { status, stdout } = await repo.run(["--json", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "adds zero": "unproved" });
+    expect(status).toBe(1);
+  });
+
   test("reverts files the change deletes, adds, and renames", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/old.ts": "export const old = 1;\n", "src/name.ts": "export const name = 'a';\n" });
     repo.commit({

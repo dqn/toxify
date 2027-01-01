@@ -16,7 +16,7 @@ use crate::errors::{Error, Result, log};
 use crate::files::{FileKind, file_kind};
 use crate::kept_vitest::{KeptVitest, RunRequest, Start};
 use crate::syntax::Lines;
-use crate::text::{distinct, pattern};
+use crate::text::{distinct, group_by, pattern};
 use crate::typecheck::{Checker, TypeError};
 use crate::verdict::{Judged, Touched, Verdict, doubt, gained, judge, looped, unproved};
 use crate::vitest::{Names, Report, WORKERS, judging, list_tests, read_report, run_vitest};
@@ -305,19 +305,26 @@ impl Comparison<'_> {
     /// Judge the tests that have a type error only without the change. The error is proof when the test
     /// makes a type assertion. Otherwise it can be the point of the test or a side effect of its calls.
     fn judge_types(&self, judged: &mut [Judged], with_change: &Report, errors: &[TypeError]) -> Result<()> {
-        for test in judged.iter_mut().filter(|test| test.verdict == Verdict::Unproved) {
-            let Some(error) = errors.iter().find(|error| is_error_in(error, test, with_change)) else { continue };
-            let text = self.copy.read(&test.file)?;
-            let lines = lines_of(test, with_change);
-            let mut own = text.split('\n').skip(lines.start.saturating_sub(1)).take(lines.len());
-            test.verdict = if own.any(|line| TYPE_ASSERTION.is_match(line)) { Verdict::Proved } else { Verdict::TypeOnly };
-            test.reason.clone_from(&error.message);
+        let has_error = |test: &Judged| errors.iter().any(|error| is_error_in(error, test, with_change));
+        let near = judged.iter_mut().filter(|test| test.verdict == Verdict::Unproved && has_error(test));
+        for (file, tests) in group_by(near, |test| test.file.clone()) {
+            let text = self.copy.read(&file)?;
+            let declared = Declarations::of(&file, &text);
+            for test in tests {
+                let lines = lines_of(test, with_change);
+                // What comes after the call that declares the test belongs to others, such as a helper of the next one.
+                let lines = lines.start..declared.end_of(test.line).map_or(lines.end, |end| lines.end.min(end + 1));
+                let Some(error) = errors.iter().find(|error| error.file == file && lines.contains(&error.line)) else { continue };
+                let mut own = text.split('\n').skip(lines.start.saturating_sub(1)).take(lines.len());
+                test.verdict = if own.any(|line| TYPE_ASSERTION.is_match(line)) { Verdict::Proved } else { Verdict::TypeOnly };
+                test.reason.clone_from(&error.message);
+            }
         }
         Ok(())
     }
 }
 
-/// The lines from a test to the next one of its file.
+/// The lines from a test to the next one of its file, which hold those of the test.
 fn lines_of(test: &Judged, report: &Report) -> ops::Range<usize> {
     let starts = report.tests.iter().filter(|other| other.file == test.file).map(|other| other.line);
     test.line..starts.filter(|line| *line > test.line).min().unwrap_or(usize::MAX)

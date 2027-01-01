@@ -11,6 +11,8 @@ use crate::syntax::{Lines, line_at, line_starts, parse};
 struct Declared {
     /// The line it starts on.
     start: usize,
+    /// The line it ends on.
+    end: usize,
     /// The lines of the function.
     first: usize,
     last: usize,
@@ -35,6 +37,11 @@ impl Declarations {
         let around = self.0.iter().filter(|one| (one.start..=one.first).contains(&line));
         // A suite can start on the same line.
         around.min_by_key(|one| one.last - one.first)
+    }
+
+    /// The line on which the call ends that declares the test of a line.
+    pub fn end_of(&self, line: usize) -> Option<usize> {
+        self.at(line).map(|one| one.end)
     }
 
     /// Which of the lines `tests` are declared on have a test from before that the change edits, where
@@ -79,7 +86,8 @@ impl<'a> Visit<'a> for Finder {
                 Some(Argument::TemplateLiteral(text)) => text.single_quasi().map(|text| text.display().to_string()),
                 _ => None,
             };
-            self.found.push(Declared { start: line(node.span.start), first: line(span.start), last: line(span.end - 1), title });
+            let (start, end) = (line(node.span.start), line(node.span.end - 1));
+            self.found.push(Declared { start, end, first: line(span.start), last: line(span.end - 1), title });
         }
         walk::walk_call_expression(self, node);
     }
@@ -113,5 +121,13 @@ mod tests {
             "test(\"g\", () => {});\ntest(`a${1}`, () => {});\ntest(name, () => {});\ntest(\"d\", () => {});\ntest(\"d\", () => {});\n";
         assert_eq!(edited(new, &[1, 2, 3, 4, 5], &[1, 2, 3, 4, 5]), Vec::<usize>::new());
         assert_eq!(edited("test(\"a\", () => {", &[1], &[1]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn finds_where_the_call_ends_that_declares_a_test() {
+        let text = "test(\"a\", () => {\n  b();\n}, 100);\nconst c = 1;\ndescribe(\"d\", () => { test(`e`, () => {}); });\nfor (const f of g) {\n  test(f, h);\n}\n";
+        let declared = Declarations::of("a.test.ts", text);
+        assert_eq!([1, 4, 5, 7].map(|line| declared.end_of(line)), [Some(3), None, Some(5), None]);
+        assert_eq!(Declarations::of("a.test.ts", "test(\"a\", () => {").end_of(1), None);
     }
 }
