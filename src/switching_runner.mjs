@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import * as vitest from "VITEST";
 
-const { performance, setImmediate, setTimeout, clearTimeout, process } = globalThis;
+const { performance, setImmediate, setTimeout, clearTimeout, setInterval, clearInterval, process } = globalThis;
 const Runner = vitest.TestRunner ?? vitest.VitestTestRunner;
 const plan = JSON.parse(fs.readFileSync("PLAN", "utf8"));
 const log = fs.openSync(plan.log, "a");
@@ -43,11 +43,14 @@ const run = (globalThis.__maomao_run ??= {
   },
 });
 
+/** How often the changes that are on were set, which tells the processes of one run of a test from others. */
+let turn = 0;
+
 /** Turn on these changes and no others, here and in the processes that start from now on. */
 function turnOn(ids) {
   run.on = new Map(ids.map((id) => [plan.places[id], id]));
   run.left = MOST;
-  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart]);
+  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn]);
 }
 
 /** Where the processes that this worker starts note the places that they reach. */
@@ -79,21 +82,29 @@ function processes() {
   });
 }
 
-/** How much memory the processes take that this worker started, and those that they did, in MiB. */
-async function memoryOfProcesses() {
+/** How much memory the processes take that this worker started, and those that they did, in MiB. With
+ *  `since`, only those count that started in that turn. */
+async function memoryOfProcesses(since) {
   const rows = [];
+  const mark = since === undefined ? undefined : `${JSON.stringify(apart)},${since}]`;
+  const own = new Set(mark ? [] : [process.pid]);
   if (fs.existsSync("/proc/self/status")) {
     for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
       try {
         const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
         rows.push([pid, /^PPid:\s*(\d+)/m.exec(status)?.[1], /^VmRSS:\s*(\d+)/m.exec(status)?.[1]].map((value) => Number(value ?? 0)));
+        if (mark && fs.readFileSync(`/proc/${pid}/environ`, "utf8").includes(mark)) own.add(Number(pid));
       } catch {}
     }
   } else {
-    const listed = await new Promise((resolve) => execFile("ps", ["-Ao", "pid=,ppid=,rss="], { maxBuffer: 1e9 }, (_, stdout) => resolve(stdout ?? "")));
-    for (const line of listed.split("\n")) rows.push(line.trim().split(/\s+/).map(Number));
+    const args = mark ? ["-AEwwo", "pid=,ppid=,rss=,command="] : ["-Ao", "pid=,ppid=,rss="];
+    const listed = await new Promise((resolve) => execFile("ps", args, { maxBuffer: 1e9 }, (_, stdout) => resolve(stdout ?? "")));
+    for (const line of listed.split("\n")) {
+      const row = line.trim().split(/\s+/, 3).map(Number);
+      rows.push(row);
+      if (mark && line.includes(mark)) own.add(row[0]);
+    }
   }
-  const own = new Set([process.pid]);
   for (let count = 0; count !== own.size; ) {
     count = own.size;
     for (const [pid, parent] of rows) if (own.has(parent)) own.add(pid);
@@ -128,6 +139,10 @@ const PATIENCE = { times: 3, more: 2000 };
 /** How much more memory its processes may take than without a change once it takes longer, in MiB, and how
  *  much when a test ended too soon to tell. */
 const ROOM = { times: 2, more: 128, unknown: 512 };
+const roomFor = (usual) => (usual > 0 ? usual * ROOM.times + ROOM.more : ROOM.unknown);
+/** How often to look at the memory, in milliseconds. */
+const LOOK = 200;
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const MOST = 1e6;
 turnOn([]);
 
@@ -175,7 +190,7 @@ class SwitchingRunner extends Runner {
     // The test itself ends the loop.
     test.repeats = Number.MAX_SAFE_INTEGER;
     test.retry = 0;
-    this.test = { step: "before", queue: [], limit: undefined, started: 0, took: 0 };
+    this.test = { step: "before", queue: [], limit: undefined, started: 0, took: 0, memory: 0, isCut: false };
   }
 
   onBeforeTryTask(test, options) {
@@ -191,27 +206,52 @@ class SwitchingRunner extends Runner {
     [run.reached, run.values] = [new Set(), new Map()];
     run.seen = step === "before" ? new Map() : undefined;
     turnOn(step === "change" ? [id] : []);
+    this.test.isCut = false;
     this.test.started = performance.now();
   }
 
   async runTask(test) {
     const body = Runner.getTestFn(test);
-    const { step, limit } = this.test;
-    if (step !== "change") return body();
-    let timer;
+    const own = this.test;
+    if (own.step === "again") return body();
+    const [isChanged, since] = [own.step === "change", turn];
+    let giveUp;
     const late = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Test timed out in ${Math.round(limit)}ms.`)), limit);
+      giveUp = (why) => {
+        own.isCut = true;
+        reject(new Error(why));
+      };
     });
+    let [isMeasuring, isOver] = [false, false];
+    const measure = async () => {
+      // With a change, only what takes longer than without one can be a process that goes on for good.
+      if (isMeasuring || !hasChildren() || (isChanged && performance.now() - own.started <= own.took)) return;
+      isMeasuring = true;
+      const memory = await memoryOfProcesses(since);
+      isMeasuring = false;
+      if (isOver) return;
+      if (!isChanged) own.memory = Math.max(own.memory, memory);
+      else if (memory > roomFor(own.memory)) giveUp(`Test took more than ${Math.round(roomFor(own.memory))} MiB.`);
+    };
+    const measuring = setInterval(measure, LOOK);
+    const timer = isChanged ? setTimeout(() => giveUp(`Test timed out in ${Math.round(own.limit)}ms.`), own.limit) : undefined;
     try {
       return await Promise.race([body(), late]);
     } finally {
+      isOver = true;
       clearTimeout(timer);
+      clearInterval(measuring);
     }
   }
 
   async onAfterRetryTask(test, options) {
     await super.onAfterRetryTask?.(test, options);
     await settled();
+    if (this.test.isCut) {
+      // They would go on beside the runs after this one. What waits for them in the test goes on first.
+      endLeftovers({ all: false });
+      for (let tries = 0; tries < 20 && hasChildren(); tries++) await pause(5);
+    }
     const { reached, seen } = run;
     for (const place of reachedApart()) {
       reached?.add(place);
@@ -417,7 +457,6 @@ const IDLE = 30_000;
 const QUICK = 500;
 /** Running a test that takes less than this once more costs less than waiting for another worker to. */
 const SHORT = 1000;
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Shares the tests of a file with other workers, for tests that mostly wait for something. Each worker
  *  loads the file with one change on, or with none, and runs one of the tests, or several quick ones.
@@ -665,8 +704,7 @@ class SpreadRunner extends Runner {
       look = () => {
         const limit = this.limitOf(this.running);
         this.isDropped = !this.isWanted(this.id, this.board.names());
-        const usual = this.board.get(`took-${this.running}`)?.memory;
-        const room = usual > 0 ? usual * ROOM.times + ROOM.more : ROOM.unknown;
+        const room = roomFor(this.board.get(`took-${this.running}`)?.memory);
         const isTooLarge = this.memory > room;
         this.isCut = this.isDropped || isTooLarge || performance.now() - this.started > limit;
         if (this.isCut) reject(new Error(isTooLarge ? `Test took more than ${Math.round(room)} MiB.` : `Test timed out in ${Math.round(limit)}ms.`));
@@ -682,7 +720,7 @@ class SpreadRunner extends Runner {
       if (number === this.running) this.memory = Math.max(this.memory, memory);
       isMeasuring = false;
     };
-    const measuring = this.id > 0 || this.from !== undefined ? setInterval(measure, 200) : undefined;
+    const measuring = this.id > 0 || this.from !== undefined ? setInterval(measure, LOOK) : undefined;
     // Others can begin with what the test is known to reach.
     let count = 0;
     const tellReached = () => {

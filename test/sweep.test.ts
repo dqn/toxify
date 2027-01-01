@@ -5,6 +5,8 @@ import { changes, TSCONFIG, verdicts, WORKERS } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
 const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
+/** What counts before the config, on a machine with any number of cores. */
+const ONE_WORKER = { VITEST_MAX_WORKERS: "1" };
 
 describe.concurrent("maomao where the tests try one change after another", () => {
   const through = (from: string, name: string) => `import { ${from} } from "./${from}.ts";\nexport const ${name} = (n: number) => ${from}(n);\n`;
@@ -341,7 +343,10 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     expect(left).toEqual([]);
   });
 
-  test("gives a test up early whose processes take more and more memory with a change", async ({ expect }) => {
+  test.for([
+    ["many workers", {}],
+    ["one worker", ONE_WORKER],
+  ] as const)("gives a test up early whose processes take more and more memory with a change, with %s", async ([, env], { expect }) => {
     using repo = new Repo({ "a.txt": "" });
     // With the change, the process is over what it may take after a few turns of its timer, and stops at 1.5 GB.
     // It holds bytes that do not compress and keeps reading them: a machine that is short of memory puts away
@@ -366,12 +371,65 @@ const timer = setInterval(() => {
 });`,
       ),
     });
-    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"]);
+    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"], undefined, env);
     const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 6);
     expect(verdict).toBe("killed");
-    // Only tests that are spread over workers are given up for their memory. With one worker none are, and the
-    // time that a test may take ends it.
-    expect(failed[0].message).toMatch(WORKERS > 1 ? /^Error: Test took more than \d+ MiB/ : /^Error: Test timed out in \d+ms/);
+    expect(failed[0].message).toMatch(/^Error: Test took more than \d+ MiB/);
+  });
+
+  test("ends the processes of a test that it gives up before the next test", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    const noted = `${repo.dir}-there`;
+    const mark = `maomao-there-${process.pid}`;
+    repo.commit({
+      "src/main.ts": "const timer = setInterval(() => {}, 100);\nsetTimeout(() => {\n  clearInterval(timer);\n}, 300);\n",
+      "src/main.test.ts": testOf(
+        'import { spawn, spawnSync } from "node:child_process";\nimport { appendFileSync } from "node:fs";',
+        `test("ends", async () => {
+  const child = spawn(process.execPath, ["src/main.ts", "${mark}"]);
+  expect(await new Promise((resolve) => child.once("close", resolve))).toBe(0);
+});
+test("looks", () => {
+  const { stdout } = spawnSync("ps", ["-Awwo", "command="], { encoding: "utf8" });
+  appendFileSync(${JSON.stringify(noted)}, stdout.split("\\n").filter((command) => command.endsWith("src/main.ts ${mark}")).length + "\\n");
+});`,
+      ),
+    });
+    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"], undefined, ONE_WORKER);
+    expect(linesOf(stdout)).toMatchObject({ "3": "killed" });
+    expect(new Set(fs.readFileSync(noted, "utf8").trim().split("\n"))).toEqual(new Set(["0"]));
+  });
+
+  test("does not give a test up for the memory of processes that it left behind before", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    const noted = `${repo.dir}-runs`;
+    repo.commit({
+      "src/main.ts": `import { randomFillSync } from "node:crypto";
+const kept = randomFillSync(new Uint8Array(150_000_000));
+const unused = [1];
+unused.push(2);
+unused.push(3);
+unused.push(4);
+console.log("ready");
+let seen = 0;
+const reading = setInterval(() => {
+  for (let at = 0; at < kept.length; at += 4096) seen += kept[at];
+}, 50);
+setTimeout(() => clearInterval(reading), 8000);
+`,
+      // Each run takes longer than the one before it, which is when the memory counts.
+      "src/main.test.ts": testOf(
+        'import { spawn } from "node:child_process";\nimport { appendFileSync, statSync } from "node:fs";',
+        `test("is ready", { timeout: 30_000 }, async () => {
+  appendFileSync(${JSON.stringify(noted)}, "x");
+  const child = spawn(process.execPath, ["src/main.ts"], { detached: true });
+  expect(String(await new Promise((resolve) => child.stdout.once("data", resolve)))).toBe("ready\\n");
+  await new Promise((resolve) => setTimeout(resolve, 300 * Math.min(1 + statSync(${JSON.stringify(noted)}).size, 6)));
+});`,
+      ),
+    });
+    const { stdout } = await repo.run(["--json", "--whole-lines", "src/main.ts:4-6", "--", "vitest", "run"], undefined, ONE_WORKER);
+    expect(linesOf(stdout)).toEqual({ "4": "survived", "5": "survived", "6": "survived" });
   });
 
   test("goes on without a change that a test does not end with", async ({ expect }) => {
