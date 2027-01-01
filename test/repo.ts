@@ -84,10 +84,10 @@ export class Repo {
     return fs.readdirSync(this.tmp);
   }
 
-  /** The running processes whose command line names this repository. */
+  /** The running processes whose command line names this repository or a copy of it, apart from the one that deletes a copy. */
   processes(): string[] {
     const { stdout } = spawnSync("ps", ["-axo", "command"], { encoding: "utf8" });
-    return stdout.split("\n").filter((line) => line.includes(this.dir));
+    return stdout.split("\n").filter((line) => line.includes(this.#home) && !/^(\/bin\/sh -c )?rm -rf /.test(line));
   }
 
   [Symbol.dispose](): void {
