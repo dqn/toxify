@@ -18,7 +18,7 @@ use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
 use crate::functions::lines_around;
 use crate::paths::{is_outside, relative, text as path_text};
-use crate::syntax::{Lines, is_parsed};
+use crate::syntax::{Lines, is_parsed, parses};
 use crate::trials::{Trial, Tried, Verdict, Wanted, chosen, each_of, replacements_in, trials_in};
 
 /// The lines to try by file, and the tests to run when no command is given.
@@ -158,8 +158,12 @@ fn trials_for(asked: &Asked, copy: &Copy, here: &Checkout, found: &Found) -> Res
         let skip = skip.get(file).unwrap_or(&none);
         let around = if args.has("around") { &(&lines_around(file, &text, wanted) - wanted) - skip } else { Lines::new() };
         let lines = wanted - skip;
+        let with_variants = replacements.is_empty() && !args.has("whole-lines");
+        if with_variants && parses(file, &text) == Some(false) {
+            log(format!("changes inside a line are not tried, the file does not parse: {file}"));
+        }
         trials.extend(if replacements.is_empty() {
-            trials_in(file, &text, &Wanted { lines, around, moved: found.moved.get(file), with_variants: !args.has("whole-lines") })
+            trials_in(file, &text, &Wanted { lines, around, moved: found.moved.get(file), with_variants })
         } else {
             replacements_in(file, &text, &(&lines | &around), replacements)
         });

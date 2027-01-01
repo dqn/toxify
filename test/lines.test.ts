@@ -567,6 +567,20 @@ export const other = () => {
     expect(broken.status).toBe(2);
   });
 
+  test("says that it only removes lines of a file that does not parse", async ({ expect }) => {
+    using repo = new Repo({ "a.js": "export const a = (n) => (n > 1 ? 1 : 2;\n", "b.js": "export const b = (n) => n > 1;\n", "c.py": "c = 1 > 2\n" });
+    const { stdout, stderr } = await repo.run(["lines", "--list", "--json", "a.js:1", "b.js:1", "c.py:1"]);
+    expect(stderr).toContain("karaburi: changes inside a line are not tried, the file does not parse: a.js\n");
+    const listed = (JSON.parse(stdout) as { lines: { file: string; change?: object }[] }).lines;
+    expect([...new Set(listed.filter(({ change }) => change).map(({ file }) => file))]).toEqual(["b.js"]);
+
+    for (const args of [["b.js:1", "c.py:1"], ["--whole-lines", "a.js:1"], ["a.js:1", "--sub", "1"]]) {
+      const other = await repo.run(["lines", "--list", ...args]);
+      expect(other.stderr, args.join(" ")).not.toContain("does not parse");
+      expect(other.status).toBe(0);
+    }
+  });
+
   test("works from a Git hook of another repository", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
