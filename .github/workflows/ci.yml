@@ -36,4 +36,5 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
           pnpm typecheck
-      - run: pnpm exec vitest run --shard=${{ matrix.shard }}/3
+      # Several files at once take more than the cores of a runner, and tests run out of time.
+      - run: pnpm exec vitest run --shard=${{ matrix.shard }}/3 --no-file-parallelism
