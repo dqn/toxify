@@ -527,7 +527,9 @@ impl Attempts {
         if each.is_empty() || !self.can_sweep() || !each.iter().all(|trial| is_parsed(&trial.line.file)) {
             return Ok(false);
         }
-        let Some(using) = self.using(tests, &each)? else { return Ok(false) };
+        // Without a test of the change, every test that uses the code tries what survives. The nearest ones go
+        // first, since they notice most of it.
+        let Some(using) = self.using(tests, &each, self.options.far && !tests.is_empty())? else { return Ok(false) };
         if tests.is_empty() && using.near.is_empty() {
             return Ok(false);
         }
@@ -540,7 +542,7 @@ impl Attempts {
         if !waiting.is_empty() {
             log(format!("spreading the tests of {} over many workers, as they start processes", waiting.join(", ")));
         }
-        let command = self.vitest(Some(first));
+        let command = self.vitest(Some(first.clone()));
         // Tests that wait leave time for the others.
         let is_beside = !is_at_once && !waiting.is_empty() && !using.near.is_empty() && self.options.budget.is_none() && self.jobs() > 1;
         let (swept, beside) = thread::scope(|scope| {
@@ -565,21 +567,25 @@ impl Attempts {
             return Err(self.too_long(trials, scope, about));
         }
         let mut far = using.far;
-        if !has_near {
-            let open = open_after(tests, trials, &found);
+        if !has_near || (tests.is_empty() && !far.is_empty()) {
+            let open = open_after(&first, trials, &found);
             // A part of a line only matters once something noticed the line.
             let line_of: HashMap<usize, &Arc<Trial>> =
                 trials.iter().flat_map(|line| line.variants.iter().map(move |part| (address(part), line))).collect();
-            let is_noticed = |trial: &Arc<Trial>| line_of.get(&address(trial)).is_none_or(|line| !is_open(line, tests));
+            let is_noticed = |trial: &Arc<Trial>| line_of.get(&address(trial)).is_none_or(|line| !is_open(line, &first));
             let (mut open, waiting): (Vec<_>, Vec<_>) = open.into_iter().partition(is_noticed);
             if !open.is_empty()
-                && let Some(using) = self.using(tests, &[open.as_slice(), &waiting].concat())?
-                && !using.near.is_empty()
+                && let Some(using) = self.using(&first, &[open.as_slice(), &waiting].concat(), self.options.far || tests.is_empty())?
             {
                 let command = self.vitest(Some(using.near.clone()));
                 let is_all = using.far.is_empty();
+                if is_all && using.near.is_empty() {
+                    let is_unused = |trial: &&Arc<Trial>| matches!(found.get(&address(trial)), Some(Noticed::Not { is_reached: false }));
+                    let unused = open.iter().filter(|trial| trial.verdict() == Verdict::Survived).filter(is_unused);
+                    unused.for_each(|trial| trial.update(|outcome| outcome.uncovered = true));
+                }
                 let mut again = "again ";
-                while !open.is_empty() {
+                while !open.is_empty() && !using.near.is_empty() {
                     log(format!("trying {} of them {again}with the {} test file(s) that use them", open.len(), using.near.len()));
                     match self.with_near(&command, trials, &open, &found, is_all)? {
                         Ran::Done(()) => {}
@@ -611,7 +617,8 @@ impl Attempts {
         };
         self.log_failing(&swept);
         // What passed with the first tests by itself is not to be tried with them again.
-        let passed = open.iter().filter(|trial| trial.verdict() == Verdict::Survived).map(address);
+        let is_settled = |trial: &usize| matches!(first.get(trial), Some(Noticed::Not { .. }));
+        let passed = open.iter().filter(|trial| trial.verdict() == Verdict::Survived).map(address).filter(|trial| !is_settled(trial));
         let first: Found = first.clone().into_iter().chain(passed.map(|trial| (trial, Noticed::Not { is_reached: true }))).collect();
         let mut found: Found = second.into_iter().map(|(trial, noticed)| (trial, together(first.get(&trial), noticed))).collect();
         if self.with_found(command, trials, &mut found, &swept, is_all)?.is_none() {
@@ -629,14 +636,14 @@ impl Attempts {
         }
     }
 
-    /// The test files other than `tests` that use the code of any of the trials. None when that cannot be
-    /// told.
-    fn using(&self, tests: &[String], trials: Trials) -> Result<Option<Using>> {
+    /// The test files other than `tests` that use the code of any of the trials, all of which are near when
+    /// `every` is set. None when that cannot be told.
+    fn using(&self, tests: &[String], trials: Trials, every: bool) -> Result<Option<Using>> {
         let Some(using) = self.first()?.using(&self.vitest(None), trials)? else { return Ok(None) };
         let others: Vec<(String, usize)> = using.into_iter().filter(|(name, _)| !tests.contains(name) && !is_e2e(name)).collect();
         // Without others, the nearest ones have to do.
         let nearest = others.iter().map(|(_, away)| *away).min().filter(|_| tests.is_empty()).unwrap_or(0);
-        let (near, far): (Vec<_>, Vec<_>) = others.into_iter().partition(|(_, away)| self.options.far || *away <= nearest.max(NEAR));
+        let (near, far): (Vec<_>, Vec<_>) = others.into_iter().partition(|(_, away)| every || *away <= nearest.max(NEAR));
         let names = |some: Vec<(String, usize)>| some.into_iter().map(|(name, _)| name).collect();
         Ok(Some(Using { near: names(near), far: names(far) }))
     }

@@ -7,16 +7,21 @@ import { Repo } from "./repo.ts";
 const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
 
 describe.concurrent("karaburi lines where the tests try one change after another", () => {
+  const through = (from: string, name: string) => `import { ${from} } from "./${from}.ts";\nexport const ${name} = (n: number) => ${from}(n);\n`;
+  const FAR = {
+    "src/one.ts": "export const one = (n: number) => 0;\n",
+    "src/two.ts": through("one", "two"),
+    "src/three.ts": through("two", "three"),
+    "src/two.test.ts": testOf('import { two } from "./two.ts";', 'test("is positive", () => expect(two(1)).toBeGreaterThan(-1));'),
+    "src/three.test.ts": testOf('import { three } from "./three.ts";', 'test("is two", () => expect(three(1)).toBe(2));'),
+  };
+
   test("leaves out the tests that use the code only through several modules, unless told to run them", async ({ expect }) => {
-    const through = (from: string, name: string) => `import { ${from} } from "./${from}.ts";\nexport const ${name} = (n: number) => ${from}(n);\n`;
-    using repo = new Repo({
-      "src/one.ts": "export const one = (n: number) => 0;\n",
-      "src/two.ts": through("one", "two"),
-      "src/three.ts": through("two", "three"),
+    using repo = new Repo(FAR);
+    repo.commit({
+      "src/one.ts": "export const one = (n: number) => n + 1;\n",
       "src/two.test.ts": testOf('import { two } from "./two.ts";', 'test("is positive", () => expect(two(1)).toBeGreaterThan(0));'),
-      "src/three.test.ts": testOf('import { three } from "./three.ts";', 'test("is two", () => expect(three(1)).toBe(2));'),
     });
-    repo.commit({ "src/one.ts": "export const one = (n: number) => n + 1;\n" });
 
     const near = await repo.run(["lines", "--json", "HEAD"]);
     expect(changes(near.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "survived" });
@@ -24,6 +29,28 @@ describe.concurrent("karaburi lines where the tests try one change after another
     const far = await repo.run(["lines", "--json", "--far", "HEAD"]);
     expect(changes(far.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "killed" });
     expect(far.stderr).not.toContain("not tried");
+  });
+
+  test("tries what survives with the tests far from the code too when the change edits no tests", async ({ expect }) => {
+    using repo = new Repo(FAR);
+    repo.commit({ "src/one.ts": "export const one = (n: number) => {\n  if (n > 99) {\n    return 7;\n  }\n  return n + 1;\n};\n" });
+
+    const { stdout, stderr } = await repo.run(["lines", "HEAD"]);
+    expect(stderr).toMatch(/trying .* with 1 test file\(s\)\n[^]*trying .* of them again with the 1 test file\(s\) that use them/);
+    expect(stderr).not.toContain("not tried");
+    expect(stdout).toContain("src/one.ts:3 return 7;");
+    expect(stdout).toMatch(/src\/one\.ts:3 .*\(no test runs it\)/);
+    expect(stdout).not.toContain("src/one.ts:5");
+  });
+
+  test("says that no test runs what survives when none of those far from the code uses it", async ({ expect }) => {
+    using repo = new Repo(FAR);
+    repo.commit({ "src/one.ts": "export const one = (n: number) => n;\nexport const idle = (n: number) => {\n  return n;\n};\n" });
+
+    const { stdout, stderr } = await repo.run(["lines", "HEAD"]);
+    expect(stdout).toMatch(/src\/one\.ts:3 .*\(no test runs it\)/);
+    expect(stdout).not.toContain("src/one.ts:1");
+    expect(stderr).not.toContain("not tried");
   });
 
   test("tries what runs before the tests with test files that it loads again", async ({ expect }) => {

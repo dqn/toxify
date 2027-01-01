@@ -93,14 +93,16 @@ karaburi lines src/add.ts:2,10-20    # these lines, changed or not
 ```
 
 Without a command, it runs the tests the change adds or edits, and those that use the changed code
-themselves or through one other module, going by the names each module imports. When those are many,
-the others only try what the tests of the change do not notice. Tests that use the code through more
-modules seldom notice what nearer ones do not, so they are left out, and the output says how many there
-are: `--far` tries what survives with them too. If no test runs a line, the result says `(no test runs
-it)`. Tests that fail without a change are left out, and so are tests in an `e2e` directory, which can
-act on real services. Where it cannot tell what uses the code, or the tests cannot try one change after
-another (see below), it takes the tests that import the file instead, itself or through other files, and
-run the line. That can take minutes, so give it a `--budget`, or name a command.
+themselves or through one other module, going by the names each module imports. When those are many, the
+others only try what the tests of the change do not notice. Tests that use the code through more modules
+seldom notice what those of the change and the nearer ones do not, so they are left out, and the output
+says how many there are: `--far` tries what survives with them too. When the change edits no tests, or
+you name the lines, the nearer tests alone miss more, so every test that uses the code tries what
+survives, without that option too. If no test runs a line, the result says `(no test runs it)`. Tests
+that fail without a change are left out, and so are tests in an `e2e` directory, which can act on real
+services. Where it cannot tell what uses the code, or the tests cannot try one change after another (see
+below), it takes the tests that import the file instead, itself or through other files, and run the
+line. That can take minutes, so give it a `--budget`, or name a command.
 
 Unlike `karaburi`, it is for use while you work: without a commit or a range, it also tries what you
 have not committed, staged or not. `--since <commit>` takes the merge base with that commit instead

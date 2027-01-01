@@ -22,7 +22,8 @@ the lines the command needs, such as a condition, an argument, or an await, one 
 the changes it still passes with.
 
 Without a command, it runs Vitest: the tests the change adds or edits, and those that use the changed
-code themselves or through one other module. It never runs a test in an e2e directory by itself.
+code themselves or through one other module. When the change edits no tests, it then tries what
+survives with every other test that uses the code. It never runs a test in an e2e directory by itself.
 
 Without a commit or a range, the change is what the files in the checkout, committed or not, add
 since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
@@ -60,7 +61,7 @@ options:
                        its own (default: 2 or 3 with Vitest, when they take long, and otherwise 1)
   --fresh              try each change in a run of its own, and start Vitest anew for each
   --far                without a command, also try what survives with the tests that use the code only
-                       through several modules
+                       through several modules, when the change edits tests too
   --json               print the result as JSON
   --github             also print a notice for GitHub Actions to show at each line that is listed
   -h, --help           print this help
