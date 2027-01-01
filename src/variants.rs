@@ -107,6 +107,7 @@ pub fn variants(file: &str, text: &str, lines: &Lines) -> Vec<Variant> {
         returned: Returned::Unknown,
         statements: HashSet::new(),
         read_as_statements: HashMap::new(),
+        in_options: false,
     };
     finder.visit_program(&program);
     let found = finder.found;
@@ -138,6 +139,9 @@ struct Finder<'t> {
     /// The places where code is read as a statement, and how it starts then: with `{` where an arrow
     /// function starts what it gives, and also with `function` or `class` where a statement starts.
     read_as_statements: HashMap<u32, &'static Regex>,
+    /// Whether the code is the options of an `import()`, which name something as the attributes of an
+    /// `import` do: their strings and the properties of their objects are left alone.
+    in_options: bool,
 }
 
 impl<'t> Finder<'t> {
@@ -332,7 +336,7 @@ impl<'t> Finder<'t> {
     }
 
     fn empty_string(&mut self, span: Span, content: &str, quotes: &str) {
-        if !content.is_empty() && !self.fixed.contains(&span) && !is_prose(content) {
+        if !content.is_empty() && !self.fixed.contains(&span) && !self.in_options && !is_prose(content) {
             self.replace(span, quotes);
         }
     }
@@ -367,7 +371,10 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'a>) {
         self.fixed.insert(node.source.span());
-        walk::walk_import_expression(self, node);
+        self.visit_expression(&node.source);
+        let around = replace(&mut self.in_options, true);
+        node.options.iter().for_each(|options| self.visit_expression(options));
+        self.in_options = around;
     }
 
     fn visit_import_attribute(&mut self, node: &ImportAttribute<'a>) {
@@ -536,10 +543,12 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_object_expression(&mut self, node: &ObjectExpression<'a>) {
-        if let [ObjectPropertyKind::SpreadProperty(all)] = node.properties.as_slice() {
-            self.replace_by_copied(node.span, &all.argument);
+        if !self.in_options {
+            if let [ObjectPropertyKind::SpreadProperty(all)] = node.properties.as_slice() {
+                self.replace_by_copied(node.span, &all.argument);
+            }
+            self.remove_each(node.span, &node.properties.iter().map(|property| Some(property.span())).collect::<Vec<_>>());
         }
-        self.remove_each(node.span, &node.properties.iter().map(|property| Some(property.span())).collect::<Vec<_>>());
         walk::walk_object_expression(self, node);
     }
 
@@ -703,7 +712,7 @@ impl<'a> Visit<'a> for Finder<'_> {
     }
 
     fn visit_string_literal(&mut self, node: &StringLiteral<'a>) {
-        if node.value.is_empty() && !self.fixed.contains(&node.span) {
+        if node.value.is_empty() && !self.fixed.contains(&node.span) && !self.in_options {
             self.replace(node.span, "\"karaburi\"");
         }
         self.empty_string(node.span, &node.value.display().to_string(), "\"\"");

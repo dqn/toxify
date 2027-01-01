@@ -187,6 +187,7 @@ not end. A change that another one stands for is left out, such as `===` to `!==
 
 Text for people to read is left alone: the message of a thrown error, and a string that reads as an
 English phrase. So are strings that name something, such as the module of an `import`.
+The options of an `import()` keep their properties too.
 
 A change can also stop a test from checking a line it leaves as it is. `--around` tries the other
 lines of the functions the change adds to as well. The result only counts those and says where they

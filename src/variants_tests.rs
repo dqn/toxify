@@ -334,6 +334,11 @@ fn leaves_alone_strings_that_name_something_are_types_or_are_for_people_to_read(
     assert_eq!(changes(&(names.join("\n") + "\n")).iter().filter(emptied).collect::<Vec<_>>(), NONE);
     assert_eq!(changes("const a = { \"b-c\": d, e: f };\n"), ["1: \"b-c\": d,  -> ", "1: , e: f -> "]);
     assert_eq!(changes("const a = \"for (const b of the) {\";\n").len(), 1);
+    // The options of an `import()` name something as the attributes of an `import` do, and keep their shape.
+    assert_eq!(changes("const a = import(\"./b.json\", { with: { type: \"json\", ...c } });\n"), NONE);
+    assert_eq!(changes("const a = import(b, { with: { type: c ? \"\" : `css` } });\n"), ["1: c -> true", "1: c -> false"]);
+    let after = changes("import(a, { with: { type: \"json\" } }).then(() => ({ b: \"c\" }));\n");
+    assert!(after.contains(&"1: \"c\" -> \"\"".to_owned()) && !after.iter().any(|change| change.contains("json")), "{after:?}");
 }
 
 #[test]
