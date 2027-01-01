@@ -37,8 +37,10 @@ result is for.
 
 options:
   --since <commit>     take the merge base with this commit, not with the default branch
-  --source <pathspec>  also try the changed files it matches, such as .github (repeatable)
-  --keep <pathspec>    do not try the changed files it matches (repeatable)
+  --source <pathspec>  also try the changed files it matches, such as .github; it counts from the
+                       root of the repository (repeatable)
+  --keep <pathspec>    do not try the changed files it matches; it counts from the root of the
+                       repository (repeatable)
   --skip <file>:<lines>
                        do not try these lines (repeatable)
   --around             in JavaScript and TypeScript, also try the other lines of each function of at

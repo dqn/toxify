@@ -27,8 +27,10 @@ merge base with the default branch. Run it in the package that has the tests. It
 temporary copy of the commit, so it neither edits the checkout nor sees uncommitted changes.
 
 options:
-  --source <pathspec>  also revert the changed files it matches (repeatable)
-  --keep <pathspec>    do not revert the changed files it matches (repeatable)
+  --source <pathspec>  also revert the changed files it matches; it counts from the root of the
+                       repository (repeatable)
+  --keep <pathspec>    do not revert the changed files it matches; it counts from the root of the
+                       repository (repeatable)
   --e2e                also run the added tests in e2e directories, which may act on real services
   --json               print the result as JSON
   --github             also print a notice for GitHub Actions to show at each test that passes

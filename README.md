@@ -290,7 +290,8 @@ Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles,
 lockfiles it knows, such as `pnpm-lock.yaml` and `Cargo.lock`. A setup file of the tests, such as
 `vitest.setup.ts`, is a helper too. A `mocks` directory with tests of its own is not a
 helper. Each run prints both lists to stderr. Correct them with `--source <pathspec>` and
-`--keep <pathspec>`.
+`--keep <pathspec>`. A pathspec counts from the root of the repository, also when you run `karaburi` in
+a package: `--source packages/app/src/test-helpers`.
 
 ## Where it runs
 
