@@ -30,6 +30,9 @@ const run = (globalThis.__karaburi_run ??= {
   left: 0,
   /** What the constants are with the change on, by the number of the change. */
   values: new Map(),
+  /** Whether each change so far gives the same value wherever its code ran, for those that only give one.
+   *  This is undefined unless a test runs without a change. */
+  seen: undefined,
   reach(place) {
     if (this.reached === undefined) this.outside.add(place);
     else this.reached.add(place);
@@ -184,6 +187,7 @@ class SwitchingRunner extends Runner {
     // What something reached that a test did not start.
     if (step === "before") for (const place of reachedApart()) run.outside.add(place);
     [run.reached, run.values] = [new Set(), new Map()];
+    run.seen = step === "before" ? new Map() : undefined;
     turnOn(step === "change" ? [id] : []);
     this.test.started = performance.now();
   }
@@ -206,23 +210,25 @@ class SwitchingRunner extends Runner {
   async onAfterRetryTask(test, options) {
     await super.onAfterRetryTask?.(test, options);
     await settled();
-    const { reached } = run;
+    const { reached, seen } = run;
     for (const place of reachedApart()) {
       reached?.add(place);
+      // What another process makes of them stays there.
+      for (const id of plan.changes[place] ?? []) seen?.delete(id);
       this.hasChildren = true;
     }
     if (run.left < 0) note("late", this.file, this.test.id);
-    run.reached = undefined;
+    [run.reached, run.seen] = [undefined, undefined];
     turnOn([]);
     const { result } = test;
     if (result.pending || result.state === "skip") return;
     const isFailed = this.uncaught !== undefined || (result.state === "fail") !== Boolean(test.fails);
-    this.next(test, isFailed, reached);
+    this.next(test, isFailed, reached, seen);
     if (this.test.step === "over") result.pending = true;
   }
 
   /** Go on after a run of the test. */
-  next(test, isFailed, reached) {
+  next(test, isFailed, reached, seen) {
     const own = this.test;
     if (own.step === "before") {
       own.took = performance.now() - own.started;
@@ -233,7 +239,9 @@ class SwitchingRunner extends Runner {
         own.step = "over";
         return;
       }
-      own.queue = [...reached].filter((place) => !run.outside.has(place)).flatMap((place) => plan.changes[place] ?? []);
+      const within = [...reached].filter((place) => !run.outside.has(place)).flatMap((place) => plan.changes[place] ?? []);
+      // With one that gives the same values, the test would run as it just did.
+      own.queue = within.filter((id) => seen.get(id) !== true);
     } else if (own.step === "change") {
       if (isFailed) {
         own.failure = failureOf(test, this.uncaught ?? test.result.errors?.[0]);

@@ -48,6 +48,7 @@ mod uses;
 mod variants;
 mod verdict;
 mod vitest;
+mod watch;
 
 use std::env;
 use std::process::exit;

@@ -12,6 +12,7 @@ use oxc_syntax::scope::ScopeFlags;
 use crate::edit::Edit;
 use crate::syntax::{parse, parses_with};
 use crate::text::pattern;
+use crate::watch::{Watch, watch_of, watches};
 
 const NAME: &str = "__karaburi";
 
@@ -60,9 +61,11 @@ pub fn switched(file: &str, text: &str, edits: &[&Edit], ids: &[usize], first: u
     names.visit_program(&program);
     let mut finder = Finder { places: Vec::new(), constants: names.constants(&program), of_module: functions_of(&program) };
     finder.visit_program(&program);
+    let watches = watches(&program);
     let mut within: Vec<Option<usize>> = edits.iter().map(|edit| finder.place_of(text, edit)).collect();
     loop {
-        let result = put(text, &finder.places, (edits, ids), &within, first, out);
+        let looks = looks(file, text, &finder.places, (edits, ids), &within, &watches);
+        let result = put(text, &finder.places, (edits, ids), &within, looks, first, out);
         if parse(&Allocator::default(), file, &result.text).is_some() {
             return Some(result);
         }
@@ -95,15 +98,48 @@ fn alone(text: &str, places: &[Place], edit: &Edit, place: Option<usize>) -> Edi
     Edit::new(span.start as usize, span.end as usize, to)
 }
 
-fn put(text: &str, places: &[Place], (edits, ids): (&[&Edit], &[usize]), within: &[Option<usize>], first: usize, out: &Path) -> Switched {
+/// What goes before and after each span.
+type Inserts = Vec<(Span, String, String)>;
+
+/// Where the code without a change compares its values with those of the changes.
+fn looks(
+    file: &str,
+    text: &str,
+    places: &[Place],
+    (edits, ids): (&[&Edit], &[usize]),
+    within: &[Option<usize>],
+    watches: &[Watch],
+) -> Inserts {
+    let mut found: IndexMap<(u32, u32), (Watch, String)> = IndexMap::new();
+    for ((edit, id), place) in edits.iter().zip(ids).zip(within) {
+        // What a constant is gets chosen where it is used.
+        let Some(place) = place.map(|place| &places[place]).filter(|place| !matches!(place.kind, Kind::Constant(_))) else { continue };
+        if let Some((watch, code)) = watch_of(file, text, watches, place.span, edit) {
+            let (_, others) = found.entry((watch.span.start, watch.span.end)).or_insert((watch, String::new()));
+            others.push_str(&format!("[{id}, () => ({code}\n)], "));
+        }
+    }
+    let of =
+        |(Watch { span, is_condition }, others)| (span, format!("{NAME}_look(() => ("), format!("\n), {is_condition}, () => [{others}])"));
+    found.into_values().map(of).collect()
+}
+
+fn put(
+    text: &str,
+    places: &[Place],
+    (edits, ids): (&[&Edit], &[usize]),
+    within: &[Option<usize>],
+    looks: Inserts,
+    first: usize,
+    out: &Path,
+) -> Switched {
     let mut held: IndexMap<usize, Vec<usize>> = IndexMap::new();
     for (edit, place) in within.iter().enumerate() {
         if let Some(place) = place {
             held.entry(*place).or_default().push(edit);
         }
     }
-    // What goes before and after each span.
-    let mut inserts: Vec<(Span, String, String)> = Vec::new();
+    let mut inserts = Inserts::new();
     let mut functions = String::new();
     for (number, (place, edits_there)) in held.iter().enumerate() {
         let (place, number) = (&places[*place], first + number);
@@ -144,6 +180,7 @@ fn put(text: &str, places: &[Place], (edits, ids): (&[&Edit], &[usize]), within:
             }
         }
     }
+    inserts.extend(looks);
     // Outer spans hold the inner ones with all of their changes.
     inserts.sort_by_key(|(span, ..)| (span.start, Reverse(span.end)));
     let starts = inserts.iter().enumerate().map(|(order, (span, before, _))| (span.start, 1, order as isize, before));
@@ -193,6 +230,18 @@ function {NAME}_value(id, make) {{
   const {{ values }} = globalThis.{NAME}_run;
   if (!values.has(id)) values.set(id, make());
   return values.get(id);
+}}
+function {NAME}_look(make, isCondition, others) {{
+  const seen = globalThis.{NAME}_run?.seen;
+  if (!seen) return make();
+  // Nothing for one that throws, which is never taken for the same.
+  const valuesOf = (make) => {{
+    try {{ return [make()]; }} catch {{ return []; }}
+  }};
+  const own = valuesOf(make);
+  const isSame = (other) => own.length > 0 && other.length > 0 && (isCondition ? !other[0] === !own[0] : Object.is(other[0], own[0]));
+  for (const [id, change] of others()) seen.set(id, seen.get(id) !== false && isSame(valuesOf(change)));
+  return own.length > 0 ? own[0] : make();
 }}
 function {NAME}_named(name, value) {{
   return value.name === "" ? Object.defineProperty(value, "name", {{ value: name, configurable: true }}) : value;
@@ -472,6 +521,14 @@ mod tests {
 
     /// Run modules one after another, each in a module of its own, and give what each prints.
     fn printed(modules: &[(String, usize)]) -> Vec<String> {
+        run(
+            modules,
+            "JSON.stringify(seen, (_, value) => (value === undefined ? \"undefined\" : typeof value === \"function\" ? \"function \" + value.name : value))",
+        )
+    }
+
+    /// The same with `print` instead, which knows what the module gave as `seen`, and its run.
+    fn run(modules: &[(String, usize)], print: &str) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let runs = modules.iter().enumerate().map(|(index, (text, on))| {
             fs::write(dir.path().join(format!("m{index}.ts")), text).unwrap();
@@ -480,7 +537,7 @@ mod tests {
         let program = format!(
             r#"async function run(name, on) {{
   const reached = new Set();
-  globalThis.__karaburi_run = {{ values: new Map(), reach: (place) => (reached.add(place), PLACES[on] === place ? on : 0) }};
+  const own = globalThis.__karaburi_run = {{ values: new Map(), seen: new Map(), reach: (place) => (reached.add(place), PLACES[on] === place ? on : 0) }};
   const seen = [];
   try {{
     const module = await import(name);
@@ -489,7 +546,7 @@ mod tests {
     }}
     seen.push(module.shared);
   }} catch (error) {{ seen.push(error.name); }}
-  console.log(JSON.stringify(seen, (_, value) => (value === undefined ? "undefined" : typeof value === "function" ? "function " + value.name : value)));
+  console.log({print});
 }}
 const PLACES = JSON.parse(process.argv[2]);
 {}"#,
@@ -578,11 +635,61 @@ const pick = (
 export { SHARED as shared };
 "#;
 
-    #[test]
-    fn does_what_the_file_with_each_change_does() {
+    fn trials_of_code() -> Vec<std::sync::Arc<crate::trials::Trial>> {
         let lines: Lines = (1..=CODE.lines().count()).collect();
         let trials = each_of(&trials_in("m.ts", CODE, &Wanted { lines, around: Lines::new(), moved: None, with_variants: true }));
-        let trials: Vec<_> = trials.into_iter().filter(|trial| trial.runs() > 0 && !trial.line.text.contains("i++")).collect();
+        trials.into_iter().filter(|trial| trial.runs() > 0 && !trial.line.text.contains("i++")).collect()
+    }
+
+    #[test]
+    fn tells_which_changes_give_the_same_values() {
+        let trials = trials_of_code();
+        let edits: Vec<&Edit> = trials.iter().map(|trial| &trial.edit).collect();
+        let found = switched("m.ts", CODE, &edits, &(1..=edits.len()).collect::<Vec<_>>(), 1, Path::new("out")).unwrap();
+        PLACES.set(vec![None]);
+        let seen: Vec<(usize, bool)> = serde_json::from_str(&run(&[(found.text, 0)], "JSON.stringify([...own.seen])")[0]).unwrap();
+        let same: Vec<usize> = seen.iter().filter(|(_, is_same)| *is_same).map(|(id, _)| *id).collect();
+        assert!(same.len() > 1 && seen.len() > same.len() + 10, "{} of {}", same.len(), seen.len());
+        let without = (CODE.to_owned(), 0);
+        let direct = printed(&[without].into_iter().chain(same.iter().map(|id| (trials[id - 1].mutated(), 0))).collect::<Vec<_>>());
+        for (id, one) in same.iter().zip(&direct[1..]) {
+            assert_eq!(one, &direct[0], "{:?}", trials[id - 1].line);
+        }
+    }
+
+    #[test]
+    fn does_not_take_it_for_the_same_when_one_throws() {
+        // Without the word, which the first two calls leave out.
+        let text = "export const f = (n, word) => {\n  if (word.length > 0) return 1;\n  return 2;\n};\n";
+        let at = text.find("word.length").unwrap();
+        let edits = [Edit::new(at, at + 11, "word?.length"), Edit::new(at, at + 11, "word.length + 0")];
+        let found = switched("m.ts", text, &[&edits[0], &edits[1]], &[1, 2], 1, Path::new("out")).unwrap();
+        PLACES.set(vec![None]);
+        assert_eq!(run(&[(found.text, 0)], "JSON.stringify([...own.seen])"), ["[[1,false],[2,false]]"]);
+    }
+
+    #[test]
+    fn only_compares_what_does_nothing_but_give_a_value() {
+        let compared = |code: &str, from: &str, to: &str| {
+            let text = format!("export const f = (a, b) => {{\n  {code}\n}};\n");
+            let at = text.find(code).unwrap() + code.find(from).unwrap();
+            let edit = Edit::new(at, at + from.len(), to);
+            let found = switched("m.ts", &text, &[&edit], &[1], 1, Path::new("out")).unwrap();
+            // Besides the function itself.
+            found.text.matches("__karaburi_look(").count() > 1
+        };
+        assert!(compared("if (a > b) return 1;", ">", ">="));
+        assert!(compared("let c = a.size && b;", "&&", "||"));
+        assert!(!compared("if (a.pop() > b) return 1;", ">", ">="));
+        assert!(!compared("let c = a() && b;", "a() && b", "b"));
+        assert!(!compared("let c = (a += 1) > b;", ">", ">="));
+        assert!(!compared("let c = a && b;", "a && b", "a()"));
+        assert!(!compared("a(b > 1);", ">", ">="));
+    }
+
+    #[test]
+    fn does_what_the_file_with_each_change_does() {
+        let trials = trials_of_code();
         let edits: Vec<&Edit> = trials.iter().map(|trial| &trial.edit).collect();
         let ids: Vec<usize> = (1..=edits.len()).collect();
         let found = switched("m.ts", CODE, &edits, &ids, 1, Path::new("out")).unwrap();

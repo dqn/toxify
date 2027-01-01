@@ -210,9 +210,10 @@ is taken as it is, so write a line break as a line break, not as `\n`.
 Vitest (4 or later) stays running, and its tests load once with the code of every change in the file.
 Then each test tries the changes that it reaches one after another, and runs once more without the change
 after each that it notices. So does what it runs in processes of its own, which `KARABURI_RUN` in their
-environment tells the change. A test has to end in three times what it takes without a change and two
-seconds more, or it notices the change. When the tests take long, what the type check finds wrong is
-left out as they go on.
+environment tells the change. A test leaves out a change that gave it the same values as the code without
+it, as `n >= 1` does for `n > 1` unless `n` is 1. This is told where the code calls and sets nothing. A
+test has to end in three times what it takes without a change and two seconds more, or it notices the
+change. When the tests take long, what the type check finds wrong is left out as they go on.
 
 A test that passes with a change can do so for what an earlier one left, such
 as in a cache, and code that runs as a module loads has run by then. So what survives counts only after

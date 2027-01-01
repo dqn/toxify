@@ -142,6 +142,23 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 5 -> 6": "survived", "1: 9 -> 10": "survived" });
   });
 
+  test("does not try a change with a test in which it gives the same values", async ({ expect }) => {
+    using repo = new Repo({ "src/clamp.ts": "export const clamp = (n: number, most: number) => {\n  if (n > most) return most;\n  return n;\n};\n" });
+    const runs = `${repo.dir}-runs`;
+    const noting = (name: string) => `appendFileSync(${JSON.stringify(runs)}, "${name}");`;
+    repo.write({
+      "src/clamp.test.ts": testOf(
+        'import { appendFileSync } from "node:fs";\nimport { clamp } from "./clamp.ts";',
+        `test("keeps small ones", () => {\n  ${noting("s")}\n  expect(clamp(1, 5)).toBe(1);\n});\ntest("cuts large ones", () => {\n  ${noting("l")}\n  expect(clamp(9, 5)).toBe(5);\n});`,
+      ),
+    });
+    const subs = ["n >= most", "n < most"].flatMap((to) => ["--sub-literal", "n > most", "--to", to]);
+    const { stdout } = await repo.run(["lines", "--json", "src/clamp.ts:2", ...subs, "--", "vitest", "run"]);
+    expect(changes(stdout)).toEqual({ "2: n > most -> n >= most": "survived", "2: n > most -> n < most": "killed" });
+    // Each runs without a change, with "<", and once more, and both load with ">=".
+    expect(fs.readFileSync(runs, "utf8")).toBe("ssslllsl");
+  });
+
   test("makes sure of many changes at the same time when a test file does not fail beside itself", async ({ expect }) => {
     const names = ["a", "b", "c", "d"];
     using repo = new Repo({
