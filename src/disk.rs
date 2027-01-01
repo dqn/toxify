@@ -1,3 +1,4 @@
+use std::env;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs::{self, Metadata};
@@ -5,11 +6,15 @@ use std::io;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
+use rustix::process::setsid;
 
+use crate::child::spawn;
 use crate::task::{cores, spread, walk};
 
 /// How many threads work on files. Four take half as long as one, and more do not help.
@@ -84,6 +89,33 @@ fn delete_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A process that a test left running can still write there, and a directory can be one not to write to.
+const DELETE: &str = r#"rm -rf "$@" || { sleep 1; find "$@" -type d -exec chmod u+w {} +; rm -rf "$@"; }"#;
+
+/// Delete directories without waiting for that.
+pub fn delete_later(directories: &[PathBuf]) -> io::Result<()> {
+    later(DELETE, directories)
+}
+
+/// Run a script of the shell with these arguments in a process that can go on after this one.
+pub fn later(script: &str, args: &[PathBuf]) -> io::Result<()> {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script, "karaburi"]).args(args).current_dir("/");
+    // Another `rm` on the PATH can ask first.
+    let own = ["/bin", "/usr/bin"].map(PathBuf::from).into_iter();
+    let path = env::join_paths(own.chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())));
+    command.env("PATH", path.map_err(io::Error::other)?);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: `setsid` is safe to call between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(|| {
+            setsid()?;
+            Ok(())
+        });
+    }
+    spawn(&mut command).map(drop)
+}
+
 /// Give a file another text at once. One that reads it meanwhile, such as Git, never finds it empty.
 pub fn replace(file: &Path, text: &str) -> io::Result<()> {
     let new = file.with_extension("new");
@@ -93,9 +125,36 @@ pub fn replace(file: &Path, text: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::thread::sleep;
+    use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn deletes_later_what_is_not_to_be_written_to_and_not_what_it_links_to() {
+        let parent = tempfile::tempdir().unwrap();
+        let [one, other, kept] = ["one", "the other", "kept"].map(|name| parent.path().join(name));
+        for dir in [&one.join("deep/er"), &other, &kept] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("file"), "").unwrap();
+        }
+        symlink(&kept, one.join("deep/link")).unwrap();
+        for dir in [&one.join("deep"), &kept] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        delete_later(&[one.clone(), other.clone()]).unwrap();
+        for _ in 0..1000 {
+            if !one.exists() && !other.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        assert!(!one.exists() && !other.exists());
+        assert!(kept.join("file").exists());
+        assert_eq!(fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o555);
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn deletes_a_directory_while_something_else_deletes_from_it() {

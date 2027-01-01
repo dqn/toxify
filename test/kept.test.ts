@@ -139,7 +139,7 @@ const load = (id) => {
     const subs = [["[1, 2]", "[1]"], ["unused = 1", "unused = 2"], ["i++", "i += 0"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
     const { stdout } = await repo.run(["lines", "--jobs", "1", "--timeout", "5", "--json", "src/a.ts:1-10", ...subs, "--", "vitest", "run", "src/a.test.ts"]);
     expect(linesOf(stdout)).toEqual([[1, "killed"], [2, "survived"], [7, "timeout"]]);
-    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    expect(await repo.left()).toEqual([]);
   });
 
   test("tries those again once, before the parts of the lines", async ({ expect }) => {
@@ -203,7 +203,7 @@ test("all", async () => {
     child.kill("SIGTERM");
     expect((await result).stderr).toContain("stopped by SIGTERM");
     expect(repo.processes()).toEqual([]);
-    expect(fs.readdirSync(repo.tmp).filter((name) => name.startsWith("karaburi"))).toEqual([]);
+    expect((await repo.left()).filter((name) => name.startsWith("karaburi"))).toEqual([]);
   });
 
   test("closes it, which ends what the global setup starts", async ({ expect }) => {

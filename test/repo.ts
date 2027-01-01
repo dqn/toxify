@@ -12,7 +12,7 @@ export type Result = { status: number | null; stdout: string; stderr: string };
 export class Repo {
   readonly #home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-test-")));
   readonly dir = path.join(this.#home, "repo");
-  /** The temporary directory of the runs, which must not leave anything there. */
+  /** The temporary directory of the runs. */
   readonly tmp = path.join(this.#home, "tmp");
 
   constructor(files: Record<string, string>) {
@@ -76,6 +76,12 @@ export class Repo {
     return result;
   }
 
+  /** What the runs leave in their temporary directory, which they delete after they end. */
+  async left(): Promise<string[]> {
+    for (let tries = 0; tries < 200 && fs.readdirSync(this.tmp).length > 0; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+    return fs.readdirSync(this.tmp);
+  }
+
   /** The running processes whose command line names this repository. */
   processes(): string[] {
     const { stdout } = spawnSync("ps", ["-axo", "command"], { encoding: "utf8" });
@@ -83,6 +89,6 @@ export class Repo {
   }
 
   [Symbol.dispose](): void {
-    fs.rmSync(this.#home, { recursive: true, force: true });
+    fs.rmSync(this.#home, { recursive: true, force: true, maxRetries: 5 });
   }
 }

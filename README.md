@@ -275,15 +275,16 @@ helper. Each run prints both lists to stderr. Correct them with `--source <paths
 
 ## Where it runs
 
-`karaburi` checks the commit out into a temporary directory, runs the tests there, and deletes it. On
-macOS, it clones the files that your checkout has as they are in the commit, which is faster and takes
-no space. It never edits your checkout. Uncommitted changes take part only in `karaburi lines`, when it is not
-given a commit. The copy links to the installed packages, and has copies of everything else Git
-ignores, such as build output, so what a test writes there is gone with it. An ignored file or
-directory of more than 200 MB or 2,000 entries is linked to instead, and each run names those. A link
-to something of the same repository, such as one of its packages, points to the copy, so a change to
-that is reverted too. Files have the times they have in your checkout, so a test or a tool that
-compares them with those of build output finds what it finds there.
+`karaburi` checks the commit out into a temporary directory, runs the tests there, and has a process
+delete it that goes on for a moment after the result is there. On macOS, it clones the files that your
+checkout has as they are in the commit, which is faster and takes no space. It never edits your
+checkout. Uncommitted changes take part only in `karaburi lines`, when it is not given a commit. The
+copy links to the installed packages, and has copies of everything else Git ignores, such as build
+output, so what a test writes there is gone with it. An ignored file or directory of more than 200 MB or
+2,000 entries is linked to instead, and each run names those. A link to something of the same
+repository, such as one of its packages, points to the copy, so a change to that is reverted too. Files
+have the times they have in your checkout, so a test or a tool that compares them with those of build
+output finds what it finds there.
 
 What runs in a copy gets a temporary directory of its own in `TMPDIR`, which goes with the copy. So a
 test that names its temporary files itself does not get in the way of the same test in another copy.

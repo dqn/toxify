@@ -136,7 +136,7 @@ test("writes", async () => {
     const unused = Object.fromEntries([2, 3, 4, 5, 6, 7].map((line) => [`src/a.ts:${line}`, "survived"]));
     expect(verdicts(stdout)).toEqual({ "src/a.ts:1": "killed", ...unused });
     expect(stderr).not.toContain("one at a time");
-    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    expect(await repo.left()).toEqual([]);
   });
 
   // The first two runs are without a change.

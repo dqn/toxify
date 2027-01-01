@@ -39,7 +39,7 @@ describe.concurrent("karaburi", () => {
     }
     const { status, stdout, stderr } = await result;
     expect([...seen]).toEqual([CLAMPED]);
-    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    expect(await repo.left()).toEqual([]);
 
     expect(stderr).toContain("src/add.ts");
     expect(stdout).toContain("src/add.test.ts:6 clamps");
@@ -318,7 +318,7 @@ describe.concurrent("karaburi", () => {
     child.kill("SIGTERM");
     expect((await result).status).toBe(143);
     expect(Date.now() - stopped).toBeLessThan(20_000);
-    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    expect(await repo.left()).toEqual([]);
   });
 
   test("compares a branch with its merge base by default", async ({ expect }) => {

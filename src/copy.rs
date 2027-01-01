@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use rustix::fs::Timespec;
 
-use crate::disk::{WORKERS, clone, delete, replace, set_time, time_of, unless_gone};
+use crate::disk::{WORKERS, clone, delete, delete_later, replace, set_time, time_of, unless_gone};
 use crate::errors::{Error, Result, log};
 use crate::git::{Git, names};
 use crate::leftovers;
@@ -645,12 +645,10 @@ fn regular_file(entry: &str) -> Option<&str> {
     entry.starts_with("100").then(|| entry.split_once('\t').map(|(_, name)| name)).flatten()
 }
 
-/// Delete a copy. What a test left running can still write there, so it tries more than once.
+/// Delete a copy. That takes as long as a few tests, so nobody waits for it.
 fn remove(dir: &Path) {
-    for dir in [dir, &temporary_of(dir)] {
-        if let Some(error) = (0..4).map_while(|_| delete(dir).err()).nth(3) {
-            log(format!("could not delete {}: {error}", dir.display()));
-        }
+    if let Err(error) = delete_later(&[dir.to_owned(), temporary_of(dir)]) {
+        log(format!("could not delete {}: {error}", dir.display()));
     }
 }
 

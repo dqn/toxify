@@ -27,7 +27,7 @@ describe.concurrent("karaburi lines", () => {
     });
     expect(repo.git("status", "--porcelain")).toBe("");
     expect(repo.read("src/add.ts")).toBe(GUARDED);
-    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    expect(await repo.left()).toEqual([]);
   });
 
   test("tells GitHub where the command does not notice a change", async ({ expect }) => {
@@ -236,7 +236,7 @@ test("is ok", () => {
     expect(status).toBe(1);
     expect(state()).toEqual(before);
     for (const [name, text] of Object.entries(draft)) expect(repo.read(name)).toBe(text);
-    expect(fs.readdirSync(repo.tmp)).toEqual([]);
+    expect(await repo.left()).toEqual([]);
 
     const committed = await repo.run(["lines", "HEAD"]);
     expect(committed.stderr).toContain("uncommitted changes are left out: src/add.ts\n");
