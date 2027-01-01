@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use indexmap::IndexMap;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::child::{Answer, Limits, Runner, Started};
@@ -14,13 +15,23 @@ use crate::errors::{Error, Result};
 use crate::paths::text as path_text;
 use crate::syntax::imports;
 use crate::text::group_by;
-use crate::typecheck::{TypeError, compiler_of, config_for, errors_of_each, is_typed, start_types, stays, type_errors};
+use crate::typecheck::{Stops, TypeError, compiler_of, config_for, errors_of_each, is_typed, start_types, stays, type_errors};
 
 type Errors = Vec<TypeError>;
+
+/// What the TypeScript that stays says of a file with a text.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Found {
+    is_worse: bool,
+    /// The errors that stop tsc before it checks a file, as the files are.
+    stopping: Vec<String>,
+}
 
 #[derive(Default)]
 struct State {
     has_ended: bool,
+    stops: Stops,
     /// The errors of each file as it is, as tsc finds them.
     known: HashMap<String, Arc<HashSet<TypeError>>>,
     importers: HashMap<String, Vec<String>>,
@@ -105,7 +116,7 @@ impl Types {
             return unknown();
         }
         let copy = self.own_copy(&mut state)?;
-        errors_of_each(&self.runner, &copy.dir, &compiler, file, &self.texts[file], texts)
+        errors_of_each(&self.runner, &copy.dir, &compiler, file, &self.texts[file], texts, &mut state.stops)
     }
 
     fn own_copy(&self, state: &mut State) -> Result<Arc<Copy>> {
@@ -162,9 +173,13 @@ impl Types {
             let config = json!({ "file": config, "contents": contents });
             let request =
                 json!({ "base": base, "config": config, "texts": std::mem::take(&mut texts), "file": absolute(file), "text": text });
-            match process.ask::<bool>(&request, Limits::default())? {
-                Answer::Reply(true) => return Ok(Some(true)),
-                Answer::Reply(false) => {}
+            match process.ask::<Found>(&request, Limits::default())? {
+                Answer::Reply(found) => {
+                    found.stopping.iter().for_each(|message| state.stops.tell(message));
+                    if found.is_worse {
+                        return Ok(Some(true));
+                    }
+                }
                 _ => {
                     state.has_ended = true;
                     return Ok(None);
@@ -179,7 +194,9 @@ impl Types {
         copy.write(file, text, false)?;
         let errors = type_errors(&self.runner, &copy.dir, &self.with_importers(state, file));
         copy.write(file, &self.texts[file], false)?;
-        errors
+        let errors = errors?;
+        state.stops.tell_among(&errors);
+        Ok(errors)
     }
 
     fn with_importers(&self, state: &mut State, file: &str) -> Vec<String> {

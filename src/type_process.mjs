@@ -40,6 +40,15 @@ class Before {
     return this.#once(`shape ${name}`, () => shapeOf(this.program, name));
   }
 
+  /** The errors that name no file, which stop tsc before it checks one. It prints none when a file does not parse. */
+  stopping() {
+    return this.#once("stopping", () => {
+      if (this.errors("getSyntacticDiagnostics").size > 0) return [];
+      const found = [...this.program.getOptionsDiagnostics(), ...this.program.getGlobalDiagnostics()];
+      return [...new Set(found.filter(({ file }) => !file).map((diagnostic) => messageOf(this.#ts, diagnostic)))];
+    });
+  }
+
   /** The other files that depend on a file, the given ones first, since those are the likeliest to break. */
   dependents(name, given) {
     return this.#once(`dependents ${name}`, () => {
@@ -71,6 +80,11 @@ function partsOf(ts, diagnostics) {
     const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
     return [[file.fileName, file.getLineAndCharacterOfPosition(start ?? 0).line, code, message]];
   });
+}
+
+/** What tsc prints of an error after where it is. */
+function messageOf(ts, { messageText, code }) {
+  return `error TS${code}: ${ts.flattenDiagnosticMessageText(messageText, "\n").split("\n")[0]}`;
 }
 
 function keysOf(ts, diagnostics) {
@@ -191,11 +205,11 @@ function open({ base, config: { file: config, contents } }) {
     ];
     let found = [];
     for (const step of steps) if (found.length === 0) found = step();
-    return ts.sortAndDeduplicateDiagnostics(found).map(({ file, start, messageText, code }) => {
-      const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
+    return ts.sortAndDeduplicateDiagnostics(found).map((diagnostic) => {
+      const { file, start } = diagnostic;
       // One that names no file is one of the config, and stops tsc before it checks a file.
       const line = file ? file.getLineAndCharacterOfPosition(start ?? 0).line + 1 : 0;
-      return { file: file ? path.resolve(root, file.fileName) : config, line, message: `error TS${code}: ${message}` };
+      return { file: file ? path.resolve(root, file.fileName) : config, line, message: messageOf(ts, diagnostic) };
     });
   };
 
@@ -207,14 +221,18 @@ function open({ base, config: { file: config, contents } }) {
       return errorsIn(errors).filter((error) => error.file === config || errors.includes(error.file));
     }
     const before = beforeFor(files);
-    if (!before.program.getSourceFile(file)) return false;
-    if (text === null) {
-      before.errors("getSemanticDiagnostics", file);
-      before.shape(file);
-      return false;
-    }
-    changed = { file, text };
-    return worsens(before, files, file);
+    const stopping = before.stopping();
+    const isWorse = () => {
+      if (!before.program.getSourceFile(file)) return false;
+      if (text === null) {
+        before.errors("getSemanticDiagnostics", file);
+        before.shape(file);
+        return false;
+      }
+      changed = { file, text };
+      return worsens(before, files, file);
+    };
+    return { isWorse: isWorse(), stopping };
   };
 }
 

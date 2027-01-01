@@ -154,4 +154,19 @@ describe.concurrent("the type check of changes", () => {
     const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"]);
     expect(verdicts(stdout)).toMatchObject({ "src/lib/size.ts:2": "types" });
   });
+
+  // With a tsc for each line, with one tsc for the two lines of a file, and with the TypeScript that stays.
+  test.for([["typescript", "3-3"], ["typescript", "3-4"], ["typescript6", "3-4"]] as const)("says once what stops it before it checks a file, with %s for lines %s", async ([installed, lines], { expect }) => {
+    using repo = new Repo({
+      ...FILES,
+      "src/other/tsconfig.json": JSON.stringify({ compilerOptions: { ...OPTIONS, types: ["none-such"] } }),
+      "src/other/sum.ts": "export const sum = (a: number, b: number): number => {\n  let total = a;\n  total += b;\n  total += 0;\n  return total;\n};\n",
+      "src/other/sum.test.ts": `import { expect, test } from "vitest";\nimport { sum } from "./sum.ts";\ntest("adds nothing", () => {\n  expect(sum(1, 0)).toBe(1);\n});\n`,
+    });
+    useTypeScript(repo, installed);
+    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "src/c.ts:3-3", `src/other/sum.ts:${lines}`]);
+    expect(verdicts(stdout)).toMatchObject({ "src/c.ts:3": "survived", "src/other/sum.ts:3": "survived" });
+    const stops = "karaburi: the type check stops before it checks a file, so it finds no type error: error TS2688: Cannot find type definition file for 'none-such'.";
+    expect(stderr.split("\n").filter((line) => line.includes("the type check stops"))).toEqual([stops]);
+  });
 });

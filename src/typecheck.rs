@@ -89,29 +89,42 @@ pub fn start_types(runner: &Runner, root: &Path) -> Result<Started> {
     runner.start(node()?.as_os_str(), &[text(&program), text(root)], root, &[])
 }
 
+/// The errors that stop tsc before it checks a file. It tells of each once.
+#[derive(Default)]
+pub struct Stops(HashSet<String>);
+
+impl Stops {
+    pub fn tell(&mut self, message: &str) {
+        if self.0.insert(message.to_owned()) {
+            log(format!("the type check stops before it checks a file, so it finds no type error: {message}"));
+        }
+    }
+
+    /// Tell of those among the errors that tsc printed.
+    pub fn tell_among(&mut self, errors: &[TypeError]) {
+        errors.iter().filter(|error| is_config(&error.file)).for_each(|error| self.tell(&error.message));
+    }
+}
+
 /// Finds the type errors in some files again and again, as `type_errors` does, but in a TypeScript that
 /// stays where it can. That checks nothing else, and reads only once what does not change.
 pub struct Checker<'a> {
     runner: &'a Runner,
     root: &'a Path,
     process: Option<Started>,
-    /// The errors that it has told of, since they stop tsc before it checks a file.
-    told: HashSet<String>,
+    stops: Stops,
 }
 
 impl<'a> Checker<'a> {
     pub fn new(runner: &'a Runner, root: &'a Path) -> Self {
-        Self { runner, root, process: None, told: HashSet::new() }
+        Self { runner, root, process: None, stops: Stops::default() }
     }
 
     /// `changed` are the files that changed since the last time.
     pub fn errors(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
-        let (stopping, errors): (Vec<_>, Vec<_>) = self.find(files, changed)?.into_iter().partition(|error| is_config(&error.file));
-        for TypeError { message, .. } in stopping {
-            if self.told.insert(message.clone()) {
-                log(format!("the type check stops before it checks a file, so it finds no type error: {message}"));
-            }
-        }
+        let mut errors = self.find(files, changed)?;
+        self.stops.tell_among(&errors);
+        errors.retain(|error| !is_config(&error.file));
         Ok(errors)
     }
 
@@ -170,15 +183,20 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec
         if is_refused || is_outside {
             ran = run(&contents)?;
         }
-        errors.extend(ERROR.captures_iter(&ran.output).map(|found| TypeError {
-            file: name_in(root, &text(&root.join(&found[1]))),
-            line: found[2].parse().unwrap_or(0),
-            message: found[3].to_owned(),
-        }));
-        let stopping = STOPPING.find_iter(&ran.output).map(|found| found.as_str().to_owned());
-        errors.extend(stopping.map(|message| TypeError { file: name_in(root, &text(&config)), line: 0, message }));
+        errors.extend(printed(&ran.output, root, &config));
     }
     Ok(errors)
+}
+
+/// The errors that tsc printed. One that names no file is one of the config that the check wrote.
+fn printed(output: &str, root: &Path, config: &Path) -> Vec<TypeError> {
+    let of_files = ERROR.captures_iter(output).map(|found| TypeError {
+        file: name_in(root, &text(&root.join(&found[1]))),
+        line: found[2].parse().unwrap_or(0),
+        message: found[3].to_owned(),
+    });
+    let stopping = STOPPING.find_iter(output).map(|found| found.as_str().to_owned());
+    of_files.chain(stopping.map(|message| TypeError { file: name_in(root, &text(config)), line: 0, message })).collect()
 }
 
 /// Whether each text of a file has an error that the file does not have as it is: true, false, or None
@@ -191,6 +209,7 @@ pub fn errors_of_each(
     file: &str,
     original: &str,
     texts: &[&str],
+    stops: &mut Stops,
 ) -> Result<Vec<Option<bool>>> {
     let path = Path::new(file);
     let (Some(stem), Some(end), Some(directory)) = (path.file_stem(), path.extension(), path.parent()) else {
@@ -222,6 +241,7 @@ pub fn errors_of_each(
     let ran = run();
     files.iter().for_each(|file| drop(fs::remove_file(file)));
     let ran = ran?;
+    stops.tell_among(&printed(&ran.output, root, &config));
 
     let own = |text: &str, index: usize| text.replace(&name(index), &stem);
     let indices: HashMap<PathBuf, usize> = files.iter().cloned().enumerate().map(|(index, file)| (file, index)).collect();
@@ -242,7 +262,7 @@ pub fn errors_of_each(
     let is_syntax = |errors: &HashSet<(String, String)>| errors.iter().any(|(_, message)| message.starts_with("error TS1"));
     if errors[1..].iter().any(is_syntax) && !is_syntax(&errors[0]) {
         let rest: Vec<&str> = texts.iter().zip(&errors[1..]).filter(|(_, errors)| !is_syntax(errors)).map(|(text, _)| *text).collect();
-        let mut others = errors_of_each(runner, root, compiler, file, original, &rest)?.into_iter();
+        let mut others = errors_of_each(runner, root, compiler, file, original, &rest, stops)?.into_iter();
         return Ok(errors[1..].iter().map(|errors| if is_syntax(errors) { Some(true) } else { others.next().flatten() }).collect());
     }
     let before = declared(0);
