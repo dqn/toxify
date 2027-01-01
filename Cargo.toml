@@ -1,7 +1,9 @@
 [package]
 name = "toxify"
-version = "0.0.0"
+version = "0.1.0"
 description = "Find the tests a change adds that pass without the change"
+license = "MIT"
+repository = "https://github.com/dqn/toxify"
 edition = "2024"
 rust-version = "1.98"
 publish = false

@@ -1,0 +1,99 @@
+name: Release
+
+# A tag such as v0.1.0 publishes that version, which Cargo.toml has to name. Without a tag, it only
+# builds the packages.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { system: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { system: darwin-x64, os: macos-latest, target: x86_64-apple-darwin }
+          # With musl, the program runs whatever the C library of the system is.
+          - { system: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { system: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: target/${{ matrix.target }}/release/toxify --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.system }}
+          path: target/${{ matrix.target }}/release/toxify
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          path: programs
+      - run: |
+          node npm/pack.mjs programs packages
+          mkdir tarballs
+          for package in packages/*; do npm pack "./$package" --pack-destination tarballs; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: tarballs
+          if-no-files-found: error
+
+  try:
+    needs: pack
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: tarballs
+      - run: |
+          npm init -y > /dev/null
+          npm install --no-save --omit=optional ./tarballs/toxify-[0-9]*.tgz "./tarballs/toxify-$(node -p 'process.platform + "-" + process.arch')"-*.tgz
+          npx --no-install toxify lines --help
+
+  publish:
+    needs: try
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusts this workflow, so no token is kept
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: tarballs
+      # `toxify` itself last, as it asks for the others.
+      - run: |
+          npm install --global npm@latest
+          for tarball in $(ls tarballs/toxify-*-*.tgz) $(ls tarballs/toxify-[0-9]*.tgz); do
+            package=$(tar xzOf "$tarball" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); `${p.name}@${p.version}`')
+            [ "${package##*@}" = "${GITHUB_REF_NAME#v}" ] || { echo "$package is not of $GITHUB_REF_NAME"; exit 1; }
+            npm view "$package" version > /dev/null 2>&1 || npm publish "$tarball" --access public
+          done

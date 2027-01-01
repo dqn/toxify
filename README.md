@@ -6,8 +6,11 @@ A test written along with a fix can pass for the wrong reason: it never reaches 
 asserts something that was already true. `toxify` runs the added tests with the change and with its
 source files reverted, and lists the ones that pass both times.
 
-This is a prototype. It supports Vitest only and is not published. From a checkout of this repository,
-`cargo install --path .` installs it.
+```sh
+npm install --save-dev toxify
+```
+
+It supports Vitest only, on macOS and Linux.
 
 ## Usage
 
@@ -129,8 +132,8 @@ and fail only when `toxify` cannot tell:
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0 # to reach the merge base
-# Set up Node, and install the packages and toxify.
-- run: toxify --github || [ $? -eq 1 ]
+# Set up Node, and install the packages.
+- run: npx toxify --github || [ $? -eq 1 ]
 ```
 
 ## Limitations
@@ -144,10 +147,15 @@ and fail only when `toxify` cannot tell:
 - The installed packages are the checkout's, whatever the commit's lockfile says.
 - `toxify lines` does not undo what a command other than Vitest writes, so have such a command clean up
   after its tests.
-- Not tried on Windows.
 
 ## Development
 
 `cargo test` runs the unit tests, and `pnpm test` those and the ones in `test`, which run the program on
 small repositories. To run those with another Vitest, install the packages of `package.json` with that
 version elsewhere, and name the `node_modules` there in `TOXIFY_TEST_MODULES`.
+
+A tag such as `v0.1.0`, which names the version in `Cargo.toml`, publishes the npm packages.
+
+## License
+
+MIT
