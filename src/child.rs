@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -13,13 +13,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group, setsid};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use crate::directories::temporary_among;
 use crate::errors::{Error, Result};
+use crate::leftovers;
 use crate::text::pattern;
 
 pub struct Output {
@@ -126,11 +130,11 @@ impl Runner {
     pub fn run(&self, program: &OsStr, args: &[String], cwd: &Path, env: &Env, limits: Limits) -> Result<Output> {
         self.0.check()?;
         let mut command = grouped(program, args, cwd, env);
-        let (mut child, mut reader) = {
+        let (mut child, reader, (stopped, stop)) = {
             let _held = STARTING.lock().unwrap();
-            let (reader, writer) = io::pipe()?;
+            let ((reader, writer), stopping) = (io::pipe()?, io::pipe()?);
             command.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
-            (command.spawn().map_err(|error| not_run(program, &error))?, reader)
+            (command.spawn().map_err(|error| not_run(program, &error))?, reader, stopping)
         };
         // It holds the end of the pipe that is written to.
         drop(command);
@@ -143,21 +147,64 @@ impl Runner {
             kill(group, SIGKILL);
             let _ = sender.send(status);
         });
-        let reading = thread::spawn(move || {
-            let mut output = Vec::new();
-            let _ = reader.read_to_end(&mut output);
-            output
-        });
+        let (sender, written) = channel();
+        thread::spawn(move || sender.send(read_until(reader, &stopped)));
         let status = receive(&ended, group, limits);
         let timed_out = matches!(status, Err(RecvTimeoutError::Timeout));
         let status = status.or_else(|_| {
             kill(group, SIGKILL);
             ended.recv().map_err(|_| Error::exit("lost a process"))
         })?;
-        let output = reading.join().unwrap_or_default();
         self.0.groups.lock().unwrap().remove(&group);
+        let output = self.rest(&written, stop, env);
         self.0.check()?;
         Ok(Output { status: status?.code(), output: String::from_utf8_lossy(&output).into_owned(), timed_out })
+    }
+
+    /// What a command that has ended wrote. A process that it left running in a session of its own can
+    /// keep the output open for good: that one is ended where `env` tells how to find it, and the output
+    /// is not waited for when it is still open after that.
+    fn rest(&self, written: &Receiver<Vec<u8>>, stop: PipeWriter, env: &Env) -> Vec<u8> {
+        let without_those_left = |_| {
+            let temporary = temporary_among(env).ok_or(RecvTimeoutError::Timeout)?;
+            let running = self.0.groups.lock().unwrap().clone();
+            leftovers::end_others_with(temporary, &running);
+            written.recv_timeout(REST)
+        };
+        let all = written.recv_timeout(REST).or_else(without_those_left);
+        let so_far = |_| {
+            drop(stop);
+            written.recv()
+        };
+        all.or_else(so_far).unwrap_or_default()
+    }
+}
+
+/// How long to wait for the rest of what a command wrote, once it has ended.
+const REST: Duration = Duration::from_millis(250);
+
+/// What comes out of a pipe until no process has its other end open, or until that of `stop` is closed.
+fn read_until(mut pipe: PipeReader, stop: &PipeReader) -> Vec<u8> {
+    let (mut output, mut chunk) = (Vec::new(), [0; 1 << 16]);
+    loop {
+        let mut ready = [PollFd::new(&pipe, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
+        match poll(&mut ready, None) {
+            Err(Errno::INTR) => continue,
+            Err(_) => return output,
+            Ok(_) => {}
+        }
+        let [has_more, is_over] = ready.map(|one| !one.revents().is_empty());
+        if has_more {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return output,
+                Ok(count) => output.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return output,
+            }
+        }
+        if is_over {
+            return output;
+        }
     }
 }
 
@@ -357,19 +404,24 @@ fn kill(group: u32, signal: i32) {
 mod tests {
     use std::fs;
 
+    use rustix::process::{kill_process, test_kill_process};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::paths::node;
+    use crate::paths::{node, text};
 
-    fn ask(body: &str, time: u64, cpu: u64) -> (Answer<Value>, Duration) {
-        let dir = tempfile::tempdir().unwrap();
+    fn start(runner: &Runner, dir: &Path, body: &str, env: &Env) -> Started {
         let program = format!(
             "import net from 'node:net';\nconst channel = new net.Socket({{ fd: 3, readable: true, writable: true }});\n\
              channel.on('data', (data) => {{ const message = JSON.parse(data); const send = (reply) => channel.write(JSON.stringify(reply) + '\\n'); {body} }});\n"
         );
-        fs::write(dir.path().join("a.mjs"), program).unwrap();
-        let started = Runner::new().unwrap().start(node().unwrap().as_os_str(), &["a.mjs".into()], dir.path(), &[]).unwrap();
+        fs::write(dir.join("a.mjs"), program).unwrap();
+        runner.start(node().unwrap().as_os_str(), &["a.mjs".into()], dir, env).unwrap()
+    }
+
+    fn ask(body: &str, time: u64, cpu: u64) -> (Answer<Value>, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let started = start(&Runner::new().unwrap(), dir.path(), body, &[]);
         let since = Instant::now();
         let limits = Limits { time: Some(Duration::from_millis(time)), cpu: Some(Duration::from_millis(cpu)) };
         let answer = started.ask(&json!({ "a": 1 }), limits).unwrap();
@@ -424,5 +476,53 @@ mod tests {
         };
         assert!(run("while :; do :; done").timed_out);
         assert_eq!((run("sleep 2").status, run("sleep 2").timed_out), (Some(0), false));
+    }
+
+    /// Run a command that leaves a process running in a session of its own, with its output open, and
+    /// prints the number of that process. Returns that, and how long the command took.
+    fn leave(runner: &Runner, env: &Env) -> (Pid, Duration) {
+        let script = "const left = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], \
+                      { detached: true, stdio: 'inherit' });\nconsole.log(left.pid);\nleft.unref();";
+        let since = Instant::now();
+        let run = runner.run(node().unwrap().as_os_str(), &["-e".into(), script.into()], Path::new("/"), env, Limits::default()).unwrap();
+        (Pid::from_raw(run.output.trim().parse().unwrap()).unwrap(), since.elapsed())
+    }
+
+    fn temporary(dir: &Path) -> [(String, String); 1] {
+        [("TMPDIR".to_owned(), text(dir))]
+    }
+
+    #[test]
+    fn does_not_wait_for_what_a_command_left_running_with_its_output_open() {
+        let (left, took) = leave(&Runner::new().unwrap(), &[]);
+        let still_runs = test_kill_process(left).is_ok();
+        let _ = kill_process(left, Signal::KILL);
+        assert!(still_runs && took < Duration::from_secs(10), "{still_runs} {took:?}");
+    }
+
+    #[test]
+    fn ends_what_a_command_left_running_with_the_directory_for_temporary_files_it_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, took) = leave(&Runner::new().unwrap(), &temporary(dir.path()));
+        let is_gone = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(50));
+            test_kill_process(left).is_err()
+        });
+        let _ = kill_process(left, Signal::KILL);
+        assert!(is_gone && took < Duration::from_secs(10), "{is_gone} {took:?}");
+    }
+
+    #[test]
+    fn leaves_a_program_that_stays_with_the_same_directory_for_temporary_files_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::new().unwrap();
+        let started = start(&runner, dir.path(), "send({ b: message.a });", &temporary(dir.path()));
+        let limits = Limits { time: Some(Duration::from_secs(60)), cpu: None };
+        let ask = || started.ask::<Value>(&json!({ "a": 1 }), limits).unwrap();
+        assert_eq!(ask(), Answer::Reply(json!({ "b": 1 })));
+        let (left, _) = leave(&runner, &temporary(dir.path()));
+        let _ = kill_process(left, Signal::KILL);
+        assert_eq!(ask(), Answer::Reply(json!({ "b": 1 })));
+        started.stop();
     }
 }

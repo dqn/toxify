@@ -5,6 +5,7 @@ use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use crate::child::Env;
 use crate::disk::delete_later;
 use crate::errors::{Result, log};
 use crate::leftovers;
@@ -21,6 +22,11 @@ pub fn temporary_of(dir: &Path) -> PathBuf {
 /// The variable that tells what runs in a copy about that directory.
 pub fn temporary_in(dir: &Path) -> (String, String) {
     ("TMPDIR".to_owned(), text(&temporary_of(dir)))
+}
+
+/// That directory, where the variables for what runs tell about one.
+pub fn temporary_among(env: &Env) -> Option<&Path> {
+    env.iter().find(|(name, _)| name == "TMPDIR").map(|(_, dir)| Path::new(dir))
 }
 
 /// A name that no other directory has.

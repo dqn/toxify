@@ -9,6 +9,13 @@ import { Repo } from "./repo.ts";
 const cli = path.resolve(import.meta.dirname, "../target/release/karaburi");
 const withoutIds = (stdout: string) => stdout.replace(/ \[[0-9a-f]{8}\]$/gm, "");
 
+/** A script that leaves a process running for a time, with the output open. Its command line names the repository. */
+const leave = (repo: Repo, options: string, ms: number) => {
+  const left = `setTimeout(() => {}, ${ms}); // ${repo.dir}`;
+  return `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(left)}], ${options}).unref();\n`;
+};
+const OWN_SESSION = `{ stdio: "inherit", detached: true }`;
+
 describe.concurrent("karaburi lines", () => {
   test("names the added lines that the change's tests pass without", async ({ expect }) => {
     using repo = new Repo(base);
@@ -94,15 +101,46 @@ describe.concurrent("karaburi lines", () => {
     expect(repo.processes()).toEqual([]);
   });
 
-  test("stops what a command leaves running, even with its output open", async ({ expect }) => {
+  test.each([
+    ["", `{ stdio: "inherit" }`],
+    [" in a session of its own", OWN_SESSION],
+  ])("stops what a command leaves running%s, even with its output open", async (_, options) => {
     using repo = new Repo({ "a.txt": "a\n" });
-    const left = `setTimeout(() => {}, 20_000); // ${repo.dir}`;
-    const leave = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(left)}], { stdio: "inherit" }).unref();`;
+    repo.commit({ "leave.cjs": leave(repo, options, 20_000) });
     const started = Date.now();
-    const { stdout } = await repo.run(["lines", "--json", "a.txt:1", "--", "node", "-e", leave]);
+    const { stdout } = await repo.run(["lines", "--json", "a.txt:1", "--", "node", "leave.cjs"]);
     expect(verdicts(stdout)).toEqual({ "a.txt:1": "survived" });
     expect(Date.now() - started).toBeLessThan(15_000);
     expect(repo.processes()).toEqual([]);
+  });
+
+  test("stops a run that hangs without a line, whatever it left running with its output open", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "1\n2\n" });
+    const hangs = `if (!require("node:fs").readFileSync("a.txt", "utf8").includes("2")) setTimeout(() => {}, 30_000);\n`;
+    repo.commit({ "check.cjs": leave(repo, OWN_SESSION, 12_000) + hangs });
+    const started = Date.now();
+    const { stdout } = await repo.run(["lines", "--json", "--timeout", "3", "a.txt:2", "--", "node", "check.cjs"]);
+    expect(verdicts(stdout)).toEqual({ "a.txt:2": "timeout" });
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(repo.processes()).toEqual([]);
+  });
+
+  test("stops at once when it is terminated, whatever the command left running with its output open", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "1\n" });
+    const started = path.join(repo.dir, ".git/started");
+    const waits = `require("node:fs").writeFileSync(${JSON.stringify(started)}, "");\nsetTimeout(() => {}, 30_000);\n`;
+    repo.commit({ "check.cjs": leave(repo, OWN_SESSION, 30_000) + waits });
+    const { child, result } = repo.start(["lines", "a.txt:1", "--", "node", "check.cjs"]);
+    while (!fs.existsSync(started)) {
+      expect(child.exitCode).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const stopped = Date.now();
+    child.kill("SIGTERM");
+    expect((await result).status).toBe(143);
+    expect(Date.now() - stopped).toBeLessThan(20_000);
+    expect(repo.processes()).toEqual([]);
+    expect(await repo.left()).toEqual([]);
   });
 
   test("runs a command that names the checkout by its full path on the copy", async ({ expect }) => {
