@@ -92,7 +92,8 @@ jobs:
       # `@dqn/maomao` itself last, as it asks for the others.
       - run: |
           npm install --global npm@latest
-          for tarball in $(ls tarballs/dqn-maomao-*-*.tgz) $(ls tarballs/dqn-maomao-[0-9]*.tgz); do
+          # Without the ./, npm takes them for repositories on GitHub.
+          for tarball in $(ls ./tarballs/dqn-maomao-*-*.tgz) $(ls ./tarballs/dqn-maomao-[0-9]*.tgz); do
             package=$(tar xzOf "$tarball" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); `${p.name}@${p.version}`')
             [ "${package##*@}" = "${GITHUB_REF_NAME#v}" ] || { echo "$package is not of $GITHUB_REF_NAME"; exit 1; }
             npm view "$package" version > /dev/null 2>&1 || npm publish "$tarball" --access public
