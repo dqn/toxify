@@ -315,6 +315,14 @@ test("is ok", () => {
     const nothing = await repo.run(["lines", "add.ts:1-3", ...command], "src");
     expect(nothing.stderr).toContain("no line to try in src/add.ts:1-3");
     expect(nothing.status).toBe(2);
+
+    // A result names a file from the root, and that name is taken where it is none from here.
+    const fromRoot = await repo.run(["lines", "--list", "src/add.ts:4", "lib/twice.mjs:2"], "src");
+    expect(withoutIds(fromRoot.stdout)).toContain(' - src/add.ts:4 if (a > 1e15) throw new Error("too large");\n');
+    expect(withoutIds(fromRoot.stdout)).toContain(" - lib/twice.mjs:2 return n * 2;\n");
+    repo.write({ "src/lib/twice.mjs": "export const twice = (n) => {\n  return n + n;\n};\n" });
+    const fromHere = await repo.run(["lines", "--list", "lib/twice.mjs:2"], "src");
+    expect(withoutIds(fromHere.stdout)).toContain(" - src/lib/twice.mjs:2 return n + n;\n");
   });
 
   test("leaves a symbolic link, and the file it points to, alone", async ({ expect }) => {
@@ -390,6 +398,8 @@ test("is ok", () => {
     expect(verdicts(lines.stdout)).toEqual({ "a/x.txt:1": "survived", "a/x.txt:3": "survived" });
     const part = await run("x.txt:1-3", "--skip", "x.txt:2", "--sub", "\\d");
     expect(changes(part.stdout)).toEqual({ "1: 1 -> ": "survived", "3: 3 -> ": "survived" });
+    const fromRoot = await run("--skip", "a/x.txt:1-2,4", "--skip", "a/y.txt:1", "HEAD");
+    expect(verdicts(fromRoot.stdout)).toEqual(verdicts(change.stdout));
   });
 
   test("skips lines around a change too", async ({ expect }) => {

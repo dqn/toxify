@@ -109,7 +109,8 @@ line. That can take minutes, so give it a `--budget`, or name a command.
 
 Unlike `karaburi`, it is for use while you work: without a commit or a range, it also tries what you
 have not committed, staged or not. `--since <commit>` takes the merge base with that commit instead
-of the default branch. Given lines are those of the file as it is in your checkout.
+of the default branch. Given lines are those of the file as it is in your checkout. Name the file from
+the current directory, or the way a result names it, from the root of the repository.
 
 ```text
  ✗ src/add.ts:2 if (strict && a > 1e15) {

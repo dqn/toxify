@@ -238,11 +238,9 @@ fn given_lines(copy: &Copy, here: &Checkout, targets: &[Target]) -> Result<Found
     let mut found = Found::default();
     let mut labels = Vec::new();
     for Target { file, ranges } in targets {
-        let within = relative(&here.git.root, &resolved(&here.cwd.join(file)));
-        let name = path_text(&within);
-        if is_outside(&within) || !copy.has_file(&name)? {
+        let Some(name) = file_named(copy, here, file)? else {
             return Err(Error::exit(format!("cannot try {file}: Git ignores it, or it is not a regular file of this repository")));
-        }
+        };
         let text = copy.read(&name)?;
         let count = text.strip_suffix('\n').unwrap_or(&text).split('\n').count();
         let lines = found.files.entry(name.clone()).or_default();
@@ -258,6 +256,19 @@ fn given_lines(copy: &Copy, here: &Checkout, targets: &[Target]) -> Result<Found
         labels.push(format!("{name}:{ranges}"));
     }
     Ok(Found { label: labels.join(" "), ..found })
+}
+
+/// The regular file of the copy that a name is of. It counts from the current directory, or else from
+/// the root, which is how a result names a file.
+fn file_named(copy: &Copy, here: &Checkout, file: &str) -> Result<Option<String>> {
+    for from in [&here.cwd, &here.git.root] {
+        let within = relative(&here.git.root, &resolved(&from.join(file)));
+        let name = path_text(&within);
+        if !is_outside(&within) && copy.has_file(&name)? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// The path with the links in its directory followed, where that is there. The file itself can be a

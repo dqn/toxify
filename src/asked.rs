@@ -27,7 +27,8 @@ survives with every other test that uses the code. It never runs a test in an e2
 
 Without a commit or a range, the change is what the files in the checkout, committed or not, add
 since the merge base with the default branch. With <file>:<lines>, such as src/a.ts:3,10-20, it
-tries those lines of the file in the checkout, changed or not.
+tries those lines of the file in the checkout, changed or not. A <file> counts from the current
+directory, or the way a result names it, from the root of the repository.
 
 It works on a temporary copy, and tries the changed files in the current directory. The command runs
 in the copy, also where it names the checkout by its full path, and must read those files, not a
@@ -102,7 +103,7 @@ pattern! {
 
 /// Lines of a file, as <file>:<lines> names them.
 pub struct Target {
-    /// Relative to the current directory.
+    /// As given: it counts from the current directory, or from the root.
     pub file: String,
     /// Such as 3,10-20.
     pub ranges: String,
