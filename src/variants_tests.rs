@@ -101,6 +101,11 @@ fn removes_each_element_of_an_array_other_than_one_on_a_line_of_its_own() {
 fn does_not_copy_what_is_copied() {
     assert_eq!(changes("const a = [...b];\n"), ["1: [...b] -> b", "1: ...b -> "]);
     assert_eq!(changes("const a = { ...b };\n"), ["1: { ...b } -> b", "1:  ...b  -> "]);
+    // What is beside it does not take a part of it.
+    assert_eq!(texts("a = [...b || c].length;\n", "a.ts", 1)[0], "a = (b || c).length;\n");
+    assert_eq!(texts("a = { ...b ?? c }.d;\n", "a.ts", 1)[0], "a = (b ?? c).d;\n");
+    assert_eq!(texts("a = [...b.c].length;\n", "a.ts", 1)[0], "a = b.c.length;\n");
+    assert_eq!(changes("a = [...b || c].length;\n")[0], "1: [...b || c] -> b || c");
 }
 
 #[test]

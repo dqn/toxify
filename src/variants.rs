@@ -168,6 +168,18 @@ impl<'t> Finder<'t> {
         [blank(before.zip(to.chars().next())), to, blank(to.chars().next_back().zip(after))].concat()
     }
 
+    /// Put what an array or an object copies in its place, in parentheses unless it reads as one whatever
+    /// is beside it. The change is called the same with them.
+    fn replace_by_copied(&mut self, span: Span, copied: &Expression) {
+        let code = self.code(copied.span());
+        if is_whole(copied) {
+            return self.replace(span, code);
+        }
+        let count = self.found.len();
+        self.replace(span, &format!("({code})"));
+        self.found[count..].iter_mut().for_each(|added| added.to = code.to_owned());
+    }
+
     /// Replace the first `from` between two parts of an expression, other than in a comment.
     fn replace_between(&mut self, start: u32, end: u32, from: &str, to: &str) {
         let between = COMMENT.replace_all(self.code(Span::new(start, end)), |found: &regex::Captures| " ".repeat(found[0].len()));
@@ -495,7 +507,7 @@ impl<'a> Visit<'a> for Finder<'_> {
     fn visit_array_expression(&mut self, node: &ArrayExpression<'a>) {
         match node.elements.as_slice() {
             [] => self.replace(node.span, "[undefined]"),
-            [ArrayExpressionElement::SpreadElement(all)] => self.replace(node.span, self.code(all.argument.span())),
+            [ArrayExpressionElement::SpreadElement(all)] => self.replace_by_copied(node.span, &all.argument),
             _ => {}
         }
         let parts = node.elements.iter().map(|element| (!element.is_elision()).then(|| element.span()));
@@ -505,7 +517,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_object_expression(&mut self, node: &ObjectExpression<'a>) {
         if let [ObjectPropertyKind::SpreadProperty(all)] = node.properties.as_slice() {
-            self.replace(node.span, self.code(all.argument.span()));
+            self.replace_by_copied(node.span, &all.argument);
         }
         self.remove_each(node.span, &node.properties.iter().map(|property| Some(property.span())).collect::<Vec<_>>());
         walk::walk_object_expression(self, node);
@@ -709,6 +721,23 @@ impl<'a> Visit<'a> for Finder<'_> {
 fn joins((one, other): (char, char)) -> bool {
     let is_of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     if is_of_name(one) { is_of_name(other) } else { one == other && matches!(one, '+' | '-') }
+}
+
+/// Whether an expression reads as one whatever is beside it, as a name or a call does.
+fn is_whole(value: &Expression) -> bool {
+    matches!(
+        value,
+        Expression::Identifier(_)
+            | Expression::ThisExpression(_)
+            | Expression::ParenthesizedExpression(_)
+            | Expression::ArrayExpression(_)
+            | Expression::StringLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::CallExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::PrivateFieldExpression(_)
+    )
 }
 
 /// Where an expression is, without the parentheses around it.
