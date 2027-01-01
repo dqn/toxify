@@ -277,6 +277,16 @@ test("is ok", () => {
     }
   });
 
+  test("tries a file in the root whose name starts with a dash", async ({ expect }) => {
+    using repo = new Repo({});
+    repo.commit({ "-dash.txt": "1\n" });
+    const listed = await repo.run(["lines", "--list", "HEAD"]);
+    expect(listed.stderr).not.toContain("failed");
+    expect(withoutIds(listed.stdout)).toContain(" - -dash.txt:1 1\n");
+    const { stdout } = await repo.run(["lines", "--json", "HEAD", "--", "node", "--version"]);
+    expect(verdicts(stdout)).toEqual({ "-dash.txt:1": "survived" });
+  });
+
   test("tries the changed files it is told to", async ({ expect }) => {
     using repo = new Repo({ "a.mjs": "", "b.mjs": "", ".github/ci.yml": "" });
     repo.commit({ "a.mjs": "export {};\n", "b.mjs": "export {};\n", ".github/ci.yml": "name: ci\n" });

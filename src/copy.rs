@@ -445,7 +445,7 @@ impl Copy {
         for name in files {
             delete(&self.dir.join(name))?;
         }
-        let list = ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit];
+        let list = ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "--full-tree", commit, "--"];
         // Longer arguments can be more than a command takes.
         let named: &[String] = if files.len() < 500 { files } else { &[] };
         let in_commit = self.git.names(&list.into_iter().chain(named.iter().map(String::as_str)).collect::<Vec<_>>())?;

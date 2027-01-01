@@ -45,7 +45,7 @@ impl Git {
         let mut command = Command::new(&*PROGRAM);
         command.args(args).current_dir(&self.root).envs(self.env.iter().map(|(name, value)| (name, value)));
         command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = spawn(&mut command).map_err(|error| Error::exit(format!("git {} failed: {error}", args[0])))?;
+        let mut child = spawn(&mut command).map_err(|error| Error::exit(format!("git {} failed: {error}", subcommand(args))))?;
         if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
             // One that fails closes its input, and tells why by its status.
             let _ = stdin.write_all(input.as_bytes());
@@ -65,7 +65,7 @@ impl Git {
     pub fn run_on(&self, args: &[&str], input: Option<&str>) -> Result<String> {
         let output = self.output(args, input)?;
         if !output.status.success() {
-            return Err(Error::exit(format!("git {} failed: {}", args[0], text(&output.stderr).trim())));
+            return Err(Error::exit(format!("git {} failed: {}", subcommand(args), text(&output.stderr).trim())));
         }
         Ok(text(&output.stdout))
     }
@@ -78,6 +78,13 @@ impl Git {
 
 pub fn names(output: &str) -> Vec<String> {
     output.split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect()
+}
+
+/// The subcommand among the arguments, which options of Git itself can come before.
+fn subcommand<'a>(args: &[&'a str]) -> &'a str {
+    let before = [""].into_iter().chain(args.iter().copied());
+    let is_own = |(word, before): &(&&str, &str)| !word.starts_with('-') && !matches!(*before, "-c" | "--git-dir");
+    args.iter().zip(before).find(is_own).map_or("", |(word, _)| word)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -94,5 +101,22 @@ pub fn forget_hook_repository() {
     for name in output.map(|output| text(&output.stdout)).unwrap_or_default().lines() {
         // SAFETY: no other thread reads the environment.
         unsafe { env::remove_var(name) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_subcommand_that_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        for options in [&[][..], &["--literal-pathspecs"], &["-c", "core.quotePath=false", "--git-dir", ".", "--literal-pathspecs"]] {
+            let Err(Error::Exit(message)) = git.run(&[options, &["ls-tree", "no-such-commit"]].concat()) else {
+                panic!("git {options:?} ls-tree passes");
+            };
+            assert!(message.starts_with("git ls-tree failed: "), "{message}");
+        }
     }
 }
