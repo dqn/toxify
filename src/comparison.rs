@@ -19,7 +19,7 @@ use crate::syntax::Lines;
 use crate::text::{distinct, group_by, pattern};
 use crate::typecheck::{Checker, TypeError};
 use crate::verdict::{Judged, Touched, Verdict, doubt, gained, judge, looped, unproved};
-use crate::vitest::{Names, Report, WORKERS, judging, list_tests, read_report, run_vitest};
+use crate::vitest::{Names, Report, WORKERS, judging, list_tests, read_report, run_errors, run_vitest};
 
 pattern! {
     TYPE_ASSERTION = r"\b(expectTypeOf|assertType)\b|@ts-expect-error";
@@ -54,6 +54,12 @@ fn report_in(root: &Path) -> PathBuf {
     root.join(".git/karaburi-kept.json")
 }
 
+/// What to say of test files that Vitest runs no test of, while nothing went wrong.
+pub fn left_out(files: &[String]) -> String {
+    let them = if files.len() == 1 { "it" } else { "them" };
+    format!("Vitest runs no test of {}: its config or the arguments after -- leave {them} out", files.join(", "))
+}
+
 impl Kept {
     /// Have one load, for a copy that is to be in `root`, unless a new one for each run could tell
     /// something else, such as when the change is to a config. `here` is the current directory, which
@@ -70,9 +76,9 @@ impl Kept {
 }
 
 impl Comparison<'_> {
-    /// Judge the tests of these files that the change adds or edits, or that need it. There are none
-    /// when no test runs.
-    pub fn judge(&self, files: &[String]) -> Result<Vec<Judged>> {
+    /// Judge the tests of these files that the change adds or edits, or that need it. None when Vitest
+    /// runs no test of the files.
+    pub fn judge(&self, files: &[String]) -> Result<Option<Vec<Judged>>> {
         let Change { reverted, kept, added_lines, .. } = self.change;
         log(format!("running {} test file(s) with {}", files.len(), self.range.base.label));
         if let Some(kept) = self.kept.borrow().as_ref() {
@@ -89,7 +95,14 @@ impl Comparison<'_> {
             return Err(Error::exit(lines.join("\n")));
         }
         if with_change.tests.is_empty() {
-            return Ok(Vec::new());
+            // A Vitest that stays gives way to a new one when something keeps it from running any test.
+            let errors = run_errors(&self.copy.dir);
+            return if errors.is_empty() { Ok(None) } else { Err(Error::exit(format!("Vitest ran no test: {}", errors.join("\n")))) };
+        }
+        let is_run = |file: &&String| with_change.tests.iter().any(|test| test.file == **file);
+        let left: Vec<String> = files.iter().filter(|file| !is_run(file)).cloned().collect();
+        if !left.is_empty() {
+            log(left_out(&left));
         }
         let edited = self.edited(files, &with_change)?;
 
@@ -133,7 +146,7 @@ impl Comparison<'_> {
         self.confirm(&mut judged, |file| !unloaded.contains(file))?;
         self.close();
         self.check_types(&mut judged, &with_change)?;
-        Ok(judged)
+        Ok(Some(judged))
     }
 
     pub fn close(&self) {

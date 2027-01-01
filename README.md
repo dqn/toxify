@@ -78,6 +78,10 @@ A `?` says nothing about the test. Take `karaburi lines` for the files the chang
 Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services, and
 `karaburi` runs each test two or three times.
 
+A test file that Vitest runs no test of, since its config or the arguments after `--` leave it out, is
+named and not judged. That is no failure, since the file can be for another test runner. When
+something else keeps Vitest from running any test, the run ends with what went wrong.
+
 To save its start, those runs share one Vitest (Vitest 4 or later). A run that this could mislead has a
 new one: when the config or a global setup can load a reverted file, or a plugin gives a reverted file
 as it was before.
@@ -406,4 +410,5 @@ and fail only when `karaburi` cannot tell:
 
 `cargo test` runs the unit tests, and `pnpm test` those and the ones in `test`, which run the program on
 small repositories. The `.mjs` files in `src` are part of the program: it has Node run them, to keep
-Vitest and TypeScript running, and the tests in Vitest to try one change after another.
+Vitest and TypeScript running, the tests in Vitest to try one change after another, and Vitest to
+report what goes wrong apart from the tests.

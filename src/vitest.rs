@@ -133,6 +133,10 @@ pub fn is_vitest(word: &str) -> bool {
     word.rsplit('/').next().is_some_and(|name| VITEST.is_match(name))
 }
 
+/// A reporter that writes what went wrong apart from the tests, which the JSON report leaves out, to
+/// the file `karaburi-errors.json` beside it.
+const REPORTER: &str = include_str!("error_reporter.mjs");
+
 /// Run test files, given and reported relative to `root`, which is a copy, with the Vitest nearest
 /// `cwd`. None when it goes over the limits.
 pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String], limits: Limits) -> Result<Option<Report>> {
@@ -140,9 +144,13 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
         .ok_or_else(|| Error::exit(format!("no node_modules/.bin/vitest in {} or above it", cwd.display())))?;
     let out = root.join(".git/karaburi-vitest.json");
     let _ = fs::remove_file(&out);
+    let reporter = root.join(".git/karaburi-errors.mjs");
+    fs::write(&reporter, REPORTER)?;
+    let _ = fs::remove_file(reporter.with_extension("json"));
     let mut words = vec!["run".to_owned()];
     words.extend(files.iter().map(|name| text(&root.join(name))));
     words.extend(["--reporter=json".to_owned(), format!("--outputFile={}", out.display()), "--includeTaskLocation".to_owned()]);
+    words.push(format!("--reporter={}", reporter.display()));
     words.extend(judging(args));
     let run = runner.run(bin.as_os_str(), &words, cwd, &[temporary_in(root)], limits)?;
     if run.timed_out {
@@ -150,6 +158,14 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     }
     let report = read_report(&out, root, files, None)?;
     report.map(Some).ok_or_else(|| Error::exit(format!("Vitest wrote no report:\n{}", tail(&run.output))))
+}
+
+/// What the Vitest that `run_vitest` started last in `root` says went wrong apart from the tests, which
+/// can be why it ran none. Nothing when it started none there.
+pub fn run_errors(root: &Path) -> Vec<String> {
+    let errors = fs::read(root.join(".git/karaburi-errors.json")).ok().and_then(|errors| serde_json::from_slice(&errors).ok());
+    let within = format!("{}/", text(root));
+    errors.map_or_else(Vec::new, |errors: Vec<String>| errors.iter().map(|error| error.replace(&within, "")).collect())
 }
 
 /// The arguments, with those that have each test count, also after a failure where the config would stop.

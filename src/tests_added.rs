@@ -8,7 +8,7 @@ use crate::args::{Spec, flag, parse, value};
 use crate::change::{Change, committed, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
-use crate::comparison::{Comparison, Kept};
+use crate::comparison::{Comparison, Kept, left_out};
 use crate::copy::{Copy, Listing};
 use crate::describe_tests::{describe, json, notices};
 use crate::errors::{Error, Result, log, print};
@@ -130,7 +130,10 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
     let judged = comparison.judge(&files);
     comparison.close();
     copy.remove();
-    let judged = runner.unless_stopped(judged)?;
+    let Some(judged) = runner.unless_stopped(judged)? else {
+        finish(&left_out(&files), &[]);
+        return Ok(0);
+    };
     if judged.is_empty() {
         finish(&format!("{nothing}, and no test of {} fails without the change", files.join(", ")), &[]);
         return Ok(0);

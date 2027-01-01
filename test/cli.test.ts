@@ -459,6 +459,27 @@ describe.concurrent("karaburi", () => {
     expect(sourceOnly.status).toBe(0);
   });
 
+  test("says which test files Vitest runs no test of, and passes", async ({ expect }) => {
+    using repo = new Repo(base);
+    const spec = `${IMPORTS}test("stays above zero", () => {\n  expect(add(-2, 1)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES, "src/add.spec.ts": spec });
+    for (const more of [[], ["--reporter=default"]]) {
+      const none = await repo.run(["HEAD", "--", "--exclude", "src/**", ...more]);
+      expect(none.stdout).toBe("Vitest runs no test of src/add.spec.ts, src/add.test.ts: its config or the arguments after -- leave them out\n");
+      expect(none.status).toBe(0);
+    }
+
+    const one = await repo.run(["--json", "HEAD", "--", "--exclude", "**/*.spec.ts"]);
+    expect(verdicts(one.stdout)).toEqual({ clamps: "proved" });
+    expect(one.stderr).toContain("karaburi: Vitest runs no test of src/add.spec.ts: its config or the arguments after -- leave it out\n");
+    expect(one.status).toBe(0);
+
+    repo.commit({ "src/add.ts": CLAMPED.replace("a + b", "b + a"), "src/add.test.ts": `// The sum.\n${repo.read("src/add.test.ts")}` });
+    const ran = await repo.run(["HEAD"]);
+    expect(ran.stdout).toBe("HEAD has no added test here, and no test of src/add.test.ts fails without the change\n");
+    expect(ran.status).toBe(0);
+  });
+
   test("reverts what --source names and keeps what --keep names", async ({ expect }) => {
     using repo = new Repo({
       ...base,
@@ -618,6 +639,21 @@ describe.concurrent("karaburi", () => {
     const { status, stderr } = await repo.run(["HEAD"]);
     expect(stderr).toMatch(/src\/lost\.test\.ts does not load with the change: .*not-installed/);
     expect(status).toBe(2);
+  });
+
+  test("stops with what went wrong when that keeps Vitest from running any test", async ({ expect }) => {
+    using repo = new Repo({
+      ...base,
+      "vitest.config.ts": `export default { test: { globalSetup: "./setup.ts" } };\n`,
+      "setup.ts": `export default () => {\n  throw new Error("no database");\n};\n`,
+    });
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
+    for (const args of [["HEAD"], ["HEAD", "--", "--reporter=default"]]) {
+      const { status, stdout, stderr } = await repo.run(args);
+      expect(stderr).toContain("karaburi: Vitest ran no test: no database\n");
+      expect(stdout).toBe("");
+      expect(status).toBe(2);
+    }
   });
 
   test("uses ignored files and leaves them in place", async ({ expect }) => {

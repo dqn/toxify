@@ -205,7 +205,9 @@ async function run({ vitest, tests, bail, early }, request) {
   for (const { config } of [vitest, ...vitest.projects]) Object.assign(config, { bail: request.everyFailure ? 0 : bail, maxWorkers: workersOf(config, request) });
   const specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
   process.exitCode = undefined;
-  await vitest.runTestSpecifications(specs);
+  const { unhandledErrors } = await vitest.runTestSpecifications(specs);
+  // A new Vitest tells what kept this one from running any test, when that happens there too.
+  if (report && ended.size === 0 && unhandledErrors.length > 0) return void (await vitest.close());
   const failing = [...ended].filter((module) => module.state() === "failed");
   return {
     passed: !process.exitCode,
