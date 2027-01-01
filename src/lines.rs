@@ -275,7 +275,7 @@ fn file_named(copy: &Copy, here: &Checkout, file: &str) -> Result<Option<String>
     for from in [&here.cwd, &here.git.root] {
         let within = relative(&here.git.root, &resolved(&from.join(file)));
         let name = path_text(&within);
-        if !is_outside(&within) && copy.has_file(&name)? {
+        if !is_outside(&within) && !name.is_empty() && copy.has_file(&name)? {
             return Ok(Some(name));
         }
     }

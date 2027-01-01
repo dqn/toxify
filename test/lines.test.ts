@@ -726,6 +726,7 @@ export const wrong: string = 1;
     ["lines in reverse", ["src/add.ts:1-0", "--", "true"], "src/add.ts has 1 line(s), not 1-0"],
     ["a line before the first", ["src/add.ts:0", "--", "true"], "src/add.ts has 1 line(s), not 0"],
     ["a directory", ["src:1", "--", "true"], "cannot try src"],
+    ["the current directory", [".:1", "--", "true"], "cannot try .: Git ignores it, or it is not a regular file"],
     ["lines that do not end", ["src/add.ts:1-", "--", "true"], "expected <file>:<lines>, such as src/add.ts:3 or src/add.ts:3,10-20, got src/add.ts:1-"],
     ["a file alone", ["src/add.ts", "--", "true"], "expected <file>:<lines>, such as src/add.ts:3 or src/add.ts:3,10-20, got src/add.ts"],
     ["what is neither a commit nor a file", ["src/no.ts:1-", "--", "true"], "git rev-list failed"],
