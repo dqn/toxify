@@ -171,7 +171,13 @@ function open({ base, config: { file: config, contents } }) {
   /** What tsc prints for some of the files, as they are now. */
   const errorsIn = (names) => {
     // Without the last program, since files can have come and gone.
-    const program = create(names);
+    let program = create(names);
+    // tsc checks nothing when one of the files is JavaScript that the options do not allow. So once more with the
+    // files that the program took.
+    if (program.getOptionsDiagnostics().some(({ code }) => code === 6504)) {
+      names = names.filter((name) => program.getSourceFile(name));
+      program = create(names);
+    }
     const each = (kind) => names.flatMap((name) => program[kind](program.getSourceFile(name)));
     // It leaves out what a later step finds when an earlier one finds something.
     const steps = [

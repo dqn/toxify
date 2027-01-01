@@ -53,10 +53,10 @@ it is. There is no comment to allow a test, so do not make a run that has to pas
 
 A test that passes at runtime still counts as `✓` when it uses `expectTypeOf`, `assertType`, or
 `@ts-expect-error` and has a type error only without the change. With no such assertion it is `~`:
-the type error can be what the test checks, or only come from calling what the change adds. Only
-tests in TypeScript are checked, each with the `tsconfig.json` nearest it. When tsc stops at an error
-before it checks a file, such as for types that are not installed, `karaburi` prints that error, and
-no type error counts.
+the type error can be what the test checks, or only come from calling what the change adds. Each
+test is checked with the `tsconfig.json` nearest it, and a test in JavaScript only where that allows
+JavaScript. When tsc stops at an error before it checks a file, such as for types that are not
+installed, `karaburi` prints that error, and no type error counts.
 
 What fails without the change runs once more that way, since a test can fail for another reason, such
 as the time it takes. If it passes then, it is `?`.

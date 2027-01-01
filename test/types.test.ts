@@ -69,6 +69,11 @@ describe.concurrent("the type check of added tests", () => {
     "src/lib/add.ts": add(", _label?: string"),
     "src/test/add.test.ts": `${imports}test("takes a label", () => {\n  expectTypeOf(add).parameter(2).toEqualTypeOf<string | undefined>();\n});\n`,
   };
+  /** The same change, with a test in JavaScript that has a type error without it where tsc checks JavaScript. */
+  const ignores = {
+    "src/lib/add.ts": add(", _label?: string"),
+    "src/test/sum.test.js": `${imports}test("ignores the label", () => {\n  expect(add(1, 2, "x")).toBe(3);\n});\n`,
+  };
   const judged = (stdout: string) =>
     Object.fromEntries((JSON.parse(stdout) as { tests: { name: string; verdict: string }[] }).tests.map((t) => [t.name, t.verdict]));
 
@@ -84,8 +89,26 @@ describe.concurrent("the type check of added tests", () => {
     using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
     useTypeScript(repo, installed);
     repo.commit({ ...labelled, "src/test/sum.test.js": `${imports}test("adds", () => {\n  expect(add(1, 2)).toBe(3);\n});\n` });
-    const { stdout } = await repo.run(["--json", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["--json", "HEAD"]);
     expect(judged(stdout)).toEqual({ "takes a label": "proved", adds: "unproved" });
+    expect(stderr).not.toContain("the type check stops");
+  });
+
+  test.for(["typescript", "typescript6"])("checks a test in JavaScript where the options allow it, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
+    useTypeScript(repo, installed, { ...OPTIONS, allowJs: true, checkJs: true });
+    repo.commit(ignores);
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "ignores the label": "type-only" });
+  });
+
+  test.for(["typescript", "typescript6"])("leaves a test in JavaScript alone where the options do not allow it, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
+    useTypeScript(repo, installed);
+    repo.commit(ignores);
+    const { stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "ignores the label": "unproved" });
+    expect(stderr).not.toContain("the type check stops");
   });
 
   test.for(["typescript", "typescript6"])("says what stops it before it checks a file, with %s", async (installed, { expect }) => {

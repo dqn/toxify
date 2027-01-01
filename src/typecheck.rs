@@ -25,10 +25,11 @@ pattern! {
     ERROR = r"(?m)^(.+?)\((\d+),\d+\): (error TS\d+: .*)$";
     STOPPING = r"(?m)^error TS\d+: .*$";
     OUTSIDE = r"(?m)^error TS6059: ";
+    REFUSED = r"(?m)^error TS6504: ";
     TYPED = r"\.[cm]?tsx?$";
 }
 
-/// Whether tsc checks a file with this name whatever the options are, which it does not for JavaScript.
+/// Whether tsc takes a file with this name whatever the options are, which it does not for JavaScript.
 pub fn is_typed(name: &str) -> bool {
     TYPED.is_match(name)
 }
@@ -103,11 +104,9 @@ impl<'a> Checker<'a> {
         Self { runner, root, process: None, told: HashSet::new() }
     }
 
-    /// `changed` are the files that changed since the last time. It leaves out JavaScript, which is an
-    /// error among the files unless the options allow it.
+    /// `changed` are the files that changed since the last time.
     pub fn errors(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
-        let files: Vec<String> = files.iter().filter(|name| is_typed(name)).cloned().collect();
-        let (stopping, errors): (Vec<_>, Vec<_>) = self.find(&files, changed)?.into_iter().partition(|error| is_config(&error.file));
+        let (stopping, errors): (Vec<_>, Vec<_>) = self.find(files, changed)?.into_iter().partition(|error| is_config(&error.file));
         for TypeError { message, .. } in stopping {
             if self.told.insert(message.clone()) {
                 log(format!("the type check stops before it checks a file, so it finds no type error: {message}"));
@@ -152,15 +151,23 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec
     let mut errors = Vec::new();
     for (compiler, names) in group_by(files.iter().map(|name| root.join(name)), |name| compiler_of(name)) {
         let Some(Compiler { base, tsc }) = compiler else { continue };
-        let (config, mut contents) = config_for(&base, &names.iter().map(|name| text(name)).collect::<Vec<_>>());
+        let names: Vec<String> = names.iter().map(|name| text(name)).collect();
+        let (config, mut contents) = config_for(&base, &names);
         let run = |contents: &Value| {
             fs::write(&config, contents.to_string())?;
             runner.run(tsc.as_os_str(), &arguments(&base, &config), root, &[], Limits::default())
         };
         let mut ran = run(&contents)?;
-        // tsc checks nothing when one of the files is outside the `rootDir` of the project, as a test can be.
-        if OUTSIDE.is_match(&ran.output) {
+        // tsc checks nothing when one of the files is JavaScript that the options do not allow, or is outside
+        // the `rootDir` of the project, as a test can be.
+        let (is_refused, is_outside) = (REFUSED.is_match(&ran.output), OUTSIDE.is_match(&ran.output));
+        if is_refused {
+            contents["files"] = json!(names.iter().filter(|name| is_typed(name)).collect::<Vec<_>>());
+        }
+        if is_outside {
             contents["compilerOptions"]["rootDir"] = json!(root);
+        }
+        if is_refused || is_outside {
             ran = run(&contents)?;
         }
         errors.extend(ERROR.captures_iter(&ran.output).map(|found| TypeError {
@@ -293,6 +300,8 @@ export const last: string = wrong.inner.deep.length;
                 ("src/a.test.ts", Some(TEST)),
                 ("src/shape.ts", Some(SHAPE)),
                 ("other/b.test.ts", Some("import { area } from \"../src/shape.ts\";\nexport const text: string = area({ side: 1 });\n")),
+                // JavaScript, which the options do not allow.
+                ("other/c.test.js", Some("export const one = 1;\n")),
             ],
             &[("src/made.ts", Some("export const made = 1;\n"))],
             &[("src/shape.ts", Some(&*SHAPE.replace("side", "length").leak()))],
@@ -313,7 +322,7 @@ export const last: string = wrong.inner.deep.length;
         ];
         let runner = Runner::new().unwrap();
         let mut checker = Checker::new(&runner, &root);
-        let files = ["src/a.test.ts", "other/b.test.ts"].map(str::to_owned);
+        let files = ["src/a.test.ts", "other/b.test.ts", "other/c.test.js"].map(str::to_owned);
         let mut counts = Vec::new();
         for (index, state) in states.iter().enumerate() {
             for (name, contents) in *state {
