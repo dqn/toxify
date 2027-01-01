@@ -191,9 +191,11 @@ describe.concurrent("toxify", () => {
     expect(repo.processes()).toEqual([]);
   });
 
-  // The loop has to compute for a while twice, which takes far longer while other tests run.
+  // The loop has to compute for a while twice, which takes far longer while other tests run. It computes in 8
+  // threads, so that it is over what it may compute in an eighth of the time.
   test("judges the other test files when one does not end without the change", { timeout: 180_000 }, async ({ expect }) => {
-    using repo = new Repo({ ...base, "src/count.ts": "export const count = (n: number) => {\n  while (n < 0) {}\n  return n;\n};\n" });
+    const endless = `import { Worker } from "node:worker_threads";\nexport const count = (n: number) => {\n  for (let more = 0; n < 0 && more < 7; more++) new Worker("for (;;) {}", { eval: true });\n  while (n < 0) {}\n  return n;\n};\n`;
+    using repo = new Repo({ ...base, "src/count.ts": endless });
     repo.commit({
       "src/count.ts": "export const count = (n: number) => Math.max(0, n);\n",
       "src/count.test.ts": `import { count } from "./count.ts";\n${IMPORTS}test("ends", () => {\n  expect(count(-1)).toBe(0);\n});\n`,
