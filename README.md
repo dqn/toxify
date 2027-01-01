@@ -414,3 +414,7 @@ and fail only when `karaburi` cannot tell:
 small repositories. The `.mjs` files in `src` are part of the program: it has Node run them, to keep
 Vitest and TypeScript running, the tests in Vitest to try one change after another, and Vitest to
 report what goes wrong apart from the tests.
+
+The repositories get the `node_modules` of this project. To run the tests with another Vitest,
+install the packages of `package.json` with that version elsewhere, and name the `node_modules` there
+in `KARABURI_TEST_MODULES`. The tests of what only a later Vitest can do fail then.

@@ -5,10 +5,12 @@ import path from "node:path";
 
 const project = path.resolve(import.meta.dirname, "..");
 const cli = path.join(project, "target/release/karaburi");
+/** The installed packages of each repository: this project's, or those of another Vitest to run the tests with. */
+const modules = process.env.KARABURI_TEST_MODULES ?? path.join(project, "node_modules");
 
 export type Result = { status: number | null; stdout: string; stderr: string };
 
-/** A disposable Git repository whose node_modules is this project's. */
+/** A disposable Git repository whose node_modules is `modules`. */
 export class Repo {
   readonly #home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "karaburi-test-")));
   readonly dir = path.join(this.#home, "repo");
@@ -23,7 +25,7 @@ export class Repo {
     this.git("init", "-q", "-b", "main");
     this.git("config", "user.name", "test");
     this.git("config", "user.email", "test@example.com");
-    fs.symlinkSync(path.join(project, "node_modules"), path.join(this.dir, "node_modules"));
+    fs.symlinkSync(modules, path.join(this.dir, "node_modules"));
     this.commit({ ".gitignore": "node_modules\n", "package.json": '{"type":"module"}\n', ...files });
   }
 
