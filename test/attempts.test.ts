@@ -117,21 +117,27 @@ describe.concurrent("toxify without a command", () => {
 
 test.concurrent("tries in several copies at once, and in one when the command fails in several", async ({ expect }) => {
   using repo = new Repo({ "a.js": "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n" });
-  const wait = "await new Promise((resolve) => setTimeout(resolve, 300));";
-  const count = `import fs from "node:fs";\nconst dir = process.env.TMPDIR + "/../../running";\nfs.mkdirSync(dir, { recursive: true });\nconst mine = dir + "/" + process.pid;\nfs.writeFileSync(mine, "");\n${wait}\nconst n = fs.readdirSync(dir).length;\nfs.appendFileSync(dir + "-most", n + "\\n");\nfs.rmSync(mine);\nconst m = await import("./a.js");\n`;
-  repo.commit({ "check.mjs": `${count}process.exit(m.a === 1 && m.b === 2 ? 0 : 1);\n`, "alone.mjs": `${count}process.exit(n === 1 && m.a === 1 ? 0 : 1);\n` });
+  // A run says that it is there, waits, and counts the runs that are. Told to meet, the first three runs of a
+  // script, which are in three copies at once, first wait until another one is there, or for 30 seconds.
+  const wait = (name: string) => `fs.appendFileSync(dir + "-runs-${name}", "x");
+const run = fs.statSync(dir + "-runs-${name}").size;
+for (const since = Date.now(); process.env.MEET && run <= 3 && fs.readdirSync(dir).length < 2 && Date.now() - since < 30_000; ) await new Promise((resolve) => setTimeout(resolve, 10));
+await new Promise((resolve) => setTimeout(resolve, 300));`;
+  const count = (name: string) => `import fs from "node:fs";\nconst dir = process.env.TMPDIR + "/../../running";\nfs.mkdirSync(dir, { recursive: true });\nconst mine = dir + "/" + process.pid;\nfs.writeFileSync(mine, "");\n${wait(name)}\nconst n = fs.readdirSync(dir).length;\nfs.appendFileSync(dir + "-most", n + "\\n");\nfs.rmSync(mine);\nconst m = await import("./a.js");\n`;
+  repo.commit({ "check.mjs": `${count("check")}process.exit(m.a === 1 && m.b === 2 ? 0 : 1);\n`, "alone.mjs": `${count("alone")}process.exit(n === 1 && m.a === 1 ? 0 : 1);\n` });
+  const meet = { MEET: "1" };
   const most = () => {
     const file = path.join(repo.tmp, "../running-most");
     const found = Math.max(...fs.readFileSync(file, "utf8").trim().split("\n").map(Number));
     fs.rmSync(file);
     return found;
   };
-  const several = await repo.run(["--json", "--whole-lines", "--jobs", "3", "a.js:1-3", "--", "node", "check.mjs"]);
+  const several = await repo.run(["--json", "--whole-lines", "--jobs", "3", "a.js:1-3", "--", "node", "check.mjs"], undefined, meet);
   expect(verdicts(several.stdout)).toEqual({ "a.js:1": "killed", "a.js:2": "killed", "a.js:3": "survived" });
   expect(most()).toBeGreaterThan(1);
   await repo.run(["--whole-lines", "a.js:1-3", "--", "node", "check.mjs"]);
   expect(most()).toBe(1);
-  const alone = await repo.run(["--json", "--whole-lines", "--jobs", "3", "a.js:1-3", "--", "node", "alone.mjs"]);
+  const alone = await repo.run(["--json", "--whole-lines", "--jobs", "3", "a.js:1-3", "--", "node", "alone.mjs"], undefined, meet);
   expect(verdicts(alone.stdout)).toEqual({ "a.js:1": "killed", "a.js:2": "survived", "a.js:3": "survived" });
   expect(alone.stderr).toContain("the command fails in several copies at once, so one at a time");
 });
