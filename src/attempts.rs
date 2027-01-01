@@ -184,7 +184,7 @@ impl Attempts {
             let (swept, mut found) = swept;
             return self
                 .with_found(command, trials, &mut found, &swept, false)?
-                .map_or(Ok(()), |about| Err(self.too_long(trials, scope, about)));
+                .map_or(Ok(()), |over| Err(self.too_long(trials, scope, over)));
         }
         self.with_each(command, trials, scope)
     }
@@ -253,7 +253,7 @@ impl Attempts {
     /// Note what the tests said of the trials, after it is sure, and try those by themselves that need it.
     /// `is_all` tells whether no other tests use them. When that would take longer than the budget, it
     /// notes nothing, and returns how long.
-    fn with_found(&self, command: &Command, trials: Trials, found: &mut Found, swept: &Swept, is_all: bool) -> Result<Option<f64>> {
+    fn with_found(&self, command: &Command, trials: Trials, found: &mut Found, swept: &Swept, is_all: bool) -> Result<Option<Over>> {
         self.make_sure(command, trials, found, swept)?;
         let found = &*found;
         let cost = |tests: &[String]| ALONE + tests.iter().map(|name| swept.took.get(name).copied().unwrap_or(0.0)).fold(0.0, f64::max);
@@ -290,8 +290,9 @@ impl Attempts {
         let about = runs.iter().sum::<f64>();
         let jobs = if about > WORTH_ANOTHER { self.jobs().min(runs.len()) } else { 1 };
         let about = about / jobs as f64;
-        if self.options.budget.is_some_and(|budget| self.elapsed() + about > budget) && !runs.is_empty() {
-            return Ok(Some(about));
+        let spent = self.elapsed();
+        if self.options.budget.is_some_and(|budget| spent + about > budget) && !runs.is_empty() {
+            return Ok(Some(Over { spent, about }));
         }
         if !runs.is_empty() {
             log(format!("trying up to {} of them by themselves, about {}", runs.len(), seconds(about)));
@@ -495,23 +496,21 @@ impl Attempts {
         if first + about <= budget {
             return Ok(took);
         }
-        Err(self.too_long(pace.trials, scope, about))
+        Err(self.too_long(pace.trials, scope, Over { spent: first, about }))
     }
 
-    fn too_long(&self, trials: Trials, scope: &Scope, about: f64) -> Error {
+    fn too_long(&self, trials: Trials, scope: &Scope, Over { spent, about }: Over) -> Error {
         let budget = self.options.budget.unwrap_or(f64::MAX);
         let runs: usize = trials.iter().map(|trial| trial.runs()).sum();
-        // Leaves room for runs that take longer than the first one.
-        let most = (0.8 * budget * runs as f64 / about).floor() - 1.0;
-        let advice = match split(scope.to_try, |trial| trial.runs(), scope.batch, most) {
+        let advice = match split(scope.to_try, |trial| trial.runs(), scope.batch, fitting(budget, spent, about, runs)) {
             Some(batches) => {
                 let named: Vec<String> = batches.iter().map(|name| format!("--batch {name}")).collect();
                 format!("run these one after another: {}", named.join(", "))
             }
             None => "name a command that runs only the tests for these lines, or raise it".to_owned(),
         };
-        let (tried, about) = (count(trials), seconds(about));
-        Error::exit(format!("{tried}, about {about}, over the budget of {}s; {advice}", budget / 1000.0))
+        let (tried, in_all) = (count(trials), seconds(spent + about));
+        Error::exit(format!("{tried}, about {in_all} in all, over the budget of {}s; {advice}", budget / 1000.0))
     }
 
     fn is_worth_another(&self, pace: &Pace, took: f64) -> bool {
@@ -574,8 +573,8 @@ impl Attempts {
         }
         let is_all = has_near && using.far.is_empty();
         self.log_failing(&swept);
-        if let Some(about) = self.with_found(&command, trials, &mut found, &swept, is_all)? {
-            return Err(self.too_long(trials, scope, about));
+        if let Some(over) = self.with_found(&command, trials, &mut found, &swept, is_all)? {
+            return Err(self.too_long(trials, scope, over));
         }
         let mut far = using.far;
         if !has_near || (tests.is_empty() && !far.is_empty()) {
@@ -684,11 +683,12 @@ impl Attempts {
         let reach = self.reach(&files, &each, &related)?;
         let benches = self.open(self.jobs().min(open.len()))?;
         let about = open.iter().map(|trial| reach.cost(&reach.others(trial, tests))).sum::<f64>() / benches.len() as f64;
-        if let Some(budget) = self.options.budget.filter(|budget| !reach.is_complete || self.elapsed() + about > *budget) {
+        let in_all = self.elapsed() + about;
+        if let Some(budget) = self.options.budget.filter(|budget| !reach.is_complete || in_all > *budget) {
             let what = format!("with every test that imports {named}");
             let is_known = !related.is_empty() && reach.is_complete;
-            let more = if is_known { format!("about {} more, ", seconds(about)) } else { String::new() };
-            let long = format!("{more}over the budget of {}s", budget / 1000.0);
+            let time = if is_known { format!("about {} in all, ", seconds(in_all)) } else { String::new() };
+            let long = format!("{time}over the budget of {}s", budget / 1000.0);
             if tests.is_empty() {
                 return Err(Error::exit(format!("{} {what}, {long}; name a command that tests them after --, or raise it", count(trials))));
             }
@@ -876,6 +876,20 @@ struct Pace<'a> {
     first: f64,
 }
 
+/// Runs that would end after the budget.
+struct Over {
+    /// How long it took until them, as it does again in each batch of them.
+    spent: f64,
+    /// About how long they take.
+    about: f64,
+}
+
+/// How many runs a batch can have, when so many take `about`, and each batch takes `spent` before its
+/// own. It leaves room for runs that take longer than the first one.
+fn fitting(budget: f64, spent: f64, about: f64, runs: usize) -> f64 {
+    ((0.8 * budget - spent) * runs as f64 / about).floor()
+}
+
 fn longest(before: &[Before]) -> f64 {
     before.iter().map(|one| one.took).fold(0.0, f64::max)
 }
@@ -891,4 +905,18 @@ fn count(trials: Trials) -> String {
     let parts = [(lines, "", "line(s)"), (variants, "up to ", "change(s)"), (tried.len() - lines, "", "change(s)")];
     let named: Vec<String> = parts.iter().filter(|(n, ..)| *n > 0).map(|(n, before, what)| format!("{before}{n} {what}")).collect();
     named.join(" and ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_batches_for_what_is_left_of_the_budget_after_the_time_until_the_runs() {
+        // After 4 seconds, 18 runs of about 5 are over 8 seconds, and 9 of them are not.
+        assert_eq!(fitting(8000.0, 4000.0, 4800.0, 18), 9.0);
+        assert_eq!(fitting(5000.0, 1000.0, 8000.0, 8), 3.0);
+        // Nothing fits after a first run that is over the budget by itself.
+        assert!(fitting(1500.0, 2000.0, 30.0, 3) < 1.0);
+    }
 }

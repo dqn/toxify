@@ -563,7 +563,7 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     using repo = new Repo({ "a.txt": "1\n2\n\n3\n4\n5\n6\n7\n8\n" });
     const slow = ["--", "node", "-e", "setTimeout(() => {}, 1000)"];
     const over = await repo.run(["lines", "a.txt:1-9", "--budget", "5", ...slow]);
-    expect(over.stderr).toMatch(/about \d+s, over the budget of 5s; run these one after another: --batch 1\/(\d), .*--batch \1\/\1\n/);
+    expect(over.stderr).toMatch(/about \d+s in all, over the budget of 5s; run these one after another: --batch 1\/(\d), .*--batch \1\/\1\n/);
     expect(over.stdout).toBe("");
     expect(over.status).toBe(2);
 
@@ -578,6 +578,15 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     const none = await repo.run(["lines", "a.txt:1", "--batch", "2/2", ...quick]);
     expect(none.stderr).toContain("batch 2/2 holds no line of a.txt:1");
     expect(none.status).toBe(2);
+  });
+
+  test("says how long it would take in all, and names no batch, when the first run alone is over the budget", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "1\n2\n3\n" });
+    const built = path.join(repo.dir, "../built");
+    const command = ["--", "sh", "-c", `[ -e '${built}' ] || { sleep 2; touch '${built}'; }`];
+    const { status, stderr } = await repo.run(["lines", "a.txt:1-3", "--budget", "1.5", ...command]);
+    expect(stderr).toMatch(/3 line\(s\), about ([3-9]|\d\d+)s in all, over the budget of 1\.5s; name a command that runs only the tests for these lines, or raise it\n/);
+    expect(status).toBe(2);
   });
 
   test("tries the lines around the change in the same function when it is told to", async ({ expect }) => {

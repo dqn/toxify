@@ -87,6 +87,29 @@ describe.concurrent("toxify lines without a command", () => {
     expect(verdicts(stdout)).toMatchObject({ "src/half.ts:2": "survived", "src/half.ts:3": "killed" });
     expect(stderr).toContain("not tried with the other tests that use them, over the budget of 8s");
   });
+
+  test("counts the time until the runs in what is over the budget, and in the batches that it names", async ({ expect }) => {
+    // What no test can try with the others takes a run each, after the tests of the change ran once.
+    const unused = Array.from({ length: 16 }, (_, index) => `export const unused${index} = ${index};\n`).join("");
+    const waits = 'import { beforeAll } from "vitest";\nbeforeAll(() => new Promise((resolve) => setTimeout(resolve, 2000)));\n';
+    using repo = new Repo({ "src/half.ts": files["src/half.ts"] });
+    repo.commit({ "src/half.ts": `export const half = (n: number) => Math.floor(n / 2);\n${unused}`, "src/half.test.ts": waits + testOf("expect(half(4)).toBe(2);") });
+    const { status, stderr } = await repo.run(["lines", "--whole-lines", "--budget", "6", "HEAD"]);
+    expect(stderr).toMatch(/17 line\(s\), about ([89]|\d\d+)s in all, over the budget of 6s; /);
+    expect(stderr).not.toContain("--batch 1/1");
+    expect(status).toBe(2);
+  });
+
+  test("says how long it would take in all with every test that imports the file", async ({ expect }) => {
+    const own = { "vitest.config.ts": 'export default { test: { runner: "./runner.ts" } };\n', "runner.ts": 'export { TestRunner as default } from "vitest";\n' };
+    const source = "export const f = (n: number) => {\n  const a = n + 1;\n  const b = a + 1;\n  const c = b + 1;\n  const d = c + 1;\n  return d;\n};\n";
+    const tested = 'import { beforeAll, expect, test } from "vitest";\nimport { f } from "./d.ts";\nbeforeAll(() => new Promise((resolve) => setTimeout(resolve, 2000)));\ntest("f", () => {\n  expect(f(1)).toBe(5);\n});\n';
+    using repo = new Repo({ ...own, "src/d.ts": source, "src/d.test.ts": tested });
+    const { status, stderr } = await repo.run(["lines", "--whole-lines", "--budget", "6", "src/d.ts:2-6"]);
+    // It names no time when the tests did not end within the budget.
+    expect(stderr).toMatch(/5 line\(s\) with every test that imports src\/d\.ts, (about ([89]|\d\d+)s in all, )?over the budget of 6s; name a command that tests them after --, or raise it\n/);
+    expect(status).toBe(2);
+  });
 });
 
 test.concurrent("tries in several copies at once, and in one when the command fails in several", async ({ expect }) => {
