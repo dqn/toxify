@@ -18,8 +18,8 @@ use crate::paths::{directory_in, text as path_text};
 use crate::verdict::{Judged, Verdict};
 use crate::vitest::require_vitest;
 
-pub const HELP: &str = r#"usage: toxify tests [options] [<commit> | <base>..<head>] [-- <vitest args>]
-       toxify report <log>   (sums up what --log wrote)
+pub const HELP: &str = r#"usage: maomao tests [options] [<commit> | <base>..<head>] [-- <vitest args>]
+       maomao report <log>   (sums up what --log wrote)
 
 Runs the tests a change adds or edits with the change and with its source files reverted, and lists
 the ones that pass both times. Without a commit or a range, the change is what HEAD adds since its

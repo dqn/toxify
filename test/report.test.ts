@@ -36,10 +36,10 @@ Still pass without the change: 0
   0 found a test that passes without the change, 0 could not tell, 0 were stopped
 `;
 
-describe.concurrent("toxify report", () => {
+describe.concurrent("maomao report", () => {
   test("lists the tests that came to fail without the change, those that still pass, and the time the runs took", async ({ expect }) => {
     using repo = new Repo(base);
-    const log = path.join(repo.dir, ".git/toxify.jsonl");
+    const log = path.join(repo.dir, ".git/maomao.jsonl");
     const vacuous = (name: string) => VACUOUS.replace("adds zero", name);
     repo.git("checkout", "-q", "-b", "fix");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS + vacuous("adds nothing") + vacuous("keeps zero") });
@@ -80,12 +80,12 @@ Still pass without the change: 1
       [["a.jsonl", "--", "b.jsonl"], one],
     ] as const) {
       const { status, stdout, stderr } = await repo.start(["report", ...args]).result;
-      expect(stderr, args.join(" ")).toMatch(/^toxify: .*\n\nusage: toxify /);
-      expect(stderr).toContain(`toxify: ${message}`);
+      expect(stderr, args.join(" ")).toMatch(/^maomao: .*\n\nusage: maomao /);
+      expect(stderr).toContain(`maomao: ${message}`);
       expect([stdout, status]).toEqual(["", 2]);
     }
     const missing = await repo.run(["report", "missing.jsonl"]);
-    expect(missing.stderr).toMatch(/^toxify: cannot read missing\.jsonl: .*\n$/);
+    expect(missing.stderr).toMatch(/^maomao: cannot read missing\.jsonl: .*\n$/);
     expect(missing.status).toBe(2);
 
     expect(await repo.run(["report", "--", "--odd.jsonl"])).toEqual({ status: 0, stdout: NOTHING, stderr: "" });
@@ -108,7 +108,7 @@ Still pass without the change: 1
 
     const { status, stdout, stderr } = await repo.run(["report", "log.jsonl"]);
     expect(stderr).toMatch(
-      /^toxify: left out, not a record that --log wrote: line\(s\) 2, 5, 7, 8 of log\.jsonl \(line 2: EOF while parsing a string at column \d+\)\n$/,
+      /^maomao: left out, not a record that --log wrote: line\(s\) 2, 5, 7, 8 of log\.jsonl \(line 2: EOF while parsing a string at column \d+\)\n$/,
     );
     expect(stdout).toBe(`2 added test(s) judged
 
@@ -132,7 +132,7 @@ Still pass without the change: 1
     repo.write({ "result.json": result.stdout, "empty.jsonl": "", "blank.jsonl": "\n\n" });
 
     const { status, stdout, stderr } = await repo.run(["report", "result.json"]);
-    expect(stderr).toBe("toxify: result.json is not a log that --log wrote: line 1: EOF while parsing an object at column 1\n");
+    expect(stderr).toBe("maomao: result.json is not a log that --log wrote: line 1: EOF while parsing an object at column 1\n");
     expect([stdout, status]).toEqual(["", 2]);
 
     for (const file of ["empty.jsonl", "blank.jsonl"]) {
@@ -149,12 +149,12 @@ test("each command prints its help for --help and -h", async ({ expect }) => {
     return stdout;
   };
   const added = await help("tests", "--help");
-  expect(added).toMatch(/^usage: toxify tests \[options\] .*\n {7}toxify report <log> /);
+  expect(added).toMatch(/^usage: maomao tests \[options\] .*\n {7}maomao report <log> /);
   expect(added).toContain("\nexit status:\n");
   expect(await help("tests", "-h")).toBe(added);
 
   const lines = await help("--help");
-  expect(lines).toMatch(/^usage: toxify \[options\] .*\n {7}toxify \[options\] <file>.*\n {7}toxify tests \[options\] .*\n {7}toxify report <log> /);
+  expect(lines).toMatch(/^usage: maomao \[options\] .*\n {7}maomao \[options\] <file>.*\n {7}maomao tests \[options\] .*\n {7}maomao report <log> /);
   expect(lines).toContain("\nexit status:\n");
   expect(await help("-h")).toBe(lines);
 

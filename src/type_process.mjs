@@ -1,4 +1,4 @@
-/** Tells which changes to files make their types worse, in one process, as often as toxify asks over its
+/** Tells which changes to files make their types worse, in one process, as often as maomao asks over its
  *  file 3, with a TypeScript before 7. */
 import { createRequire } from "node:module";
 import net from "node:net";

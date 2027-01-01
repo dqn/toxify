@@ -1,7 +1,7 @@
 /**
  * Writes the npm packages: one for the program of each system, and the one that asks for them.
  *
- * usage: node npm/pack.mjs <programs> <packages>   (<programs> holds <platform>-<arch>/toxify)
+ * usage: node npm/pack.mjs <programs> <packages>   (<programs> holds <platform>-<arch>/maomao)
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +12,7 @@ const version = /^version = "(.+)"$/m.exec(fs.readFileSync(path.join(project, "C
 const shared = {
   version,
   license: "MIT",
-  repository: { type: "git", url: "git+https://github.com/dqn/toxify.git" },
+  repository: { type: "git", url: "git+https://github.com/dqn/maomao.git" },
 };
 
 function write(name, files, rest) {
@@ -29,21 +29,21 @@ function write(name, files, rest) {
 const systems = fs.readdirSync(programs).sort();
 for (const system of systems) {
   const [platform, arch] = system.split("-");
-  const dir = write(`toxify-${system}`, { "bin/toxify": path.resolve(programs, system, "toxify") }, {
-    description: `The program of toxify for ${platform} ${arch}`,
+  const dir = write(`@dqn/maomao-${system}`, { "bin/maomao": path.resolve(programs, system, "maomao") }, {
+    description: `The program of maomao for ${platform} ${arch}`,
     os: [platform],
     cpu: [arch],
     files: ["bin"],
     preferUnplugged: true,
   });
-  fs.chmodSync(path.join(dir, "bin/toxify"), 0o755);
+  fs.chmodSync(path.join(dir, "bin/maomao"), 0o755);
 }
-write("toxify", { "README.md": "README.md", "toxify.mjs": "npm/toxify.mjs" }, {
+write("@dqn/maomao", { "README.md": "README.md", "maomao.mjs": "npm/maomao.mjs" }, {
   description: "Mutation testing for the lines you change, with Vitest or any other command",
   keywords: ["mutation-testing", "testing", "vitest", "test-quality"],
   type: "module",
-  bin: { toxify: "toxify.mjs" },
-  files: ["toxify.mjs"],
+  bin: { maomao: "maomao.mjs" },
+  files: ["maomao.mjs"],
   engines: { node: "^22.15.0 || >=23.11.0" },
-  optionalDependencies: Object.fromEntries(systems.map((system) => [`toxify-${system}`, version])),
+  optionalDependencies: Object.fromEntries(systems.map((system) => [`@dqn/maomao-${system}`, version])),
 });

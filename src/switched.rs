@@ -14,7 +14,7 @@ use crate::syntax::{parse, parses_with};
 use crate::text::pattern;
 use crate::watch::{Watch, watch_of, watches};
 
-const NAME: &str = "__toxify";
+const NAME: &str = "__maomao";
 
 /// A file that has the code of every change in it, of which a run turns on one or none.
 pub struct Switched {
@@ -210,7 +210,7 @@ fn switch(out: &Path) -> String {
   if (!run) {{
     // In a process that a test started, its environment tells which change is on, and where to note this.
     const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
-    const [all, file] = JSON.parse(process.env.TOXIFY_RUN ?? "[[]]");
+    const [all, file] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
     const on = new Map(all);
     const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
     const seen = new Set();
@@ -219,7 +219,7 @@ fn switch(out: &Path) -> String {
       if (!seen.has(place)) note(place);
       seen.add(place);
       if (!on.has(place)) return 0;
-      if (left-- < 0) throw new Error("toxify: reached too often");
+      if (left-- < 0) throw new Error("maomao: reached too often");
       return on.get(place);
     }};
     run = globalThis.{NAME}_run = {{ values: new Map(), reach }};
@@ -537,7 +537,7 @@ mod tests {
         let program = format!(
             r#"async function run(name, on) {{
   const reached = new Set();
-  const own = globalThis.__toxify_run = {{ values: new Map(), seen: new Map(), reach: (place) => (reached.add(place), PLACES[on] === place ? on : 0) }};
+  const own = globalThis.__maomao_run = {{ values: new Map(), seen: new Map(), reach: (place) => (reached.add(place), PLACES[on] === place ? on : 0) }};
   const seen = [];
   try {{
     const module = await import(name);
@@ -676,7 +676,7 @@ export { SHARED as shared };
             let edit = Edit::new(at, at + from.len(), to);
             let found = switched("m.ts", &text, &[&edit], &[1], 1, Path::new("out")).unwrap();
             // Besides the function itself.
-            found.text.matches("__toxify_look(").count() > 1
+            found.text.matches("__maomao_look(").count() > 1
         };
         assert!(compared("if (a > b) return 1;", ">", ">="));
         assert!(compared("let c = a.size && b;", "&&", "||"));
@@ -723,7 +723,7 @@ export { SHARED as shared };
         let edits: Vec<Edit> = (0..200).map(|index| Edit::new(at + index * 10, at + index * 10 + 1, "d")).collect();
         let found =
             switched("a.js", &text, &edits.iter().collect::<Vec<_>>(), &(1..=200).collect::<Vec<_>>(), 1, Path::new("out")).unwrap();
-        assert!(found.text.starts_with("export const f = (a, c) => {\n  if (__toxify(1)) {a.b(c);"));
+        assert!(found.text.starts_with("export const f = (a, c) => {\n  if (__maomao(1)) {a.b(c);"));
         assert!(found.text.len() < 80 * 200 + text.len(), "{}", found.text.len());
     }
 }

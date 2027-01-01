@@ -789,7 +789,7 @@ fn commit_original(original: &Original, copy: &Git) -> Result<(String, Indexed)>
     git.run(&["add", "-A"])?;
     let tree = git.run(&["write-tree"])?;
     let head = git.run(&["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let author = ["-c", "user.name=toxify", "-c", "user.email=toxify"];
+    let author = ["-c", "user.name=maomao", "-c", "user.email=maomao"];
     let commit = copy.run(&[&author[..], &["commit-tree", tree.trim(), "-p", head.trim(), "-m", "The files as they are"]].concat())?;
     Ok((commit.trim().to_owned(), Indexed { git, index }))
 }

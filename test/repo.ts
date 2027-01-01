@@ -4,15 +4,15 @@ import os from "node:os";
 import path from "node:path";
 
 const project = path.resolve(import.meta.dirname, "..");
-const cli = path.join(project, "target/release/toxify");
+const cli = path.join(project, "target/release/maomao");
 /** The installed packages of each repository: this project's, or those of another Vitest to run the tests with. */
-const modules = process.env.TOXIFY_TEST_MODULES || path.join(project, "node_modules");
+const modules = process.env.MAOMAO_TEST_MODULES || path.join(project, "node_modules");
 
 export type Result = { status: number | null; stdout: string; stderr: string };
 
 /** A disposable Git repository whose node_modules is `modules`. */
 export class Repo {
-  readonly #home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "toxify-test-")));
+  readonly #home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "maomao-test-")));
   readonly dir = path.join(this.#home, "repo");
   /** The temporary directory of the runs. */
   readonly tmp = path.join(this.#home, "tmp");
@@ -58,7 +58,7 @@ export class Repo {
   start(args: string[], cwd = ".", env: Record<string, string> = {}): { child: ChildProcess; result: Promise<Result> } {
     const child = spawn(cli, args, {
       cwd: path.join(this.dir, cwd),
-      env: { ...process.env, TMPDIR: this.tmp, TOXIFY_CACHE: this.cache, ...env },
+      env: { ...process.env, TMPDIR: this.tmp, MAOMAO_CACHE: this.cache, ...env },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -75,7 +75,7 @@ export class Repo {
   async run(args: string[], cwd?: string, env?: Record<string, string>): Promise<Result> {
     const result = await this.start(args, cwd, env).result;
     if (args.includes("--json") && result.stdout === "") {
-      throw new Error(`toxify ${args.join(" ")} ended with ${result.status}:\n${result.stderr}`);
+      throw new Error(`maomao ${args.join(" ")} ended with ${result.status}:\n${result.stderr}`);
     }
     return result;
   }

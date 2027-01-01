@@ -23,7 +23,7 @@ process.exit();
 /// The tests that import any of the files, themselves or through others, or None when the Vitest of
 /// `cwd` cannot tell.
 pub fn related_tests(runner: &Runner, copy: &Copy, cwd: &Path, files: &[String]) -> Result<Option<Vec<String>>> {
-    let out = copy.dir.join(".git/toxify-related.json");
+    let out = copy.dir.join(".git/maomao-related.json");
     let mut args = ["--input-type=module", "-e", LIST].map(str::to_owned).to_vec();
     args.push(text(&out));
     args.extend(files.iter().map(|name| text(&copy.dir.join(name))));

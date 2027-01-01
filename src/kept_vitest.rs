@@ -178,7 +178,7 @@ impl KeptVitest {
     /// It loads Vitest, and waits with the rest until the files are there.
     pub fn load(runner: &Runner, start: &Start) -> Result<Self> {
         let Start { root, cwd, like, env, report, args } = start;
-        let program = root.join(".git/toxify-vitest.mjs");
+        let program = root.join(".git/maomao-vitest.mjs");
         fs::write(&program, PROGRAM)?;
         let own = [text(&program), text(like), report.map(text).unwrap_or_default()];
         let args: Vec<String> = SMALL.map(str::to_owned).into_iter().chain(own).chain(args.iter().cloned()).collect();

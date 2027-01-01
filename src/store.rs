@@ -52,7 +52,7 @@ impl Store {
         (1..=PLACES).find_map(|number| {
             let lock = File::options().create(true).truncate(false).write(true).open(self.join(&format!("{number}.lock"))).ok()?;
             lock.try_lock().ok()?;
-            let dir = make(&format!("toxify-{}-{number}", self.name)).ok()?;
+            let dir = make(&format!("maomao-{}-{number}", self.name)).ok()?;
             TAKEN.lock().unwrap().push((dir.clone(), lock));
             Some(dir)
         })
@@ -76,7 +76,7 @@ fn root() -> Option<PathBuf> {
     let set = |name: &str| env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
     let own = if cfg!(target_os = "macos") { "Library/Caches" } else { ".cache" };
     let home = || Some(set("HOME")?.join(own));
-    Some(set("TOXIFY_CACHE").or_else(|| set("XDG_CACHE_HOME")).or_else(home)?.join("toxify"))
+    Some(set("MAOMAO_CACHE").or_else(|| set("XDG_CACHE_HOME")).or_else(home)?.join("maomao"))
 }
 
 /// Delete what was written a month ago, in all stores, once a day. The locks stay, since a run can have one
@@ -101,9 +101,9 @@ mod tests {
     #[test]
     fn gives_each_copy_a_place_until_it_leaves_that() {
         let cache = tempfile::tempdir().unwrap();
-        let store = Store { root: cache.path().join("toxify"), name: "name".to_owned() };
+        let store = Store { root: cache.path().join("maomao"), name: "name".to_owned() };
         assert!(!store.root.exists());
-        let dir = |number: usize| cache.path().join(format!("toxify-name-{number}"));
+        let dir = |number: usize| cache.path().join(format!("maomao-name-{number}"));
         let take = || store.take(|name| Ok(cache.path().join(name)));
         assert_eq!([take(), take()], [Some(dir(1)), Some(dir(2))]);
         // It still has something in it.
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn deletes_what_is_a_month_old_but_no_lock() {
         let cache = tempfile::tempdir().unwrap();
-        let root = cache.path().join("toxify");
+        let root = cache.path().join("maomao");
         fs::create_dir_all(root.join("old/modules")).unwrap();
         fs::create_dir_all(root.join("new")).unwrap();
         let month = SystemTime::now() - Duration::from_hours(24 * 32);

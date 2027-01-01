@@ -1,8 +1,8 @@
-# toxify
+# maomao
 
 Mutation testing for the lines you change.
 
-`toxify` removes the lines a change adds one at a time, runs the tests each time, and lists the lines
+`maomao` removes the lines a change adds one at a time, runs the tests each time, and lists the lines
 they pass without. In JavaScript and TypeScript it also changes one part of a line at a time, such as a
 condition, an argument, or an `await`. What no test notices is where a test is missing.
 
@@ -11,21 +11,21 @@ condition, an argument, or an `await`. What no test notices is where a test is m
 - **Light on memory**: most runs need one Vitest in one copy of the code, with small heaps.
 
 ```sh
-npm install --save-dev toxify
+npm install --save-dev @dqn/maomao
 ```
 
 It runs on macOS and Linux, and needs Git and Node. It finds the tests to run with Vitest, or takes any
-other command.
+other command. To run it with `npx`, use `npx @dqn/maomao`: on npm, `maomao` is another package.
 
 ## Usage
 
 Run it in the package that has the tests.
 
 ```sh
-toxify                       # what you changed since the default branch, committed or not
-toxify <commit>              # one commit, or a range as <base>..<head>
-toxify src/add.ts:2,10-20    # these lines, changed or not
-toxify -- go test ./...      # with any command, for any language
+maomao                       # what you changed since the default branch, committed or not
+maomao <commit>              # one commit, or a range as <base>..<head>
+maomao src/add.ts:2,10-20    # these lines, changed or not
+maomao -- go test ./...      # with any command, for any language
 ```
 
 ```text
@@ -47,31 +47,31 @@ limit. Not every result is a missing test: a change that leaves the behavior as 
 After you change a test, try again only what it is for:
 
 ```sh
-toxify --list                # what there is to try, with IDs, without running anything
-toxify --only 9dd0d463       # one of them, with the tests that fail
+maomao --list                # what there is to try, with IDs, without running anything
+maomao --only 9dd0d463       # one of them, with the tests that fail
 
 # After changing only the tests, what they no longer notice:
-toxify --json src/add.ts:1-9 > before.json
-toxify --again before.json src/add.ts:1-9
+maomao --json src/add.ts:1-9 > before.json
+maomao --again before.json src/add.ts:1-9
 
 # A change of your own, in any language:
-toxify ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
+maomao ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
 ```
 
 A run can take minutes. `--budget <seconds>` limits it, and a command that runs only the tests that
 matter makes it faster. Use `--jobs 1` when the tests cannot run beside themselves, such as when they
-need the same port, or to take less memory. The other options are in `toxify --help`.
+need the same port, or to take less memory. The other options are in `maomao --help`.
 
 ## Check the added tests
 
 A test written along with a fix can pass for the wrong reason: it never reaches the fixed code, or it
-asserts something that was already true. `toxify tests` is a quick check for that: it runs the added
+asserts something that was already true. `maomao tests` is a quick check for that: it runs the added
 tests with the change and with all of its source files reverted, and lists the ones that pass both times.
 It needs Vitest, and judges only what is committed.
 
 ```sh
-toxify tests                 # what HEAD adds since its merge base with the default branch
-toxify tests <commit> -- --project unit   # one commit or a range, with arguments for Vitest
+maomao tests                 # what HEAD adds since its merge base with the default branch
+maomao tests <commit> -- --project unit   # one commit or a range, with arguments for Vitest
 ```
 
 ```text
@@ -97,7 +97,7 @@ Only its author can tell the two apart, so do not make a run that has to pass ou
 
 A test that the change edits is judged too, and marked `(edited)`. One that passes without the change
 does not change the exit status. Added tests in an `e2e` directory run only with `--e2e`, since they may
-act on real services. The other options are in `toxify tests --help`.
+act on real services. The other options are in `maomao tests --help`.
 
 ## What counts as source
 
@@ -107,47 +107,47 @@ Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles,
 
 ## Where it runs
 
-`toxify` runs the tests in a temporary copy, and never edits your checkout. But the copy links to the
+`maomao` runs the tests in a temporary copy, and never edits your checkout. But the copy links to the
 installed packages, and to ignored files and directories that are too large to copy, so a test that
 writes to those can write to the ones in your checkout.
 
-What a run keeps for the next one is in `~/Library/Caches/toxify` on macOS and `~/.cache/toxify` on
-Linux, or in `<dir>/toxify` with `TOXIFY_CACHE=<dir>`. It is safe to delete.
+What a run keeps for the next one is in `~/Library/Caches/maomao` on macOS and `~/.cache/maomao` on
+Linux, or in `<dir>/maomao` with `MAOMAO_CACHE=<dir>`. It is safe to delete.
 
 ## In a hook or CI
 
-`toxify tests` is quick enough for a pre-push hook. Tests that pin what a change keeps stop a push as
+`maomao tests` is quick enough for a pre-push hook. Tests that pin what a change keeps stop a push as
 well. Where they are common, run it in the background with `--log <file>` instead, and sum up what it
-finds with `toxify report <file>`.
+finds with `maomao report <file>`.
 
 In GitHub Actions, `--github` also prints a notice at the line of each `✗`, for both commands. Let the
-step pass with one, and fail only when `toxify` cannot tell:
+step pass with one, and fail only when `maomao` cannot tell:
 
 ```yaml
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0 # to reach the merge base
 # Set up Node, and install the packages.
-- run: npx toxify tests --github || [ $? -eq 1 ]
+- run: npx @dqn/maomao tests --github || [ $? -eq 1 ]
 ```
 
 ## Limitations
 
-- `toxify tests` judges an edited test as a whole, so a new assertion in it that proves nothing goes
+- `maomao tests` judges an edited test as a whole, so a new assertion in it that proves nothing goes
   unnoticed next to one that fails without the change.
 - A test that reads build output instead of the source passes without the change, because nothing is
   rebuilt.
 - `*.test-d.ts` files are not run.
 - A submodule is an empty directory in the copy, so a test that reads its files fails there.
 - The installed packages are the checkout's, whatever the commit's lockfile says.
-- `toxify` does not undo what a command other than Vitest writes, so have such a command clean up
+- `maomao` does not undo what a command other than Vitest writes, so have such a command clean up
   after its tests.
 
 ## Development
 
 `cargo test` runs the unit tests, and `pnpm test` those and the ones in `test`, which run the program on
 small repositories. To run those with another Vitest, install the packages of `package.json` with that
-version elsewhere, and name the `node_modules` there in `TOXIFY_TEST_MODULES`.
+version elsewhere, and name the `node_modules` there in `MAOMAO_TEST_MODULES`.
 
 A tag such as `v0.1.0`, which names the version in `Cargo.toml`, publishes the npm packages.
 

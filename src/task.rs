@@ -30,7 +30,7 @@ impl<T: Clone> Task<T> {
         let outcome = catch_unwind(AssertUnwindSafe(work));
         let (result, panicked) = match outcome {
             Ok(result) => (result, None),
-            Err(panic) => (Err(Error::exit("a thread of toxify panicked")), Some(panic)),
+            Err(panic) => (Err(Error::exit("a thread of maomao panicked")), Some(panic)),
         };
         *self.0.0.lock().unwrap() = Some(result);
         self.0.1.notify_all();

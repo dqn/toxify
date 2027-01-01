@@ -6,7 +6,7 @@ import { describe, expect, test } from "vitest";
 import { base, changes, CLAMPS, GUARDED, TSCONFIG, verdicts } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
-const cli = path.resolve(import.meta.dirname, "../target/release/toxify");
+const cli = path.resolve(import.meta.dirname, "../target/release/maomao");
 const withoutIds = (stdout: string) => stdout.replace(/ \[[0-9a-f]{8}\]$/gm, "");
 
 /** A script that leaves a process running for a time, with the output open. Its command line names the repository. */
@@ -16,7 +16,7 @@ const leave = (repo: Repo, options: string, ms: number) => {
 };
 const OWN_SESSION = `{ stdio: "inherit", detached: true }`;
 
-describe.concurrent("toxify", () => {
+describe.concurrent("maomao", () => {
   test("names the added lines that the change's tests pass without", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
@@ -44,12 +44,12 @@ describe.concurrent("toxify", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
     const whole = await repo.run(["--github", "--whole-lines", "HEAD"]);
-    expect(whole.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=toxify::the command passes without this line"]);
+    expect(whole.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=maomao::the command passes without this line"]);
     expect(whole.stdout).toContain("1 not needed for the command to pass\n");
     expect(whole.status).toBe(1);
 
     const part = await repo.run(["--github", "src/add.ts:3", "--sub", "a > 1e15", "--to", "false"]);
-    expect(part.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=toxify::the command passes with `a > 1e15` replaced by `false`"]);
+    expect(part.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=maomao::the command passes with `a > 1e15` replaced by `false`"]);
 
     for (const other of ["--json", "--list"]) {
       const both = await repo.start(["--github", other, "HEAD"]).result;
@@ -356,7 +356,7 @@ test("is ok", () => {
     for (const lines of [["legacy.properties:2", "other.txt:2"], ["HEAD"]]) {
       const { stdout, stderr, status } = await repo.run(["--json", ...lines, "--", "node", "-e", check]);
       expect(verdicts(stdout), lines.join(" ")).toEqual({ "other.txt:2": "survived" });
-      expect(stderr).toContain("toxify: not tried, not UTF-8: legacy.properties\n");
+      expect(stderr).toContain("maomao: not tried, not UTF-8: legacy.properties\n");
       expect(status).toBe(1);
     }
   });
@@ -474,11 +474,11 @@ test("is ok", () => {
     ]);
     repo.commit({});
     const now = repo.git("rev-parse", "HEAD^{tree}");
-    expect(uncommitted.stderr).toContain(`toxify: tree ${now}\n`);
-    expect(lines.stderr).toContain(`toxify: tree ${now}\n`);
+    expect(uncommitted.stderr).toContain(`maomao: tree ${now}\n`);
+    expect(lines.stderr).toContain(`maomao: tree ${now}\n`);
     expect(head.stderr).toContain("has no parent");
     const back = await repo.run(["--json", "HEAD", ...command]);
-    expect(back.stderr).toContain(`toxify: tree ${now}\n`);
+    expect(back.stderr).toContain(`maomao: tree ${now}\n`);
     expect(now).not.toBe(committed);
   });
 
@@ -661,7 +661,7 @@ export const other = () => {
   test("says that it only removes lines of a file that does not parse", async ({ expect }) => {
     using repo = new Repo({ "a.js": "export const a = (n) => (n > 1 ? 1 : 2;\n", "b.js": "export const b = (n) => n > 1;\n", "c.py": "c = 1 > 2\n" });
     const { stdout, stderr } = await repo.run(["--list", "--json", "a.js:1", "b.js:1", "c.py:1"]);
-    expect(stderr).toContain("toxify: changes inside a line are not tried, the file does not parse: a.js\n");
+    expect(stderr).toContain("maomao: changes inside a line are not tried, the file does not parse: a.js\n");
     const listed = (JSON.parse(stdout) as { lines: { file: string; change?: object }[] }).lines;
     expect([...new Set(listed.filter(({ change }) => change).map(({ file }) => file))]).toEqual(["b.js"]);
 
@@ -688,7 +688,7 @@ export const other = () => {
       repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
       // Node gives a process no such value, so a shell does.
       const legacy = `LEGACY="$(printf 'caf\\351')" PATH="$(printf '/caf\\351'):$PATH" "$0" --json --whole-lines "$@" || true`;
-      const options = { cwd: repo.dir, env: { ...process.env, TMPDIR: repo.tmp, TOXIFY_CACHE: repo.cache } };
+      const options = { cwd: repo.dir, env: { ...process.env, TMPDIR: repo.tmp, MAOMAO_CACHE: repo.cache } };
       const { stdout, stderr } = await promisify(execFile)("sh", ["-c", legacy, cli, ...args], options);
       expect(stdout, stderr).not.toBe("");
       expect(verdicts(stdout)).toMatchObject({ "src/add.ts:3": "survived" });
@@ -817,7 +817,7 @@ export const wrong: string = 1;
     ["a timeout that is no number", ["--timeout", "soon"], "--timeout takes seconds"],
     ["a budget that is no number", ["--budget", "0"], "--budget takes seconds, got 0"],
     ["a batch that is none", ["--batch", "3/2"], "--batch takes <k>/<n>, got 3/2"],
-    ["an unknown option, with its own help", ["--nope"], "usage: toxify [options]"],
+    ["an unknown option, with its own help", ["--nope"], "usage: maomao [options]"],
     ["whole lines beside a change", ["--whole-lines", "--sub", "a"], "--whole-lines goes without --sub"],
     ["a --to alone", ["--to", "a"], "--to goes right after"],
     ["a commit beside lines", ["HEAD", "src/add.ts:1", "--", "true"], "expected one commit or range, or lines of files"],

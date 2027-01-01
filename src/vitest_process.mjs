@@ -1,4 +1,4 @@
-/** Runs Vitest in one process as often as toxify asks, over its file 3. */
+/** Runs Vitest in one process as often as maomao asks, over its file 3. */
 import fs from "node:fs";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import net from "node:net";
@@ -75,7 +75,7 @@ async function start(report, args, modules) {
     reporters: json ? [reporter, json] : [reporter],
     includeTaskLocation: true,
     // A new Vitest would read what this one transformed, although it runs to do that by itself.
-    ...(keeps ? { fsModuleCachePath: path.join(os.tmpdir(), "toxify-modules") } : { fsModuleCache: false }),
+    ...(keeps ? { fsModuleCachePath: path.join(os.tmpdir(), "maomao-modules") } : { fsModuleCache: false }),
   });
   stop();
   if (typeof vitest.cache?._modules?.defineCacheKeyGenerator === "function" && keeps) keepModules(vitest, modules);
@@ -314,7 +314,7 @@ function watch({ log, patience, spread }, others, onOver) {
   return () => clearInterval(timer);
 }
 
-/** Run the tests with the runner of toxify, which turns on one change after another. */
+/** Run the tests with the runner of maomao, which turns on one change after another. */
 async function sweep({ vitest, tests, early }, request) {
   const isHidden = invalidate(vitest, request);
   const configs = [vitest.config, ...vitest.projects.map((project) => project.config)];

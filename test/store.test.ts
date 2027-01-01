@@ -32,7 +32,7 @@ test("is long", () => {
     };
     expect(await made()).toEqual(new Set(["size.ts", "limit.ts", "size.test.ts"]));
     expect(await made()).toEqual(new Set(["size.ts"]));
-    expect(filesIn(repo.cache).filter((file) => fs.readFileSync(file, "utf8").includes("__toxify"))).toEqual([]);
+    expect(filesIn(repo.cache).filter((file) => fs.readFileSync(file, "utf8").includes("__maomao"))).toEqual([]);
     // What is installed can be another one now.
     repo.commit({ "package.json": '{"type":"module","private":true}\n' });
     expect(await made()).toEqual(new Set(["size.ts", "limit.ts", "size.test.ts"]));
@@ -106,7 +106,7 @@ test("prepares", async () => {
     await result;
     const runs = await Promise.all([repo.run(args), repo.run(args)]);
     for (const { stdout } of runs) expect(changes(stdout)).toMatchObject(found);
-    expect(places.every((name) => name.startsWith("toxify-"))).toBe(true);
+    expect(places.every((name) => name.startsWith("maomao-"))).toBe(true);
     expect(await repo.left()).toEqual([]);
   });
 });

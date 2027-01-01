@@ -764,7 +764,7 @@ impl<'a> Visit<'a> for Finder<'_> {
 
     fn visit_string_literal(&mut self, node: &StringLiteral<'a>) {
         if node.value.is_empty() && !self.fixed.contains(&node.span) && !self.in_options {
-            self.replace(node.span, "\"toxify\"");
+            self.replace(node.span, "\"maomao\"");
         }
         self.empty_string(node.span, &node.value.display().to_string(), "\"\"");
     }

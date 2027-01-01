@@ -6,7 +6,7 @@ const found = new Set();
 
 function write(errors = []) {
   for (const error of errors) found.add(textOf(error?.message ?? error));
-  fs.writeFileSync(new URL("toxify-errors.json", import.meta.url), JSON.stringify([...found]));
+  fs.writeFileSync(new URL("maomao-errors.json", import.meta.url), JSON.stringify([...found]));
 }
 
 export default class {

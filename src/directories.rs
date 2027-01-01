@@ -37,7 +37,7 @@ fn parent() -> PathBuf {
 
 /// A name that no other directory has.
 fn unique() -> Result<PathBuf> {
-    Ok(fs::canonicalize(tempfile::Builder::new().prefix("toxify-").tempdir_in(parent())?.keep())?)
+    Ok(fs::canonicalize(tempfile::Builder::new().prefix("maomao-").tempdir_in(parent())?.keep())?)
 }
 
 /// Where a copy is to be, with the directory `within` it already there, for a process to start in. With a

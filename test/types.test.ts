@@ -11,7 +11,7 @@ const FILES = {
   "tsconfig.json": JSON.stringify({ compilerOptions: OPTIONS }),
   "src/a.ts": `import { size } from "./b.ts";
 declare global {
-  var toxify: number;
+  var maomao: number;
 }
 export class Box {
   private readonly mark = 1;
@@ -248,7 +248,7 @@ describe.concurrent("the type check of changes", () => {
     useTypeScript(repo, installed);
     const { stdout, stderr } = await repo.run(["--json", "--whole-lines", "src/c.ts:3-3", `src/other/sum.ts:${lines}`]);
     expect(verdicts(stdout)).toMatchObject({ "src/c.ts:3": "survived", "src/other/sum.ts:3": "survived" });
-    const stops = "toxify: the type check stops before it checks a file, so it finds no type error: error TS2688: Cannot find type definition file for 'none-such'.";
+    const stops = "maomao: the type check stops before it checks a file, so it finds no type error: error TS2688: Cannot find type definition file for 'none-such'.";
     expect(stderr.split("\n").filter((line) => line.includes("the type check stops"))).toEqual([stops]);
   });
 });

@@ -1,4 +1,4 @@
-/** Runs each test with one change after another turned on, in the worker that loaded it once. toxify
+/** Runs each test with one change after another turned on, in the worker that loaded it once. maomao
  *  puts the runner of Vitest and the file of the plan in place of the names in capitals. */
 import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -19,7 +19,7 @@ const stateOf = (id) => (fs.readSync(noticed, byte, 0, 1, id) === 1 ? byte[0] : 
 const isOpen = (id) => stateOf(id) === 0 || (stateOf(id) === 1 && plan.every);
 
 /** What the code of the files with changes asks, at each place that it reaches. */
-const run = (globalThis.__toxify_run ??= {
+const run = (globalThis.__maomao_run ??= {
   /** The changes that are on, by their places. */
   on: new Map(),
   /** The places that the test has reached, or undefined while none runs. */
@@ -38,7 +38,7 @@ const run = (globalThis.__toxify_run ??= {
     else this.reached.add(place);
     const on = this.on.get(place);
     if (on === undefined) return 0;
-    if (this.left-- < 0) throw new Error("toxify: reached too often");
+    if (this.left-- < 0) throw new Error("maomao: reached too often");
     return on;
   },
 });
@@ -47,7 +47,7 @@ const run = (globalThis.__toxify_run ??= {
 function turnOn(ids) {
   run.on = new Map(ids.map((id) => [plan.places[id], id]));
   run.left = MOST;
-  process.env.TOXIFY_RUN = JSON.stringify([[...run.on], apart]);
+  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart]);
 }
 
 /** Where the processes that this worker starts note the places that they reach. */
@@ -109,7 +109,7 @@ const hasChildren = () => (process._getActiveHandles?.() ?? []).some((handle) =>
  *  goes. */
 function endLeftovers({ all }) {
   const found = processes();
-  const isOurs = ({ about }) => about.includes("TOXIFY_RUN=[[[") && about.includes(JSON.stringify(apart));
+  const isOurs = ({ about }) => about.includes("MAOMAO_RUN=[[[") && about.includes(JSON.stringify(apart));
   const left = new Set(found.filter((one) => isOurs(one) || (all && one.parent === process.pid)).map(({ pid }) => pid));
   for (let count = 0; count !== left.size; ) {
     count = left.size;
@@ -296,7 +296,7 @@ class LoadingRunner extends Runner {
     this.file = paths[0];
     this.ids = this.claim();
     // Nothing is left to try, so this ends here.
-    if (!this.ids) throw new Error("toxify: nothing to try");
+    if (!this.ids) throw new Error("maomao: nothing to try");
     // Several workers can load the file without a change, which only differ in this.
     this.label = this.ids.join() || `-${process.pid}`;
     note("try", this.file, this.label);
@@ -460,7 +460,7 @@ class SpreadRunner extends Runner {
     this.board = new Board(`${plan.spread.files.indexOf(this.file)}-`);
     if (!(await this.choose())) {
       note("over", this.file);
-      throw new Error("toxify: nothing to try");
+      throw new Error("maomao: nothing to try");
     }
     // Tests that name their temporary files themselves do not meet there.
     process.env.TMPDIR = fs.mkdtempSync(path.join(os.tmpdir(), "k"));

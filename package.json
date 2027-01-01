@@ -1,8 +1,8 @@
 {
-  "name": "toxify-test",
+  "name": "maomao-test",
   "version": "0.0.0",
   "private": true,
-  "description": "Tests of toxify in Vitest, and what they run",
+  "description": "Tests of maomao in Vitest, and what they run",
   "type": "module",
   "scripts": {
     "test": "cargo test && vitest run",

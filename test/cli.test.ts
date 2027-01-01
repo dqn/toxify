@@ -24,7 +24,7 @@ type Json = { tests: { file: string; line: number; name: string; added: boolean;
 const verdicts = (stdout: string) =>
   Object.fromEntries((JSON.parse(stdout) as Json).tests.map((t) => [t.name, t.verdict]));
 
-describe.concurrent("toxify tests", () => {
+describe.concurrent("maomao tests", () => {
   test("passes when each added test fails without the change, and never touches the checkout", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
@@ -224,7 +224,7 @@ describe.concurrent("toxify tests", () => {
     expect(stdout.match(/src\/sub\.test\.ts.*/)?.[0]).toBe("src/sub.test.ts 3 test(s)");
     expect(stdout.match(/Cannot find module/g)).toHaveLength(1);
     expect(stdout).toContain("4 added: 1 fail without the change, 0 pass, 3 not judged");
-    expect(stdout).toContain("toxify without `tests` tells what it notices");
+    expect(stdout).toContain("maomao without `tests` tells what it notices");
     expect(status).toBe(0);
   });
 
@@ -270,7 +270,7 @@ describe.concurrent("toxify tests", () => {
     const notes = `import { writeFileSync } from "node:fs";\ntest("notes", () => {\n  writeFileSync(${JSON.stringify(seen)}, String(process.env.PWD));\n  expect(add(-1, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + notes });
     await repo.run(["tests", "HEAD"]);
-    expect(fs.readFileSync(seen, "utf8")).toMatch(/\/toxify-[^/]+$/);
+    expect(fs.readFileSync(seen, "utf8")).toMatch(/\/maomao-[^/]+$/);
   });
 
   test("does not count a test that fails with the change too", async ({ expect }) => {
@@ -488,7 +488,7 @@ describe.concurrent("toxify tests", () => {
 
     const one = await repo.run(["tests", "--json", "HEAD", "--", "--exclude", "**/*.spec.ts"]);
     expect(verdicts(one.stdout)).toEqual({ clamps: "proved" });
-    expect(one.stderr).toContain("toxify: Vitest runs no test of src/add.spec.ts: its config or the arguments after -- leave it out\n");
+    expect(one.stderr).toContain("maomao: Vitest runs no test of src/add.spec.ts: its config or the arguments after -- leave it out\n");
     expect(one.status).toBe(0);
 
     repo.commit({ "src/add.ts": CLAMPED.replace("a + b", "b + a"), "src/add.test.ts": `// The sum.\n${repo.read("src/add.test.ts")}` });
@@ -623,7 +623,7 @@ describe.concurrent("toxify tests", () => {
     const named = VACUOUS.replace("adds zero", "adds 100%, zero");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + named });
     const { stdout, status } = await repo.run(["tests", "--github", "HEAD"]);
-    expect(stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.test.ts,line=9,title=toxify::adds 100%25, zero passes without the change"]);
+    expect(stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.test.ts,line=9,title=maomao::adds 100%25, zero passes without the change"]);
     expect(stdout).toContain("2 added: 1 fail without the change, 1 pass\n");
     expect(status).toBe(1);
 
@@ -636,7 +636,7 @@ describe.concurrent("toxify tests", () => {
     using repo = new Repo(base);
     for (const args of [["tests", "--nope"], ["tests", "HEAD", "main"], ["tests", "no-such-ref"], ["tests", "HEAD"]]) {
       const { status, stderr } = await repo.run(args);
-      expect(stderr).toMatch(/^toxify: /);
+      expect(stderr).toMatch(/^maomao: /);
       expect(status).toBe(2);
     }
   });
@@ -647,7 +647,7 @@ describe.concurrent("toxify tests", () => {
     repo.git("commit", "-q", "-m", "alone");
     for (const args of [["tests"], ["tests", "main..HEAD"], ["--list"]]) {
       const { status, stderr } = await repo.run(args);
-      expect(stderr).toContain("toxify: main and HEAD have no commit in common here; in a shallow clone, fetch more history\n");
+      expect(stderr).toContain("maomao: main and HEAD have no commit in common here; in a shallow clone, fetch more history\n");
       expect(status).toBe(2);
     }
   });
@@ -686,7 +686,7 @@ describe.concurrent("toxify tests", () => {
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     for (const args of [["tests", "HEAD"], ["tests", "HEAD", "--", "--reporter=default"]]) {
       const { status, stdout, stderr } = await repo.run(args);
-      expect(stderr).toContain("toxify: Vitest ran no test: no database\n");
+      expect(stderr).toContain("maomao: Vitest ran no test: no database\n");
       expect(stdout).toBe("");
       expect(status).toBe(2);
     }
@@ -707,12 +707,12 @@ describe.concurrent("toxify tests", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES });
     fs.rmSync(path.join(repo.dir, "node_modules"));
-    // `toxify` would take a Vitest that is on the PATH.
+    // `maomao` would take a Vitest that is on the PATH.
     const dirs = (process.env.PATH ?? "").split(path.delimiter).filter((dir) => !fs.existsSync(path.join(dir, "vitest")));
     for (const args of [["tests", "HEAD"], ["HEAD"]]) {
       const { status, stderr } = await repo.run(args, "src", { PATH: dirs.join(path.delimiter) });
       expect(stderr).toBe(
-        `toxify: no node_modules/.bin/vitest in ${repo.dir}/src or above it; install the packages, or run toxify in the package that has the tests\n`,
+        `maomao: no node_modules/.bin/vitest in ${repo.dir}/src or above it; install the packages, or run maomao in the package that has the tests\n`,
       );
       expect(status).toBe(2);
       expect(fs.readdirSync(repo.tmp)).toEqual([]);
@@ -847,7 +847,7 @@ describe.concurrent("toxify tests", () => {
 
   test("appends each run to the log it is given", async ({ expect }) => {
     using repo = new Repo(base);
-    const log = path.join(repo.dir, ".git/new/toxify.jsonl");
+    const log = path.join(repo.dir, ".git/new/maomao.jsonl");
     const records = () => fs.readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
     repo.git("checkout", "-q", "-b", "fix");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS });

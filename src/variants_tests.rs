@@ -331,7 +331,7 @@ fn swaps_a_method_for_its_counterpart() {
 
 #[test]
 fn empties_strings_and_fills_empty_ones() {
-    assert_eq!(changes("const a = \"b\", c = `d${e}`, f = '', g = ``;\n"), ["1: \"b\" -> \"\"", "1: `d${e}` -> ``", "1: '' -> \"toxify\""]);
+    assert_eq!(changes("const a = \"b\", c = `d${e}`, f = '', g = ``;\n"), ["1: \"b\" -> \"\"", "1: `d${e}` -> ``", "1: '' -> \"maomao\""]);
 }
 
 #[test]

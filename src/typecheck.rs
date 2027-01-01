@@ -37,7 +37,7 @@ pub fn is_typed(name: &str) -> bool {
 }
 
 /// The config that a check writes beside the one of the project.
-const CONFIG: &str = ".toxify.tsconfig.json";
+const CONFIG: &str = ".maomao.tsconfig.json";
 
 /// Whether a check wrote the file with this name, and no test.
 pub fn is_config(name: &str) -> bool {
@@ -201,7 +201,7 @@ fn arguments(base: &Path, config: &Path) -> Vec<String> {
 
 /// Start the process in which such a TypeScript stays.
 pub fn start_types(runner: &Runner, root: &Path) -> Result<Started> {
-    let program = root.join(".git/toxify-types.mjs");
+    let program = root.join(".git/maomao-types.mjs");
     fs::write(&program, PROGRAM)?;
     runner.start(node()?.as_os_str(), &[text(&program), text(root)], root, &[])
 }
@@ -353,11 +353,11 @@ pub fn errors_of_each(
         return Ok(vec![None; texts.len()]);
     };
     let (stem, end) = (stem.to_string_lossy(), end.to_string_lossy());
-    let name = |index: usize| format!("{stem}.toxify-{index}");
+    let name = |index: usize| format!("{stem}.maomao-{index}");
     let named = |index: usize| root.join(directory).join(format!("{}.{end}", name(index)));
     // The first one shows what is wrong without a change.
     let all: Vec<&str> = [original].into_iter().chain(texts.iter().copied()).collect();
-    let out = root.join(".git/toxify-declarations");
+    let out = root.join(".git/maomao-declarations");
     let _ = fs::remove_dir_all(&out);
     let files: Vec<PathBuf> = (0..all.len()).map(named).collect();
     // They stand for the file, also where it is one that counts without an import.

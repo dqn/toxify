@@ -4,7 +4,7 @@ import { describe, test } from "vitest";
 import { base, CLAMPS, GUARDED } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
-describe.concurrent("toxify by ID", () => {
+describe.concurrent("maomao by ID", () => {
   type Tried = { id: string; file: string; line: number; change?: { from: string; to: string }; verdict?: string; failed?: { file: string; line: number; name: string; message: string }[] };
   const tried = (stdout: string) => (JSON.parse(stdout) as { lines: Tried[] }).lines;
   const label = ({ line, change }: Tried) => `${line}${change ? ` ${change.from} -> ${change.to}` : ""}`;
@@ -118,7 +118,7 @@ describe.concurrent("toxify by ID", () => {
     expect(less.status).toBe(1);
 
     const wrong = await repo.run(["--again", path.join(repo.dir, "package.json"), ...command]);
-    expect(wrong.stderr).toContain("is not a result of toxify --json");
+    expect(wrong.stderr).toContain("is not a result of maomao --json");
     expect(wrong.status).toBe(2);
   });
 });
