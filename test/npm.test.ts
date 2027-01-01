@@ -21,7 +21,7 @@ beforeAll(() => {
 afterAll(() => fs.rmSync(dir, { recursive: true }));
 
 test("the npm package runs the program for this system, with its arguments and its exit status", () => {
-  expect(run("lines", "--help")).toMatchObject({ status: 0, stdout: expect.stringMatching(/^usage: toxify lines /), stderr: "" });
+  expect(run("--help")).toMatchObject({ status: 0, stdout: expect.stringMatching(/^usage: toxify /), stderr: "" });
   expect(run("--nope")).toMatchObject({ status: 2, stderr: expect.stringContaining("toxify: Unknown option '--nope'") });
 });
 

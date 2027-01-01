@@ -13,8 +13,10 @@ use crate::paths::{normalize, text as path_text};
 use crate::replace::{Replacement, read_replacements};
 use crate::text::pattern;
 
-pub const HELP: &str = r#"usage: toxify lines [options] [<commit> | <base>..<head>] [-- <command>]
-       toxify lines [options] <file>:<lines>... [-- <command>]
+pub const HELP: &str = r#"usage: toxify [options] [<commit> | <base>..<head>] [-- <command>]
+       toxify [options] <file>:<lines>... [-- <command>]
+       toxify tests [options] [<commit> | <base>..<head>] [-- <vitest args>]   (see toxify tests --help)
+       toxify report <log>   (sums up a log of toxify tests)
 
 Removes each line a change adds to a source file, one at a time, runs the command each time, and
 lists the lines it still passes without. In JavaScript and TypeScript it then changes the parts of
@@ -117,7 +119,7 @@ impl Target {
     }
 }
 
-/// What the arguments of `toxify lines` ask for.
+/// What the arguments of `toxify` ask for, without a command such as `tests`.
 pub struct Asked {
     pub args: Args,
     /// The commit or the range, if they name one.
@@ -235,7 +237,7 @@ fn read_batch(given: &str) -> Result<Batch> {
 fn noticed_in(file: &str) -> Result<HashSet<String>> {
     let text = fs::read(file).map_err(|error| Error::cannot_read(file, error))?;
     let result: Value = serde_json::from_slice(&text).map_err(|error| Error::cannot_read(file, error))?;
-    let lines = result["lines"].as_array().ok_or_else(|| Error::exit(format!("{file} is not a result of toxify lines --json")))?;
+    let lines = result["lines"].as_array().ok_or_else(|| Error::exit(format!("{file} is not a result of toxify --json")))?;
     let is_noticed = |line: &&Value| !matches!(line["verdict"].as_str(), Some("survived" | "skipped"));
     Ok(lines.iter().filter(is_noticed).filter_map(|line| line["id"].as_str().map(str::to_owned)).collect())
 }

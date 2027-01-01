@@ -6,7 +6,7 @@ import { Repo } from "./repo.ts";
 
 const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
 
-describe.concurrent("toxify lines where the tests try one change after another", () => {
+describe.concurrent("toxify where the tests try one change after another", () => {
   const through = (from: string, name: string) => `import { ${from} } from "./${from}.ts";\nexport const ${name} = (n: number) => ${from}(n);\n`;
   const FAR = {
     "src/one.ts": "export const one = (n: number) => 0;\n",
@@ -23,10 +23,10 @@ describe.concurrent("toxify lines where the tests try one change after another",
       "src/two.test.ts": testOf('import { two } from "./two.ts";', 'test("is positive", () => expect(two(1)).toBeGreaterThan(0));'),
     });
 
-    const near = await repo.run(["lines", "--json", "HEAD"]);
+    const near = await repo.run(["--json", "HEAD"]);
     expect(changes(near.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "survived" });
     expect(near.stderr).toContain("not tried with 1 test file(s) that use them only through several modules; --far tries those too");
-    const far = await repo.run(["lines", "--json", "--far", "HEAD"]);
+    const far = await repo.run(["--json", "--far", "HEAD"]);
     expect(changes(far.stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "killed" });
     expect(far.stderr).not.toContain("not tried");
   });
@@ -35,7 +35,7 @@ describe.concurrent("toxify lines where the tests try one change after another",
     using repo = new Repo(FAR);
     repo.commit({ "src/one.ts": "export const one = (n: number) => {\n  if (n > 99) {\n    return 7;\n  }\n  return n + 1;\n};\n" });
 
-    const { stdout, stderr } = await repo.run(["lines", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["HEAD"]);
     expect(stderr).toMatch(/trying .* with 1 test file\(s\)\n[^]*trying .* of them again with the 1 test file\(s\) that use them/);
     expect(stderr).not.toContain("not tried");
     expect(stdout).toContain("src/one.ts:3 return 7;");
@@ -47,7 +47,7 @@ describe.concurrent("toxify lines where the tests try one change after another",
     using repo = new Repo(FAR);
     repo.commit({ "src/one.ts": "export const one = (n: number) => n;\nexport const idle = (n: number) => {\n  return n;\n};\n" });
 
-    const { stdout, stderr } = await repo.run(["lines", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["HEAD"]);
     expect(stdout).toMatch(/src\/one\.ts:3 .*\(no test runs it\)/);
     expect(stdout).not.toContain("src/one.ts:1");
     expect(stderr).not.toContain("not tried");
@@ -97,7 +97,7 @@ export type Routes = typeof routes;\n`,
     fs.symlinkSync("linked.ts", `${repo.dir}/src/link.ts`);
     repo.commit({ ...sources(5), "src/other.test.ts": testOf("", 'test("is", () => expect(2).toBe(2));') });
 
-    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "--far", "HEAD"]);
+    const { stdout } = await repo.run(["--json", "--whole-lines", "--far", "HEAD"]);
     const first = ["src/barrel.ts:1", "src/most.ts:1", "src/routes.ts:3"];
     const second = ["index.ts:2", ...["config", "globbed", "ignored", "linked", "named", "real", "shown"].map((name) => `src/${name}.ts:2`)];
     expect(verdicts(stdout)).toEqual(Object.fromEntries([...first, ...second].map((line) => [line, "killed"])));
@@ -127,7 +127,7 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(2));
 test("starts", () => expect(state).toBe("started"));`,
       ),
     });
-    const { stdout, stderr } = await repo.run(["lines", "--json", "src/size.ts:1-9", "--", "vitest", "run"]);
+    const { stdout, stderr } = await repo.run(["--json", "src/size.ts:1-9", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({
       "1: 1 -> 2": "killed",
       "1: 5 -> 6": "survived",
@@ -162,7 +162,7 @@ test("knows sizes", () => {
     using repo = new Repo({ "src/size.ts": SIZES });
     const runs = `${repo.dir}-runs`;
     repo.write({ "src/size.test.ts": lasting(runs, "") });
-    const { stdout } = await repo.run(["lines", "--json", "src/size.ts:1-4", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["--json", "src/size.ts:1-4", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "2: 1 -> 2": "killed", "3: 0 -> 1": "survived", "3: 5 -> 6": "killed" });
     expect(fs.readFileSync(runs, "utf8")).toBe("x");
   });
@@ -170,7 +170,7 @@ test("knows sizes", () => {
   test("does not take it for noticing a change that a test fails without the ones before it", async ({ expect }) => {
     using repo = new Repo({ "src/size.ts": SIZES });
     repo.write({ "src/size.test.ts": lasting(`${repo.dir}-runs`, "state") });
-    const { stdout, stderr } = await repo.run(["lines", "--json", "src/size.ts:1-4", "--", "vitest", "run"]);
+    const { stdout, stderr } = await repo.run(["--json", "src/size.ts:1-4", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "2: 1 -> 2": "killed", "3: 0 -> 1": "survived", "3: 5 -> 6": "killed" });
     expect(stderr).not.toContain("by themselves");
   });
@@ -188,7 +188,7 @@ test("knows sizes", () => {
 test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
       ),
     });
-    const { stdout } = await repo.run(["lines", "--json", "src/size.ts:1", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["--json", "src/size.ts:1", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 5 -> 6": "survived", "1: 9 -> 10": "survived" });
   });
 
@@ -203,7 +203,7 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
       ),
     });
     const subs = ["n >= most", "n < most"].flatMap((to) => ["--sub-literal", "n > most", "--to", to]);
-    const { stdout } = await repo.run(["lines", "--json", "src/clamp.ts:2", ...subs, "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["--json", "src/clamp.ts:2", ...subs, "--", "vitest", "run"]);
     expect(changes(stdout)).toEqual({ "2: n > most -> n >= most": "survived", "2: n > most -> n < most": "killed" });
     // Each runs without a change, with "<", and once more, and both load with ">=".
     expect(fs.readFileSync(runs, "utf8")).toBe("ssslllsl");
@@ -226,7 +226,7 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
 test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([1, 2, 3, 4]));`,
       ),
     });
-    const { stdout } = await repo.run(["lines", "--json", "src/size.ts:1", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["--json", "src/size.ts:1", "--", "vitest", "run"]);
     expect(changes(stdout)).toMatchObject({ "1: 1 -> 2": "killed", "1: 4 -> 5": "killed" });
     // One after another, each would end before the next one starts.
     expect(fs.readFileSync(runs, "utf8")).not.toMatch(/(\(\)){8}$/);
@@ -244,10 +244,10 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
       "src/bare.test.ts": run(", env: {}"),
     });
     const expected = { '2: "hi " + name -> "hi "': "killed", "3: > -> >=": "survived", "3: text.length > 3 -> false": "killed" };
-    const told = await repo.run(["lines", "--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/main.test.ts"]);
+    const told = await repo.run(["--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/main.test.ts"]);
     expect(changes(told.stdout)).toMatchObject(expected);
     expect(told.stderr).not.toContain("by themselves");
-    const bare = await repo.run(["lines", "--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/bare.test.ts"]);
+    const bare = await repo.run(["--json", "src/greet.ts:2-3", "--", "vitest", "run", "src/bare.test.ts"]);
     expect(changes(bare.stdout)).toMatchObject(expected);
     expect(bare.stderr).toContain("by themselves");
   });
@@ -265,7 +265,7 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
         `test("waits", async () => {\n  appendFileSync(${JSON.stringify(runs)}, "x");\n  expect(await wait(1500)).toBe(8);\n});`,
       ),
     });
-    const { stdout } = await repo.run(["lines", "--json", "src/wait.ts:2-9", "--sub-literal", " = 0", "--to", ' = "0"', "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["--json", "src/wait.ts:2-9", "--sub-literal", " = 0", "--to", ' = "0"', "--", "vitest", "run"]);
     expect(Object.values(changes(stdout))).toEqual(names.map(() => "types"));
     // Once without a change, and with those that it had tried by then.
     expect(fs.readFileSync(runs, "utf8").length).toBeLessThan(8);
@@ -302,7 +302,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     const noted = `${repo.dir}-waits`;
     repo.commit(waiting("", noted));
     const started = performance.now();
-    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    const { stdout, stderr } = await repo.run(["--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
     const took = performance.now() - started;
     expect(linesOf(stdout)).toMatchObject(said);
     expect(stderr).toContain("over many workers");
@@ -318,7 +318,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
   test("does not trust many workers at once with tests that fail beside themselves", { timeout: 180_000 }, async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
     repo.commit(waiting("lock"));
-    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
     expect(linesOf(stdout)).toMatchObject(said);
   });
 
@@ -336,7 +336,7 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
 });`,
       ),
     });
-    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"]);
     expect(linesOf(stdout)).toMatchObject({ "3": "killed" });
     const left = spawnSync("ps", ["-Awwo", "command="], { encoding: "utf8" }).stdout.split("\n").filter((command) => command.endsWith(`src/main.ts ${mark}`));
     expect(left).toEqual([]);
@@ -363,7 +363,7 @@ const timer = setInterval(() => {
 });`,
       ),
     });
-    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"]);
     const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 5);
     expect(verdict).toBe("killed");
     expect(failed[0].message).toMatch(/^Error: Test took more than \d+ MiB/);
@@ -388,7 +388,7 @@ export const add = (a: number, b: number) => {
       ),
     });
     const subs = [["return 3", "return -1"], ["sum = a", "sum = 0"], ["i++", "i--"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
-    const { stdout } = await repo.run(["lines", "--json", "src/steps.ts:1-8", ...subs, "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["--json", "src/steps.ts:1-8", ...subs, "--", "vitest", "run"]);
     expect(changes(stdout)).toEqual({ "2: return 3 -> return -1": "timeout", "5: sum = a -> sum = 0": "killed", "6: i++ -> i--": "timeout" });
     expect(repo.processes()).toEqual([]);
   });

@@ -1,27 +1,77 @@
 # toxify
 
-Find the tests a change adds that pass without the change.
+Mutation testing for the lines you change.
 
-A test written along with a fix can pass for the wrong reason: it never reaches the fixed code, or it
-asserts something that was already true. `toxify` runs the added tests with the change and with its
-source files reverted, and lists the ones that pass both times.
+`toxify` removes the lines a change adds one at a time, runs the tests each time, and lists the lines
+they pass without. In JavaScript and TypeScript it also changes one part of a line at a time, such as a
+condition, an argument, or an `await`. What no test notices is where a test is missing.
+
+- **Fast**: the tests load once and try one change after another, each test only those that it reaches.
+  Most changes need no new start of Vitest.
+- **Light on memory**: most runs need one Vitest in one copy of the code, with small heaps.
 
 ```sh
 npm install --save-dev toxify
 ```
 
-It supports Vitest only, on macOS and Linux.
+It runs on macOS and Linux, and needs Git and Node. It finds the tests to run with Vitest, or takes any
+other command.
 
 ## Usage
 
-Run it in the package that has the tests, with the change committed. It needs Git, Node, and the
-Vitest installed there.
+Run it in the package that has the tests.
 
 ```sh
-toxify                      # what HEAD adds since its merge base with the default branch
-toxify <commit>             # one commit, or a merged pull request by its merge commit
-toxify <base>..<head>       # a range
-toxify <commit> -- --project unit   # pass arguments to Vitest
+toxify                       # what you changed since the default branch, committed or not
+toxify <commit>              # one commit, or a range as <base>..<head>
+toxify src/add.ts:2,10-20    # these lines, changed or not
+toxify -- go test ./...      # with any command, for any language
+```
+
+```text
+ ✗ src/add.ts:2 if (strict && a > 1e15) {
+     with `strict && a > 1e15` replaced by `a > 1e15` [21dd7dcc]
+     with `>` replaced by `>=` [9dd0d463]
+     with `1e15` replaced by `1000000000000001` [519cfad2]
+ ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large"); [dad11d29]
+ ✗ src/add.ts:6 return Math.max(a + b, -1e15);
+     with `1e15` replaced by `1000000000000001` [f4e4157e]
+
+3 added line(s) tried: 2 needed, 1 not needed for the command to pass
+12 change(s) inside a line: 8 noticed, 4 not noticed
+```
+
+Here the tests never call `add` with `strict` off, nothing checks line 5, and no test is at either
+limit. Not every result is a missing test: a change that leaves the behavior as it was always passes.
+
+After you change a test, try again only what it is for:
+
+```sh
+toxify --list                # what there is to try, with IDs, without running anything
+toxify --only 9dd0d463       # one of them, with the tests that fail
+
+# After changing only the tests, what they no longer notice:
+toxify --json src/add.ts:1-9 > before.json
+toxify --again before.json src/add.ts:1-9
+
+# A change of your own, in any language:
+toxify ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
+```
+
+A run can take minutes. `--budget <seconds>` limits it, and a command that runs only the tests that
+matter makes it faster. Use `--jobs 1` when the tests cannot run beside themselves, such as when they
+need the same port, or to take less memory. The other options are in `toxify --help`.
+
+## Check the added tests
+
+A test written along with a fix can pass for the wrong reason: it never reaches the fixed code, or it
+asserts something that was already true. `toxify tests` is a quick check for that: it runs the added
+tests with the change and with all of its source files reverted, and lists the ones that pass both times.
+It needs Vitest, and judges only what is committed.
+
+```sh
+toxify tests                 # what HEAD adds since its merge base with the default branch
+toxify tests <commit> -- --project unit   # one commit or a range, with arguments for Vitest
 ```
 
 ```text
@@ -42,73 +92,18 @@ toxify <commit> -- --project unit   # pass arguments to Vitest
 | ! | `broken` | fails with the change too |
 | - | `skipped` | is skipped with the change |
 
-A test that uses `expectTypeOf`, `assertType`, or `@ts-expect-error` is also `✓` when it has a type
-error only without the change.
-
 A `✗` is a question, not always a defect: a test can pin behavior that the change is meant to keep.
 Only its author can tell the two apart, so do not make a run that has to pass out of this.
 
-A test from before the change is judged too, and marked `(edited)`, when the change edits it or when it
-fails without the change. One that passes without the change does not change the exit status.
+A test that the change edits is judged too, and marked `(edited)`. One that passes without the change
+does not change the exit status. Added tests in an `e2e` directory run only with `--e2e`, since they may
+act on real services. The other options are in `toxify tests --help`.
 
-Added tests in an `e2e` directory run only with `--e2e`, since they may act on real services.
-
-Options and exit statuses are in `toxify --help`.
-
-### What gets reverted
+## What counts as source
 
 Every changed file, except tests, test helpers and fixtures, Markdown, dotfiles, `package.json`,
-`tsconfig` files, `*.config.*` files in JavaScript or TypeScript, and lockfiles. Each run prints both
-lists to stderr. Correct them with `--source <pathspec>` and `--keep <pathspec>`, which count from the
-root of the repository.
-
-## Line by line
-
-Reverting the whole change shows that a test notices the change, not that it notices each part of
-it. `toxify lines` removes the lines the change adds to source files one at a time, runs the tests
-each time, and lists the lines they pass without. In JavaScript and TypeScript it also changes one part
-of a line at a time, such as a condition, an argument, or an `await`.
-
-```sh
-toxify lines                       # with the tests it finds, in Vitest
-toxify lines <commit> -- go test ./...   # with any command, for any language
-toxify lines src/add.ts:2,10-20    # these lines, changed or not
-```
-
-```text
- ✗ src/add.ts:2 if (strict && a > 1e15) {
-     with `strict && a > 1e15` replaced by `a > 1e15` [21dd7dcc]
-     with `>` replaced by `>=` [9dd0d463]
-     with `1e15` replaced by `1000000000000001` [519cfad2]
- ✗ src/add.ts:5 if (b > 1e15 && strict) console.log("large"); [dad11d29]
- ✗ src/add.ts:6 return Math.max(a + b, -1e15);
-     with `1e15` replaced by `1000000000000001` [f4e4157e]
-
-3 added line(s) tried: 2 needed, 1 not needed for the command to pass
-12 change(s) inside a line: 8 noticed, 4 not noticed
-```
-
-Here the tests never call `add` with `strict` off, nothing checks line 5, and no test is at either
-limit. Not every result is a missing test: a change that leaves the behavior as it was always passes.
-
-It is for use while you work: without a commit or a range, it also tries what you have not committed.
-After you change a test, try again only what it is for:
-
-```sh
-toxify lines --list                # what there is to try, with IDs, without running anything
-toxify lines --only 9dd0d463       # one of them, with the tests that fail
-
-# After changing only the tests, what they no longer notice:
-toxify lines --json src/add.ts:1-9 > before.json
-toxify lines --again before.json src/add.ts:1-9
-
-# A change of your own, in any language:
-toxify lines ci.yml:3 --sub 'retries: \d' --to 'retries: 0' -- node check.mjs
-```
-
-A run can take minutes. `--budget <seconds>` limits it, and a command that runs only the tests that
-matter makes it faster. Use `--jobs 1` when the tests cannot run beside themselves, such as when they
-need the same port, or to take less memory. The other options are in `toxify lines --help`.
+`tsconfig` files, `*.config.*` files in JavaScript or TypeScript, and lockfiles. Correct that with
+`--source <pathspec>` and `--keep <pathspec>`, which count from the root of the repository.
 
 ## Where it runs
 
@@ -121,31 +116,31 @@ Linux, or in `<dir>/toxify` with `TOXIFY_CACHE=<dir>`. It is safe to delete.
 
 ## In a hook or CI
 
-`toxify` judges commits, so it suits pre-push, not pre-commit. Tests that pin what a change keeps stop
-a push as well. Where they are common, run it in the background with `--log <file>` instead, and sum up
-what it finds with `toxify report <file>`.
+`toxify tests` is quick enough for a pre-push hook. Tests that pin what a change keeps stop a push as
+well. Where they are common, run it in the background with `--log <file>` instead, and sum up what it
+finds with `toxify report <file>`.
 
-In GitHub Actions, `--github` also prints a notice at the line of each `✗`. Let the step pass with one,
-and fail only when `toxify` cannot tell:
+In GitHub Actions, `--github` also prints a notice at the line of each `✗`, for both commands. Let the
+step pass with one, and fail only when `toxify` cannot tell:
 
 ```yaml
 - uses: actions/checkout@v7
   with:
     fetch-depth: 0 # to reach the merge base
 # Set up Node, and install the packages.
-- run: npx toxify --github || [ $? -eq 1 ]
+- run: npx toxify tests --github || [ $? -eq 1 ]
 ```
 
 ## Limitations
 
-- An edited test is judged as a whole, so a new assertion in it that proves nothing goes unnoticed next
-  to one that fails without the change.
+- `toxify tests` judges an edited test as a whole, so a new assertion in it that proves nothing goes
+  unnoticed next to one that fails without the change.
 - A test that reads build output instead of the source passes without the change, because nothing is
   rebuilt.
 - `*.test-d.ts` files are not run.
 - A submodule is an empty directory in the copy, so a test that reads its files fails there.
 - The installed packages are the checkout's, whatever the commit's lockfile says.
-- `toxify lines` does not undo what a command other than Vitest writes, so have such a command clean up
+- `toxify` does not undo what a command other than Vitest writes, so have such a command clean up
   after its tests.
 
 ## Development

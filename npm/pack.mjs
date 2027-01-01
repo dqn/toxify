@@ -39,7 +39,7 @@ for (const system of systems) {
   fs.chmodSync(path.join(dir, "bin/toxify"), 0o755);
 }
 write("toxify", { "README.md": "README.md", "toxify.mjs": "npm/toxify.mjs" }, {
-  description: "Find the tests a change adds that pass without the change, and the lines and parts of lines that no test notices",
+  description: "Mutation testing for the lines you change, with Vitest or any other command",
   keywords: ["mutation-testing", "testing", "vitest", "test-quality"],
   type: "module",
   bin: { toxify: "toxify.mjs" },

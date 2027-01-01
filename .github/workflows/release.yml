@@ -71,7 +71,7 @@ jobs:
       - run: |
           npm init -y > /dev/null
           npm install --no-save --omit=optional ./tarballs/toxify-[0-9]*.tgz "./tarballs/toxify-$(node -p 'process.platform + "-" + process.arch')"-*.tgz
-          npx --no-install toxify lines --help
+          npx --no-install toxify --help
 
   publish:
     needs: try

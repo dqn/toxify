@@ -16,18 +16,18 @@ const leave = (repo: Repo, options: string, ms: number) => {
 };
 const OWN_SESSION = `{ stdio: "inherit", detached: true }`;
 
-describe.concurrent("toxify lines", () => {
+describe.concurrent("toxify", () => {
   test("names the added lines that the change's tests pass without", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
 
-    const text = await repo.run(["lines", "HEAD"]);
+    const text = await repo.run(["HEAD"]);
     expect(text.stdout).toContain('src/add.ts:3 if (a > 1e15) throw new Error("too large");');
     expect(text.stdout).not.toContain("return a + b");
     expect(text.stderr).not.toContain("Warning");
     expect(text.status).toBe(1);
 
-    const json = await repo.run(["lines", "--json", "HEAD"]);
+    const json = await repo.run(["--json", "HEAD"]);
     expect(verdicts(json.stdout)).toEqual({
       "src/add.ts:1": "skipped",
       "src/add.ts:2": "skipped",
@@ -43,16 +43,16 @@ describe.concurrent("toxify lines", () => {
   test("tells GitHub where the command does not notice a change", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
-    const whole = await repo.run(["lines", "--github", "--whole-lines", "HEAD"]);
+    const whole = await repo.run(["--github", "--whole-lines", "HEAD"]);
     expect(whole.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=toxify::the command passes without this line"]);
     expect(whole.stdout).toContain("1 not needed for the command to pass\n");
     expect(whole.status).toBe(1);
 
-    const part = await repo.run(["lines", "--github", "src/add.ts:3", "--sub", "a > 1e15", "--to", "false"]);
+    const part = await repo.run(["--github", "src/add.ts:3", "--sub", "a > 1e15", "--to", "false"]);
     expect(part.stdout.match(/^::.*$/gm)).toEqual(["::notice file=src/add.ts,line=3,title=toxify::the command passes with `a > 1e15` replaced by `false`"]);
 
     for (const other of ["--json", "--list"]) {
-      const both = await repo.start(["lines", "--github", other, "HEAD"]).result;
+      const both = await repo.start(["--github", other, "HEAD"]).result;
       expect(both.stderr).toContain(`--github goes without ${other}`);
       expect(both.status).toBe(2);
     }
@@ -63,7 +63,7 @@ describe.concurrent("toxify lines", () => {
     using repo = new Repo({ "ci/check.mjs": check, "ci/config.yml": "name: ci\nretries: 3\n" });
     repo.commit({ "ci/config.yml": "name: ci\n# Flaky network.\nretries: 3 # three\ncache: true\n" });
 
-    const { stdout, status } = await repo.run(["lines", "--json", "HEAD", "--", "node", "ci/check.mjs"]);
+    const { stdout, status } = await repo.run(["--json", "HEAD", "--", "node", "ci/check.mjs"]);
     expect(verdicts(stdout)).toEqual({
       "ci/config.yml:2": "skipped",
       "ci/config.yml:3": "killed",
@@ -81,7 +81,7 @@ describe.concurrent("toxify lines", () => {
     const unneeded = `Object.freeze(sizes);\n`;
     repo.commit({ "src/add.ts": typed + unneeded, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
 
-    const { stdout, status } = await repo.run(["lines", "--json", "HEAD"]);
+    const { stdout, status } = await repo.run(["--json", "HEAD"]);
     expect(verdicts(stdout)).toMatchObject({
       "src/add.ts:3": "killed",
       "src/add.ts:4": "types",
@@ -96,7 +96,7 @@ describe.concurrent("toxify lines", () => {
     const check = `import { spawnSync } from "node:child_process";\nconst run = 'import("./count.mjs").then((m) => process.exit(m.count() === 3 ? 0 : 1)); // ${repo.dir}';\nprocess.exit(spawnSync(process.execPath, ["-e", run], { stdio: "inherit" }).status ?? 1);\n`;
     repo.commit({ "count.mjs": loop, "check.test.mjs": check });
 
-    const { stdout, status } = await repo.run(["lines", "--json", "--whole-lines", "--timeout", "2", "HEAD", "--", "node", "check.test.mjs"]);
+    const { stdout, status } = await repo.run(["--json", "--whole-lines", "--timeout", "2", "HEAD", "--", "node", "check.test.mjs"]);
     expect(verdicts(stdout)).toMatchObject({ "count.mjs:4": "timeout", "count.mjs:6": "killed" });
     expect(status).toBe(0);
     expect(repo.processes()).toEqual([]);
@@ -109,7 +109,7 @@ describe.concurrent("toxify lines", () => {
     using repo = new Repo({ "a.txt": "a\n" });
     repo.commit({ "leave.cjs": leave(repo, options, 20_000) });
     const started = Date.now();
-    const { stdout } = await repo.run(["lines", "--json", "a.txt:1", "--", "node", "leave.cjs"]);
+    const { stdout } = await repo.run(["--json", "a.txt:1", "--", "node", "leave.cjs"]);
     expect(verdicts(stdout)).toEqual({ "a.txt:1": "survived" });
     expect(Date.now() - started).toBeLessThan(15_000);
     expect(repo.processes()).toEqual([]);
@@ -120,7 +120,7 @@ describe.concurrent("toxify lines", () => {
     const hangs = `if (!require("node:fs").readFileSync("a.txt", "utf8").includes("2")) setTimeout(() => {}, 30_000);\n`;
     repo.commit({ "check.cjs": leave(repo, OWN_SESSION, 12_000) + hangs });
     const started = Date.now();
-    const { stdout } = await repo.run(["lines", "--json", "--timeout", "3", "a.txt:2", "--", "node", "check.cjs"]);
+    const { stdout } = await repo.run(["--json", "--timeout", "3", "a.txt:2", "--", "node", "check.cjs"]);
     expect(verdicts(stdout)).toEqual({ "a.txt:2": "timeout" });
     expect(Date.now() - started).toBeLessThan(20_000);
     expect(repo.processes()).toEqual([]);
@@ -131,7 +131,7 @@ describe.concurrent("toxify lines", () => {
     const started = path.join(repo.dir, ".git/started");
     const waits = `require("node:fs").writeFileSync(${JSON.stringify(started)}, "");\nsetTimeout(() => {}, 30_000);\n`;
     repo.commit({ "check.cjs": leave(repo, OWN_SESSION, 30_000) + waits });
-    const { child, result } = repo.start(["lines", "a.txt:1", "--", "node", "check.cjs"]);
+    const { child, result } = repo.start(["a.txt:1", "--", "node", "check.cjs"]);
     while (!fs.existsSync(started)) {
       expect(child.exitCode).toBeNull();
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -154,7 +154,7 @@ describe.concurrent("toxify lines", () => {
       ["sh", "-c", `cd '${repo.dir}' && grep -q 2 'a b/x.txt'`],
       ["sh", "-c", `cd ${repo.dir}; grep -q 2 'a b/x.txt'`],
     ]) {
-      const { stdout } = await repo.run(["lines", "--json", "a b/x.txt:1-2", "--", ...command]);
+      const { stdout } = await repo.run(["--json", "a b/x.txt:1-2", "--", ...command]);
       expect(verdicts(stdout), command.join(" ")).toEqual({ "a b/x.txt:1": "survived", "a b/x.txt:2": "killed" });
     }
 
@@ -170,7 +170,7 @@ describe.concurrent("toxify lines", () => {
       [below, "x.txt", path.join(below, "x.txt")],
     ] as const) {
       const command = ["--", "node", "-e", check, named];
-      const { stdout } = await repo.run(["lines", "--json", `${target}:1-2`, ...command], path.relative(repo.dir, from), { PWD: from });
+      const { stdout } = await repo.run(["--json", `${target}:1-2`, ...command], path.relative(repo.dir, from), { PWD: from });
       expect(verdicts(stdout), `${target} ${named}`).toEqual({ "a b/x.txt:1": "survived", "a b/x.txt:2": "killed" });
     }
   });
@@ -178,9 +178,9 @@ describe.concurrent("toxify lines", () => {
   test("tells a command its directory without a slash at the end", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "1\n", "b/c.txt": "1\n" });
     const isThere = ["sh", "-c", 'test "$PWD" = "$(pwd -P)"'];
-    const root = await repo.run(["lines", "--json", "a.txt:1", "--", ...isThere]);
+    const root = await repo.run(["--json", "a.txt:1", "--", ...isThere]);
     expect(verdicts(root.stdout)).toEqual({ "a.txt:1": "survived" });
-    const inside = await repo.run(["lines", "--json", "c.txt:1", "--", ...isThere], "b");
+    const inside = await repo.run(["--json", "c.txt:1", "--", ...isThere], "b");
     expect(verdicts(inside.stdout)).toEqual({ "b/c.txt:1": "survived" });
   });
 
@@ -188,7 +188,7 @@ describe.concurrent("toxify lines", () => {
     using repo = new Repo({ "x.txt": "1\n" });
     const beside = `${repo.dir}-beside`;
     fs.writeFileSync(beside, "");
-    const { stdout } = await repo.run(["lines", "--json", "x.txt:1", "--", "test", "-e", beside]);
+    const { stdout } = await repo.run(["--json", "x.txt:1", "--", "test", "-e", beside]);
     expect(verdicts(stdout)).toEqual({ "x.txt:1": "survived" });
   });
 
@@ -199,7 +199,7 @@ describe.concurrent("toxify lines", () => {
     using repo = new Repo({ "a.txt": "1\n" });
     const seen = path.join(repo.tmp, "seen");
     const note = 'printf "%s\\n" "$PWD" "$TMPDIR" > "$0"';
-    const { stdout } = await repo.run(["lines", "--json", "a.txt:1", "--", "sh", "-c", note, seen], ".", { TMPDIR });
+    const { stdout } = await repo.run(["--json", "a.txt:1", "--", "sh", "-c", note, seen], ".", { TMPDIR });
     expect(verdicts(stdout)).toEqual({ "a.txt:1": "survived" });
     const places = fs.readFileSync(seen, "utf8").trim().split("\n");
     const tmp = fs.realpathSync("/tmp");
@@ -211,10 +211,10 @@ describe.concurrent("toxify lines", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
     for (const option of [[], ["--fresh"]]) {
-      const none = await repo.run(["lines", ...option, "HEAD", "--", "vitest", "run", "src/add.test.ts", "-t", "subtracts"]);
+      const none = await repo.run([...option, "HEAD", "--", "vitest", "run", "src/add.test.ts", "-t", "subtracts"]);
       expect(none.stderr).toContain("runs no test");
       expect(none.status).toBe(2);
-      const one = await repo.run(["lines", ...option, "--whole-lines", "HEAD", "--", "vitest", "run", "src/add.test.ts", "-t", "adds more"]);
+      const one = await repo.run([...option, "--whole-lines", "HEAD", "--", "vitest", "run", "src/add.test.ts", "-t", "adds more"]);
       expect(one.stdout).toContain("2 added line(s) tried: 1 needed");
     }
   });
@@ -225,7 +225,7 @@ describe.concurrent("toxify lines", () => {
     const build = `import fs from "node:fs";\nimport path from "node:path";\nconst [from, to] = ["src/add.ts", path.join(process.env.TMPDIR, "../../built.ts")];\nif (!fs.existsSync(to) || fs.statSync(from).mtimeMs > fs.statSync(to).mtimeMs) fs.copyFileSync(from, to);\nprocess.exit((await import(to)).add(1, 2) === 3 ? 0 : 1);\n`;
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS + isNew, "build.mjs": build });
     repo.write({ "dist/add.js": "built" });
-    const args = ["lines", "--json", "--whole-lines", "--keep", "build.mjs"];
+    const args = ["--json", "--whole-lines", "--keep", "build.mjs"];
     const expected = { "src/add.ts:3": "survived", "src/add.ts:5": "killed" };
     const each = await Promise.all([[], ["--fresh"]].map((option) => repo.run([...args, ...option, "HEAD"])));
     for (const { stdout } of each) expect(verdicts(stdout)).toMatchObject(expected);
@@ -257,8 +257,8 @@ test("is ok", () => {
 });
 `;
     repo.commit({ "src/target.ts": source, "src/target.test.ts": spoils });
-    const args = ["lines", "--json", "--whole-lines", "--jobs", "1", "HEAD", "--", "vitest", "run", "src"];
-    const each = await Promise.all([args, args.toSpliced(1, 0, "--fresh")].map((one) => repo.run(one)));
+    const args = ["--json", "--whole-lines", "--jobs", "1", "HEAD", "--", "vitest", "run", "src"];
+    const each = await Promise.all([args, args.toSpliced(0, 0, "--fresh")].map((one) => repo.run(one)));
     for (const { stdout } of each) expect(verdicts(stdout)).toMatchObject({ "src/target.ts:3": "killed", "src/target.ts:6": "survived" });
   });
 
@@ -266,15 +266,15 @@ test("is ok", () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED });
 
-    const failing = await repo.run(["lines", "HEAD", "--", "node", "-e", "console.log('no luck'); process.exit(3)"]);
+    const failing = await repo.run(["HEAD", "--", "node", "-e", "console.log('no luck'); process.exit(3)"]);
     expect(failing.stderr).toContain("no luck");
     expect(failing.status).toBe(2);
 
-    const missing = await repo.run(["lines", "HEAD", "--", "no-such-command"]);
+    const missing = await repo.run(["HEAD", "--", "no-such-command"]);
     expect(missing.stderr).toContain("no-such-command");
     expect(missing.status).toBe(2);
 
-    const late = await repo.run(["lines", "--timeout", "1", "HEAD", "--", "sleep", "3"]);
+    const late = await repo.run(["--timeout", "1", "HEAD", "--", "sleep", "3"]);
     expect(late.stderr).toContain("the command does not finish within the --timeout of 1s with every line in place");
     expect(late.status).toBe(2);
   });
@@ -283,7 +283,7 @@ test("is ok", () => {
     using repo = new Repo({ "a/x.js": "export {};\n", "b/x.js": "export {};\n" });
     repo.commit({ "a/x.js": "export {};\nglobalThis.a = 1;\n", "b/x.js": "export {};\nglobalThis.b = 1;\n" });
 
-    const { stdout, stderr, status } = await repo.run(["lines", "--json", "HEAD", "--", "vitest", "--version"], "a");
+    const { stdout, stderr, status } = await repo.run(["--json", "HEAD", "--", "vitest", "--version"], "a");
     expect(verdicts(stdout)).toEqual({ "a/x.js:2": "survived" });
     expect(stderr).toContain("outside the current directory: b/x.js");
     expect(status).toBe(1);
@@ -295,7 +295,7 @@ test("is ok", () => {
     repo.write({ "packages/app/node_modules/.bin/other": "#!/bin/sh\n" });
     repo.commit({ "packages/app/src/add.ts": GUARDED });
     for (const how of [["--fresh", "HEAD"], ["HEAD", "--", "vitest", "run"]]) {
-      const { stdout } = await repo.run(["lines", "--json", "--whole-lines", ...how], "packages/app");
+      const { stdout } = await repo.run(["--json", "--whole-lines", ...how], "packages/app");
       expect(verdicts(stdout)).toMatchObject({ "packages/app/src/add.ts:3": "survived", "packages/app/src/add.ts:5": "killed" });
     }
   });
@@ -303,11 +303,11 @@ test("is ok", () => {
   test("sums up in text, and leaves out a file the change deletes", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/old.ts": "export {};\n" });
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS, "src/old.ts": null });
-    const { stdout } = await repo.run(["lines", "--whole-lines", "HEAD"]);
+    const { stdout } = await repo.run(["--whole-lines", "HEAD"]);
     expect(stdout.split("\n\n")[1]).toBe("2 added line(s) tried: 1 needed, 1 not needed for the command to pass\n");
 
     repo.commit({ "src/add.ts": `// Adds.\n${GUARDED}` });
-    const comment = await repo.run(["lines", "HEAD"]);
+    const comment = await repo.run(["HEAD"]);
     expect(comment.stdout).toBe("HEAD adds no line to try here\n");
     expect(comment.status).toBe(0);
   });
@@ -328,14 +328,14 @@ test("is ok", () => {
     const state = () => [inGit(), repo.git("status", "--porcelain"), repo.git("ls-files", "-s")];
     const before = state();
 
-    const { stdout, status } = await repo.run(["lines", "--json"]);
+    const { stdout, status } = await repo.run(["--json"]);
     expect(verdicts(stdout)).toMatchObject({ "src/add.ts:3": "survived", "src/add.ts:5": "killed" });
     expect(status).toBe(1);
     expect(state()).toEqual(before);
     for (const [name, text] of Object.entries(draft)) expect(repo.read(name)).toBe(text);
     expect(await repo.left()).toEqual([]);
 
-    const committed = await repo.run(["lines", "HEAD"]);
+    const committed = await repo.run(["HEAD"]);
     expect(committed.stderr).toContain("uncommitted changes are left out: src/add.ts\n");
     expect(committed.stdout).toContain("1 added line(s) tried: 1 needed");
   });
@@ -344,7 +344,7 @@ test("is ok", () => {
     using repo = new Repo({ ".gitignore": "node_modules\n*.log\n" });
     repo.write({ "kept.log": "kept\n" });
     repo.git("add", "-f", "kept.log");
-    const { stdout } = await repo.run(["lines", "--json", "kept.log:1", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["--json", "kept.log:1", "--", "node", "--version"]);
     expect(verdicts(stdout)).toEqual({ "kept.log:1": "survived" });
   });
 
@@ -354,7 +354,7 @@ test("is ok", () => {
     repo.commit({ "other.txt": "other\nmore\n" });
     const check = `process.exit(require("node:fs").readFileSync("legacy.properties").includes(0xe9) ? 0 : 1)`;
     for (const lines of [["legacy.properties:2", "other.txt:2"], ["HEAD"]]) {
-      const { stdout, stderr, status } = await repo.run(["lines", "--json", ...lines, "--", "node", "-e", check]);
+      const { stdout, stderr, status } = await repo.run(["--json", ...lines, "--", "node", "-e", check]);
       expect(verdicts(stdout), lines.join(" ")).toEqual({ "other.txt:2": "survived" });
       expect(stderr).toContain("toxify: not tried, not UTF-8: legacy.properties\n");
       expect(status).toBe(1);
@@ -364,17 +364,17 @@ test("is ok", () => {
   test("tries a file in the root whose name starts with a dash", async ({ expect }) => {
     using repo = new Repo({});
     repo.commit({ "-dash.txt": "1\n" });
-    const listed = await repo.run(["lines", "--list", "HEAD"]);
+    const listed = await repo.run(["--list", "HEAD"]);
     expect(listed.stderr).not.toContain("failed");
     expect(withoutIds(listed.stdout)).toContain(" - -dash.txt:1 1\n");
-    const { stdout } = await repo.run(["lines", "--json", "HEAD", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["--json", "HEAD", "--", "node", "--version"]);
     expect(verdicts(stdout)).toEqual({ "-dash.txt:1": "survived" });
   });
 
   test("tries the changed files it is told to", async ({ expect }) => {
     using repo = new Repo({ "a.mjs": "", "b.mjs": "", ".github/ci.yml": "" });
     repo.commit({ "a.mjs": "export {};\n", "b.mjs": "export {};\n", ".github/ci.yml": "name: ci\n" });
-    const { stdout } = await repo.run(["lines", "--json", "--source", ".github", "--keep", "b.mjs", "HEAD", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["--json", "--source", ".github", "--keep", "b.mjs", "HEAD", "--", "node", "--version"]);
     expect(verdicts(stdout)).toEqual({ ".github/ci.yml:1": "survived", "a.mjs:1": "survived" });
   });
 
@@ -383,19 +383,19 @@ test("is ok", () => {
     repo.commit({ "a.mjs": "const a = 1;\nexport { a };\n" });
     repo.commit({ "b.mjs": "const b = 1;\nexport { b };\n" });
     repo.write({ "c.mjs": "const c = 1;\nexport { c };\n" });
-    const { stdout } = await repo.run(["lines", "--json", "--since", "HEAD~1", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["--json", "--since", "HEAD~1", "--", "node", "--version"]);
     expect(verdicts(stdout)).toEqual({ "b.mjs:2": "survived", "c.mjs:2": "survived" });
   });
 
   test("tries the given lines, changed or not", async ({ expect }) => {
     using repo = new Repo({ ...base, "src/add.ts": GUARDED, "lib/twice.mjs": "export const twice = (n) => {\n  return n * 2;\n};\n" });
     const command = ["--", "vitest", "run", "add.test.ts"];
-    const { stdout, status } = await repo.run(["lines", "--json", "add.ts:2,3-5", ...command], "src");
+    const { stdout, status } = await repo.run(["--json", "add.ts:2,3-5", ...command], "src");
     expect(verdicts(stdout)).toEqual({ "src/add.ts:2": "skipped", "src/add.ts:3": "survived", "src/add.ts:5": "killed" });
     expect(status).toBe(1);
 
     repo.write({ "src/add.ts": `// Adds.\n${GUARDED}` });
-    const several = await repo.run(["lines", "--whole-lines", "add.ts:4", "../lib/twice.mjs:2", "add.ts:6", ...command], "src");
+    const several = await repo.run(["--whole-lines", "add.ts:4", "../lib/twice.mjs:2", "add.ts:6", ...command], "src");
     expect(withoutIds(several.stdout)).toBe(
       [
         ' ✗ src/add.ts:4 if (a > 1e15) throw new Error("too large");',
@@ -406,16 +406,16 @@ test("is ok", () => {
       ].join("\n"),
     );
 
-    const nothing = await repo.run(["lines", "add.ts:1-3", ...command], "src");
+    const nothing = await repo.run(["add.ts:1-3", ...command], "src");
     expect(nothing.stderr).toContain("no line to try in src/add.ts:1-3");
     expect(nothing.status).toBe(2);
 
     // A result names a file from the root, and that name is taken where it is none from here.
-    const fromRoot = await repo.run(["lines", "--list", "src/add.ts:4", "lib/twice.mjs:2"], "src");
+    const fromRoot = await repo.run(["--list", "src/add.ts:4", "lib/twice.mjs:2"], "src");
     expect(withoutIds(fromRoot.stdout)).toContain(' - src/add.ts:4 if (a > 1e15) throw new Error("too large");\n');
     expect(withoutIds(fromRoot.stdout)).toContain(" - lib/twice.mjs:2 return n * 2;\n");
     repo.write({ "src/lib/twice.mjs": "export const twice = (n) => {\n  return n + n;\n};\n" });
-    const fromHere = await repo.run(["lines", "--list", "lib/twice.mjs:2"], "src");
+    const fromHere = await repo.run(["--list", "lib/twice.mjs:2"], "src");
     expect(withoutIds(fromHere.stdout)).toContain(" - src/lib/twice.mjs:2 return n + n;\n");
   });
 
@@ -427,11 +427,11 @@ test("is ok", () => {
     repo.commit({ "own.mjs": "export {};\n" });
     const check = `const fs = require("node:fs"); if (fs.readFileSync(${JSON.stringify(outside)}, "utf8") !== "export {};\\n") fs.writeFileSync(${JSON.stringify(`${outside}.changed`)}, "");`;
 
-    const { stdout } = await repo.run(["lines", "--json", "HEAD", "--", "node", "-e", check]);
+    const { stdout } = await repo.run(["--json", "HEAD", "--", "node", "-e", check]);
     expect(fs.existsSync(`${outside}.changed`)).toBe(false);
     expect(verdicts(stdout)).toEqual({ "own.mjs:1": "survived" });
 
-    const named = await repo.run(["lines", "link.mjs:1", "--", "node", "-e", check]);
+    const named = await repo.run(["link.mjs:1", "--", "node", "-e", check]);
     expect(named.stderr).toContain("cannot try link.mjs");
     expect(named.status).toBe(2);
   });
@@ -442,7 +442,7 @@ test("is ok", () => {
       const use = `import { size } from "../src/size.ts";\nexport const twice: number = size.width * 2;\n`;
       using repo = new Repo({ "tsconfig.json": TSCONFIG, "src/size.ts": "export const size = {};\n" });
       const changed = { "src/size.ts": "export const size = {\n  width: 1,\n};\n" };
-      const run = async () => verdicts((await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"])).stdout);
+      const run = async () => verdicts((await repo.run(["--json", "--whole-lines", "HEAD", "--", "node", "--version"])).stdout);
       repo.commit({ ...changed, [name]: use });
       expect(await run()).toMatchObject({ "src/size.ts:2": "types" });
       repo.commit({ "src/size.ts": "export const size = {};\n", [name]: null });
@@ -456,9 +456,9 @@ test("is ok", () => {
     using repo = new Repo({ "a.js": `${block}export const a = 1;\n`, "b.js": "export const b = 1;\n" });
     repo.commit({ "a.js": "export const a = 1;\n", "b.js": `export const b = 1;\nexport const c = 1;\n${block}` });
     const command = ["--whole-lines", "HEAD", "--", "node", "--version"];
-    const { stdout } = await repo.run(["lines", ...command]);
+    const { stdout } = await repo.run([...command]);
     expect(withoutIds(stdout)).toContain(" ✗ b.js:2 export const c = 1;\n ✗ b.js:4 (moved) return values.map((value) => value * 2);\n");
-    const json = JSON.parse((await repo.run(["lines", "--json", ...command])).stdout) as { lines: { line: number; moved?: true }[] };
+    const json = JSON.parse((await repo.run(["--json", ...command])).stdout) as { lines: { line: number; moved?: true }[] };
     expect(json.lines.filter(({ moved }) => moved).map(({ line }) => line)).toEqual([3, 4, 5]);
   });
 
@@ -468,16 +468,16 @@ test("is ok", () => {
     repo.write({ "a.txt": "a\nb\n", "new.txt": "n\n" });
     const command = ["--", "node", "--version"];
     const [uncommitted, lines, head] = await Promise.all([
-      repo.run(["lines", ...command]),
-      repo.run(["lines", "a.txt:1", ...command]),
-      repo.run(["lines", "HEAD", ...command]),
+      repo.run([...command]),
+      repo.run(["a.txt:1", ...command]),
+      repo.run(["HEAD", ...command]),
     ]);
     repo.commit({});
     const now = repo.git("rev-parse", "HEAD^{tree}");
     expect(uncommitted.stderr).toContain(`toxify: tree ${now}\n`);
     expect(lines.stderr).toContain(`toxify: tree ${now}\n`);
     expect(head.stderr).toContain("has no parent");
-    const back = await repo.run(["lines", "--json", "HEAD", ...command]);
+    const back = await repo.run(["--json", "HEAD", ...command]);
     expect(back.stderr).toContain(`toxify: tree ${now}\n`);
     expect(now).not.toBe(committed);
   });
@@ -485,7 +485,7 @@ test("is ok", () => {
   test("leaves out the lines it is told to skip", async ({ expect }) => {
     using repo = new Repo({ "a/x.txt": "1\n" });
     repo.commit({ "a/x.txt": "1\n2\n3\n4\n", "a/y.txt": "1\n2\n" });
-    const run = (...args: string[]) => repo.run(["lines", "--json", ...args, "--", "node", "--version"], "a");
+    const run = (...args: string[]) => repo.run(["--json", ...args, "--", "node", "--version"], "a");
     const change = await run("--skip", "x.txt:1-2,4", "--skip", "y.txt:1", "HEAD");
     expect(verdicts(change.stdout)).toEqual({ "a/x.txt:3": "survived", "a/y.txt:2": "survived" });
     const lines = await run("x.txt:1-3", "--skip", "x.txt:2");
@@ -500,14 +500,14 @@ test("is ok", () => {
     const before = "export const a = () => {\n  one();\n  two();\n  three();\n};\n";
     using repo = new Repo({ "a.js": before });
     repo.commit({ "a.js": before.replace("three", "four") });
-    const { stdout } = await repo.run(["lines", "--json", "--around", "--skip", "a.js:2", "HEAD", "--", "node", "--version"]);
+    const { stdout } = await repo.run(["--json", "--around", "--skip", "a.js:2", "HEAD", "--", "node", "--version"]);
     expect(verdicts(stdout)).toEqual({ "a.js:1": "skipped", "a.js:3": "survived", "a.js:4": "survived", "a.js:5": "skipped" });
   });
 
   test("tries only the changes it is given", async ({ expect }) => {
     const check = `import fs from "node:fs";\nif (!/retries: [1-9]/.test(fs.readFileSync("ci.yml", "utf8"))) process.exit(1);\n`;
     using repo = new Repo({ "check.mjs": check, "ci.yml": "# 3 tries\nretries: 3\ncache: true\n" });
-    const run = (...args: string[]) => repo.run(["lines", "ci.yml:1-3", ...args, "--", "node", "check.mjs"]);
+    const run = (...args: string[]) => repo.run(["ci.yml:1-3", ...args, "--", "node", "check.mjs"]);
 
     const { stdout, stderr, status } = await run("--sub", "\\d", "--to", "0", "--sub", "\\d", "--to", "1", "--sub-literal", ": true", "--sub", "nope");
     expect(withoutIds(stdout)).toBe(
@@ -538,14 +538,14 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
 `;
     using repo = new Repo({ "check.mjs": check, "a.go": "sum := 1\nlog()\nreturn sum\n" });
     const command = ["--", "node", "check.mjs"];
-    const json = await repo.run(["lines", "--json", "a.go:1-3", ...command]);
+    const json = await repo.run(["--json", "a.go:1-3", ...command]);
     expect(verdicts(json.stdout)).toEqual({ "a.go:1": "skipped", "a.go:2": "survived", "a.go:3": "killed" });
 
-    const part = await repo.run(["lines", "a.go:1-3", "--sub", "sum := ", "--sub", "log", ...command]);
+    const part = await repo.run(["a.go:1-3", "--sub", "sum := ", "--sub", "log", ...command]);
     expect(part.stderr).toContain("not counted, the code does not build: a.go:1 without `sum := ` (./a.go:3:9: undefined: sum)");
     expect(part.stdout).toContain("1 change(s) tried: 0 noticed, 1 not noticed");
 
-    const nothing = await repo.run(["lines", "a.go:1", ...command]);
+    const nothing = await repo.run(["a.go:1", ...command]);
     expect(nothing.stderr).toContain("not counted, the code does not build: a.go:1 (");
     expect(nothing.stderr).toContain("no line to try in a.go:1");
     expect(nothing.status).toBe(2);
@@ -556,7 +556,7 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     const built = path.join(repo.dir, "../built");
     const command = ["--", "sh", "-c", `[ -e '${built}' ] || { sleep 2; touch '${built}'; }`];
     // Going by the first run, which takes 2 seconds, three more would be over the budget, and about 7s.
-    const { status, stderr } = await repo.run(["lines", "a.txt:1-3", "--budget", "7.5", ...command]);
+    const { status, stderr } = await repo.run(["a.txt:1-3", "--budget", "7.5", ...command]);
     expect(stderr).toMatch(/trying 3 line\(s\), about [1-6]s/);
     expect(status).toBe(1);
   });
@@ -564,20 +564,20 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
   test("stops before a run over the budget, and takes the batches it names", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "1\n2\n\n3\n4\n5\n6\n7\n8\n" });
     const slow = ["--", "node", "-e", "setTimeout(() => {}, 1000)"];
-    const over = await repo.run(["lines", "a.txt:1-9", "--budget", "5", ...slow]);
+    const over = await repo.run(["a.txt:1-9", "--budget", "5", ...slow]);
     expect(over.stderr).toMatch(/about \d+s in all, over the budget of 5s; run these one after another: --batch 1\/(\d), .*--batch \1\/\1\n/);
     expect(over.stdout).toBe("");
     expect(over.status).toBe(2);
 
-    const hopeless = await repo.run(["lines", "a.txt:1-9", "--budget", "1", ...slow]);
+    const hopeless = await repo.run(["a.txt:1-9", "--budget", "1", ...slow]);
     expect(hopeless.stderr).toContain("over the budget of 1s; name a command that runs only the tests for these lines");
 
     const quick = ["--", "node", "--version"];
-    const batch = async (spec: string) => Object.keys(verdicts((await repo.run(["lines", "--json", "a.txt:1-9", "--batch", spec, ...quick])).stdout));
+    const batch = async (spec: string) => Object.keys(verdicts((await repo.run(["--json", "a.txt:1-9", "--batch", spec, ...quick])).stdout));
     expect([...(await batch("1/2")), ...(await batch("2/2"))]).toEqual([1, 2, 4, 5, 6, 7, 8, 9].map((line) => `a.txt:${line}`));
     expect(await batch("2/4")).toEqual(["a.txt:4", "a.txt:5"]);
 
-    const none = await repo.run(["lines", "a.txt:1", "--batch", "2/2", ...quick]);
+    const none = await repo.run(["a.txt:1", "--batch", "2/2", ...quick]);
     expect(none.stderr).toContain("batch 2/2 holds no line of a.txt:1");
     expect(none.status).toBe(2);
   });
@@ -586,7 +586,7 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     using repo = new Repo({ "a.txt": "1\n2\n3\n" });
     const built = path.join(repo.dir, "../built");
     const command = ["--", "sh", "-c", `[ -e '${built}' ] || { sleep 2; touch '${built}'; }`];
-    const { status, stderr } = await repo.run(["lines", "a.txt:1-3", "--budget", "1.5", ...command]);
+    const { status, stderr } = await repo.run(["a.txt:1-3", "--budget", "1.5", ...command]);
     expect(stderr).toMatch(/3 line\(s\), about ([3-9]|\d\d+)s in all, over the budget of 1\.5s; name a command that runs only the tests for these lines, or raise it\n/);
     expect(status).toBe(2);
   });
@@ -608,10 +608,10 @@ export const other = () => {
     const more = `test("adds more", () => {\n  expect(add(0, 0)).toBe(0);\n});\n`;
     repo.commit({ "src/add.ts": before.replace("a + b", "b + a"), "src/add.test.ts": base["src/add.test.ts"] + more });
 
-    const plain = await repo.run(["lines", "--json", "HEAD"]);
+    const plain = await repo.run(["--json", "HEAD"]);
     expect(verdicts(plain.stdout)).toEqual({ "src/add.ts:6": "killed" });
 
-    const json = await repo.run(["lines", "--json", "--around", "HEAD"]);
+    const json = await repo.run(["--json", "--around", "HEAD"]);
     expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:1": "skipped", "src/add.ts:2": "survived", "src/add.ts:6": "killed" });
     expect(Object.keys(verdicts(json.stdout))).not.toContain("src/add.ts:10");
     expect(changes(json.stdout)).toEqual({
@@ -623,7 +623,7 @@ export const other = () => {
       "6: + -> -": "killed",
     });
 
-    const text = await repo.run(["lines", "--around", "HEAD"]);
+    const text = await repo.run(["--around", "HEAD"]);
     expect(withoutIds(text.stdout)).toBe(
       [
         " ✗ 3 line(s) that the change leaves as they are, which --json has in full: src/add.ts:2,4-5",
@@ -640,7 +640,7 @@ export const other = () => {
     const clockTest = `import { expect, test } from "vitest";\nimport { now } from "./clock.ts";\ntest("ticks", () => {\n  expect(now()).toBe(2);\n});\n`;
     using repo = new Repo({ ...base, "src/mocks/clock.ts": clock(1) });
     repo.commit({ "src/mocks/clock.ts": clock(2), "src/mocks/clock.test.ts": clockTest, "test-helpers/limit.ts": "export const limit = 1;\n" });
-    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    const { stdout, stderr } = await repo.run(["--json", "--whole-lines", "HEAD"]);
     expect(verdicts(stdout)).toEqual({ "src/mocks/clock.ts:1": "killed" });
     expect(stderr).toContain("taken for test helpers: test-helpers/limit.ts; --source <pathspec> tries them");
   });
@@ -648,25 +648,25 @@ export const other = () => {
   test("names a given change that the file does not parse with", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
-    const { stdout, stderr, status } = await repo.run(["lines", "--json", "HEAD", "--sub", " \\+ b", "--sub", "\\+"]);
+    const { stdout, stderr, status } = await repo.run(["--json", "HEAD", "--sub", " \\+ b", "--sub", "\\+"]);
     expect(changes(stdout)).toEqual({ "5:  + b -> ": "killed", "5: + -> ": "skipped" });
     expect(stderr).toContain("not tried, the file does not parse with it: src/add.ts:5 without `+`");
     expect(status).toBe(0);
 
-    const broken = await repo.run(["lines", "HEAD", "--sub", "\\+"]);
+    const broken = await repo.run(["HEAD", "--sub", "\\+"]);
     expect(broken.stderr).toContain("nothing to change in HEAD");
     expect(broken.status).toBe(2);
   });
 
   test("says that it only removes lines of a file that does not parse", async ({ expect }) => {
     using repo = new Repo({ "a.js": "export const a = (n) => (n > 1 ? 1 : 2;\n", "b.js": "export const b = (n) => n > 1;\n", "c.py": "c = 1 > 2\n" });
-    const { stdout, stderr } = await repo.run(["lines", "--list", "--json", "a.js:1", "b.js:1", "c.py:1"]);
+    const { stdout, stderr } = await repo.run(["--list", "--json", "a.js:1", "b.js:1", "c.py:1"]);
     expect(stderr).toContain("toxify: changes inside a line are not tried, the file does not parse: a.js\n");
     const listed = (JSON.parse(stdout) as { lines: { file: string; change?: object }[] }).lines;
     expect([...new Set(listed.filter(({ change }) => change).map(({ file }) => file))]).toEqual(["b.js"]);
 
     for (const args of [["b.js:1", "c.py:1"], ["--whole-lines", "a.js:1"], ["a.js:1", "--sub", "1"]]) {
-      const other = await repo.run(["lines", "--list", ...args]);
+      const other = await repo.run(["--list", ...args]);
       expect(other.stderr, args.join(" ")).not.toContain("does not parse");
       expect(other.status).toBe(0);
     }
@@ -676,7 +676,7 @@ export const other = () => {
     using repo = new Repo(base);
     repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
     using other = new Repo({});
-    const { status, stderr } = await repo.run(["lines", "HEAD"], ".", { GIT_DIR: `${other.dir}/.git`, GIT_WORK_TREE: other.dir });
+    const { status, stderr } = await repo.run(["HEAD"], ".", { GIT_DIR: `${other.dir}/.git`, GIT_WORK_TREE: other.dir });
     expect(stderr).toContain("trying 2 line(s)");
     expect(status).toBe(1);
   });
@@ -687,7 +687,7 @@ export const other = () => {
       using repo = new Repo(base);
       repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
       // Node gives a process no such value, so a shell does.
-      const legacy = `LEGACY="$(printf 'caf\\351')" PATH="$(printf '/caf\\351'):$PATH" "$0" lines --json --whole-lines "$@" || true`;
+      const legacy = `LEGACY="$(printf 'caf\\351')" PATH="$(printf '/caf\\351'):$PATH" "$0" --json --whole-lines "$@" || true`;
       const options = { cwd: repo.dir, env: { ...process.env, TMPDIR: repo.tmp, TOXIFY_CACHE: repo.cache } };
       const { stdout, stderr } = await promisify(execFile)("sh", ["-c", legacy, cli, ...args], options);
       expect(stdout, stderr).not.toBe("");
@@ -708,7 +708,7 @@ export const other = () => {
     const throws = `test("limits", () => {\n  expect(() => add(1e16, 0)).toThrow("too large");\n});\n`;
     repo.commit({ "src/add.ts": strict, "src/add.test.ts": base["src/add.test.ts"] + throws });
 
-    const json = await repo.run(["lines", "--json", "HEAD"]);
+    const json = await repo.run(["--json", "HEAD"]);
     expect(verdicts(json.stdout)).toMatchObject({ "src/add.ts:2": "skipped", "src/add.ts:5": "survived", "src/add.ts:6": "killed" });
     expect(changes(json.stdout)).toEqual({
       "1: true -> false": "killed",
@@ -725,7 +725,7 @@ export const other = () => {
       "6: 1e15 -> 1000000000000001": "survived",
     });
 
-    const text = await repo.run(["lines", "HEAD"]);
+    const text = await repo.run(["HEAD"]);
     expect(withoutIds(text.stdout)).toBe(
       [
         " ✗ src/add.ts:2 if (strict && a > 1e15) {",
@@ -743,7 +743,7 @@ export const other = () => {
     );
     expect(text.status).toBe(1);
 
-    const whole = await repo.run(["lines", "--json", "--whole-lines", "HEAD"]);
+    const whole = await repo.run(["--json", "--whole-lines", "HEAD"]);
     expect(changes(whole.stdout)).toEqual({});
     expect(verdicts(whole.stdout)).toEqual(verdicts(json.stdout));
   });
@@ -757,7 +757,7 @@ export const other = () => {
 `;
     repo.commit({ "src/add.ts": size, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
 
-    const { stdout, status } = await repo.run(["lines", "--json", "HEAD"]);
+    const { stdout, status } = await repo.run(["--json", "HEAD"]);
     expect(Object.values(verdicts(stdout))).not.toContain("survived");
     expect(changes(stdout)).toEqual({
       "3: unit !== undefined -> true": "killed",
@@ -786,7 +786,7 @@ export const wrong: string = 1;
 `;
     repo.commit({ "src/add.ts": add, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
 
-    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["--json", "HEAD"]);
     expect(changes(stdout)).toMatchObject({
       "4: has -> true": "types",
       "4: has -> false": "survived",
@@ -807,7 +807,7 @@ export const wrong: string = 1;
 `;
     repo.commit({ "src/add.ts": add, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
 
-    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    const { stdout } = await repo.run(["--json", "HEAD"]);
     expect(changes(stdout)).toMatchObject({ "2: [a, b].filter(\n    (n) => n !== 0,\n  ) -> [a, b]": "survived" });
   });
 
@@ -817,7 +817,7 @@ export const wrong: string = 1;
     ["a timeout that is no number", ["--timeout", "soon"], "--timeout takes seconds"],
     ["a budget that is no number", ["--budget", "0"], "--budget takes seconds, got 0"],
     ["a batch that is none", ["--batch", "3/2"], "--batch takes <k>/<n>, got 3/2"],
-    ["an unknown option, with its own help", ["--nope"], "usage: toxify lines"],
+    ["an unknown option, with its own help", ["--nope"], "usage: toxify [options]"],
     ["whole lines beside a change", ["--whole-lines", "--sub", "a"], "--whole-lines goes without --sub"],
     ["a --to alone", ["--to", "a"], "--to goes right after"],
     ["a commit beside lines", ["HEAD", "src/add.ts:1", "--", "true"], "expected one commit or range, or lines of files"],
@@ -840,7 +840,7 @@ export const wrong: string = 1;
     ["a file outside the repository", ["../no.ts:1", "--", "true"], "cannot try ../no.ts"],
   ])("rejects %s", async (_, args, message) => {
     using repo = new Repo(base);
-    const { status, stderr } = await repo.run(["lines", ...args]);
+    const { status, stderr } = await repo.run([...args]);
     expect(stderr).toContain(message);
     expect(status).toBe(2);
   });

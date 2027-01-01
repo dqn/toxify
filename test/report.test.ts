@@ -43,9 +43,9 @@ describe.concurrent("toxify report", () => {
     const vacuous = (name: string) => VACUOUS.replace("adds zero", name);
     repo.git("checkout", "-q", "-b", "fix");
     repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS + vacuous("adds nothing") + vacuous("keeps zero") });
-    expect((await repo.run(["--log", log])).status).toBe(1);
+    expect((await repo.run(["tests", "--log", log])).status).toBe(1);
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + VACUOUS.replace("add(0, 0)", "add(-2, 1)") + vacuous("keeps zero") });
-    expect((await repo.run(["--log", log])).status).toBe(1);
+    expect((await repo.run(["tests", "--log", log])).status).toBe(1);
 
     const { status, stdout, stderr } = await repo.run(["report", log]);
     expect(stdout.replace(/\d+\.\ds/g, "<time>")).toBe(`4 added test(s) judged
@@ -127,7 +127,7 @@ Still pass without the change: 1
   test("takes a file for no log when none of its lines is a record, and an empty one for a log without runs", async ({ expect }) => {
     using repo = new Repo(base);
     repo.commit({ "src/add.test.ts": IMPORTS + OLD_TEST + VACUOUS });
-    const result = await repo.run(["--json", "HEAD"]);
+    const result = await repo.run(["tests", "--json", "HEAD"]);
     expect(JSON.parse(result.stdout)).toMatchObject({ tests: [] });
     repo.write({ "result.json": result.stdout, "empty.jsonl": "", "blank.jsonl": "\n\n" });
 
@@ -148,15 +148,15 @@ test("each command prints its help for --help and -h", async ({ expect }) => {
     expect([args, status, stderr]).toEqual([args, 0, ""]);
     return stdout;
   };
-  const added = await help("--help");
-  expect(added).toMatch(/^usage: toxify \[options\] .*\n {7}toxify lines \[options\] .*\n {7}toxify report <log> /);
+  const added = await help("tests", "--help");
+  expect(added).toMatch(/^usage: toxify tests \[options\] .*\n {7}toxify report <log> /);
   expect(added).toContain("\nexit status:\n");
-  expect(await help("-h")).toBe(added);
+  expect(await help("tests", "-h")).toBe(added);
 
-  const lines = await help("lines", "--help");
-  expect(lines).toMatch(/^usage: toxify lines \[options\] /);
+  const lines = await help("--help");
+  expect(lines).toMatch(/^usage: toxify \[options\] .*\n {7}toxify \[options\] <file>.*\n {7}toxify tests \[options\] .*\n {7}toxify report <log> /);
   expect(lines).toContain("\nexit status:\n");
-  expect(await help("lines", "-h")).toBe(lines);
+  expect(await help("-h")).toBe(lines);
 
   expect(await help("report", "--help")).toBe(added);
   expect(await help("report", "-h")).toBe(added);
