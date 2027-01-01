@@ -627,6 +627,22 @@ export const wrong: string = 1;
     });
   });
 
+  test("lists a change that joins lines above a type error that the file has anyway", async ({ expect }) => {
+    using repo = new Repo({ ...base, "tsconfig.json": TSCONFIG });
+    const add = `export const add = (a: number, b: number) => {
+  const parts = [a, b].filter(
+    (n) => n !== 0,
+  );
+  return parts.reduce((x, y) => x + y, 0);
+};
+export const wrong: string = 1;
+`;
+    repo.commit({ "src/add.ts": add, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+
+    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    expect(changes(stdout)).toMatchObject({ "2: [a, b].filter(\n    (n) => n !== 0,\n  ) -> [a, b]": "survived" });
+  });
+
   test.each([
     ["two changes", ["HEAD", "HEAD~1"], "expected one commit or range"],
     ["no command after --", ["HEAD", "--"], "expected a command"],

@@ -64,15 +64,35 @@ function shapeOf(program, name) {
   return shape;
 }
 
-/** What tells the errors in files from each other, as the output of tsc does. */
+/** What tells the errors in files from each other, as the output of tsc does: the file and the line of each, and the rest. */
+function partsOf(ts, diagnostics) {
+  return diagnostics.flatMap(({ file, start, messageText, code }) => {
+    if (!file) return [];
+    const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
+    return [[file.fileName, file.getLineAndCharacterOfPosition(start ?? 0).line, code, message]];
+  });
+}
+
 function keysOf(ts, diagnostics) {
-  return new Set(
-    diagnostics.flatMap(({ file, start, messageText, code }) => {
-      if (!file) return [];
-      const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
-      return [JSON.stringify([file.fileName, file.getLineAndCharacterOfPosition(start ?? 0).line, code, message])];
-    }),
-  );
+  return new Set(partsOf(ts, diagnostics).map((parts) => JSON.stringify(parts)));
+}
+
+/** Tells which lines of a file a line of its changed text can be, since a change that joins or drops lines moves the
+ *  errors below it: the same line above where the two differ, as far up or down as the rest moved below that, and each of
+ *  the lines between. */
+function movedLines(old, changed) {
+  const linesOf = (source) => source.getLineStarts().map((start, index, starts) => source.text.slice(start, starts[index + 1]));
+  const [from, to] = [linesOf(old), linesOf(changed)];
+  const most = Math.min(from.length, to.length);
+  let above = 0;
+  while (above < most && from[above] === to[above]) above += 1;
+  let below = 0;
+  while (below < most - above && from.at(-1 - below) === to.at(-1 - below)) below += 1;
+  return (line) => {
+    if (line < above) return [line];
+    if (line >= to.length - below) return [line + from.length - to.length];
+    return Array.from({ length: from.length - below - above }, (_, index) => above + index);
+  };
 }
 
 function open({ base, config: { file: config, contents } }) {
@@ -119,9 +139,14 @@ function open({ base, config: { file: config, contents } }) {
   /** Whether tsc prints an error for the change that it does not print without it. */
   const worsens = (before, files, file) => {
     const after = create(files, before.program);
-    const isNew = (diagnostics, known) => [...keysOf(ts, diagnostics)].some((key) => !known.has(key));
     const source = after.getSourceFile(file);
     if (!source) return false;
+    const linesBefore = movedLines(before.program.getSourceFile(file), source);
+    const isNew = (diagnostics, known) =>
+      partsOf(ts, diagnostics).some(([name, line, ...rest]) => {
+        const lines = name === source.fileName ? linesBefore(line) : [line];
+        return !lines.some((was) => known.has(JSON.stringify([name, was, ...rest])));
+      });
     // It leaves out what a later step finds when an earlier one finds something.
     const syntactic = after.getSyntacticDiagnostics(source);
     const already = before.errors("getSyntacticDiagnostics");

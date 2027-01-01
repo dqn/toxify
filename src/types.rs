@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -81,7 +82,12 @@ impl Types {
             return Ok(false);
         }
         let known = self.as_it_is(&mut state, file)?;
-        Ok(errors.iter().any(|error| !known.contains(error)))
+        let before = lines_before(&self.texts[file], text);
+        let is_known = |error: &TypeError| {
+            let mut lines = if error.file == file { before(error.line) } else { error.line..=error.line };
+            lines.any(|line| known.contains(&TypeError { line, ..error.clone() }))
+        };
+        Ok(errors.iter().any(|error| !is_known(error)))
     }
 
     /// The same for several texts of the file at once, or None for each that has to be checked by itself.
@@ -185,6 +191,25 @@ impl Types {
     }
 }
 
+/// Tells which lines of a text a line of a changed one can be, since a change that joins or drops lines
+/// moves the errors below it: the same line above where the two differ, as far up or down as the rest moved
+/// below that, and each of the lines between.
+fn lines_before(old: &str, new: &str) -> impl Fn(usize) -> RangeInclusive<usize> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+    let above = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let below = old[above..].iter().rev().zip(new[above..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (old.len(), new.len());
+    move |line| {
+        if line <= above {
+            line..=line
+        } else if line > new - below {
+            line + old - new..=line + old - new
+        } else {
+            above + 1..=old - below
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -216,7 +241,7 @@ export const free = 1;
     const CONFIG: &str = r#"{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}"#;
 
     /// Each with whether it makes the types wrong.
-    const CHANGES: [(&str, &str, bool); 13] = [
+    const CHANGES: [(&str, &str, bool); 16] = [
         ("export const free = 1;", "export const free = 2;", false),
         ("export const free = 1;", "export const free = \"1\";", true),
         ("  private readonly mark = 1;\n", "\n", true),
@@ -231,6 +256,11 @@ export const free = 1;
         ("side: number", "length: number", true),
         ("export const free = 1;", "export const free = (1;", true),
         ("export const free = 1;", "export const free = 3;", false),
+        // What is wrong from the start moves up by a line, down by one, and up by two below one more error
+        // that says the same.
+        ("export class Box {\n  private", "export class Box {  private", false),
+        ("export class Box {\n", "export class Box {\n\n", false),
+        ("declare global {\n  var karaburi: number;\n}", "export const more: string = 2;", true),
     ];
 
     /// `own` is the directory that has the TypeScript, and `tsc` the script that stands for its tsc. Returns
@@ -278,8 +308,9 @@ export const free = 1;
             assert!(found.is_none_or(|found| found == *is_worse), "{from} {to}");
         }
         if typescript == "typescript" {
-            // Whether other files get worse is left to a check of its own, where what they see changes.
-            assert_eq!(at_once.iter().filter(|found| found.is_none()).count(), 4, "{at_once:?}");
+            // Whether other files get worse is left to a check of its own, where what they see changes, and so
+            // is a change that moves what is wrong from the start.
+            assert_eq!(at_once.iter().filter(|found| found.is_none()).count(), 6, "{at_once:?}");
         }
         assert_eq!(found.unwrap(), CHANGES.map(|(_, _, is_worse)| is_worse));
         fs::read_to_string(log).unwrap_or_default()
