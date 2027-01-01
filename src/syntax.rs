@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{JSXExpression, JSXExpressionContainer, Program};
+use oxc_ast::ast::{JSXExpression, JSXExpressionContainer, Program, Statement, TSModuleReference};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
 use oxc_span::{SourceType, Span};
@@ -119,6 +119,21 @@ pub fn parses(file: &str, text: &str) -> Option<bool> {
     is_parsed(file).then(|| parse(&Allocator::default(), file, text).is_some())
 }
 
+/// Whether what a declaration file declares counts in files that do not import it: the file is a script,
+/// with no `import` or `export` of its own, or it has a `declare global` or a `declare module` with a
+/// name in quotes. Not so for one that does not parse.
+pub fn declares_for_all(file: &str, text: &str) -> bool {
+    let allocator = Allocator::default();
+    let Some(program) = parse(&allocator, file, text) else { return false };
+    let is_of_module = |statement: &Statement| match statement {
+        Statement::TSImportEqualsDeclaration(import) => matches!(import.module_reference, TSModuleReference::ExternalModuleReference(_)),
+        _ => statement.is_module_declaration(),
+    };
+    let is_for_all =
+        |statement: &Statement| matches!(statement, Statement::TSGlobalDeclaration(_) | Statement::TSExternalModuleDeclaration(_));
+    !program.body.iter().any(is_of_module) || program.body.iter().any(is_for_all)
+}
+
 /// How much text is worth another thread to parse it.
 const WORTH_A_THREAD: usize = 200_000;
 
@@ -185,6 +200,26 @@ mod tests {
             ("a.yml", "a: [", None),
         ] {
             assert_eq!(parses(file, text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn tells_the_declaration_files_that_count_without_an_import() {
+        for (text, expected) in [
+            ("declare const __PORT__: string | undefined;\n", true),
+            ("/// <reference types=\"vite/client\" />\n", true),
+            ("declare module \"*.svg\" {\n  const url: string;\n  export default url;\n}\n", true),
+            ("import a = A.b;\ndeclare namespace A {\n  const b: number;\n}\n", true),
+            ("export {};\ndeclare global {\n  var flags: string[];\n}\n", true),
+            ("import type { A } from \"./a\";\ndeclare module \"vue\" {\n  interface Slots {\n    a: A;\n  }\n}\n", true),
+            ("export declare const a: number;\n", false),
+            ("import type { A } from \"./a\";\nexport type B = A;\n", false),
+            ("declare const a: number;\nexport = a;\n", false),
+            ("import a = require(\"a\");\ndeclare const b: typeof a;\n", false),
+            ("export declare namespace A {\n  const global: number;\n}\n", false),
+            ("declare const a: {\n", false),
+        ] {
+            assert_eq!(declares_for_all("a.d.ts", text), expected, "{text}");
         }
     }
 

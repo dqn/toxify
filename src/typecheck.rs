@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::child::{Answer, Limits, Runner, Started};
 use crate::errors::{Result, log};
 use crate::paths::{find_up, name_in, node, text};
+use crate::syntax::declares_for_all;
 use crate::text::{group_by, pattern};
 
 const PROGRAM: &str = include_str!("type_process.mjs");
@@ -27,6 +28,7 @@ pattern! {
     OUTSIDE = r"(?m)^error TS6059: ";
     REFUSED = r"(?m)^error TS6504: ";
     TYPED = r"\.[cm]?tsx?$";
+    DECLARATIONS = r"\.d\.[cm]?ts$";
 }
 
 /// Whether tsc takes a file with this name whatever the options are, which it does not for JavaScript.
@@ -47,12 +49,16 @@ pub fn is_config(name: &str) -> bool {
 pub struct Compiler {
     pub base: PathBuf,
     pub tsc: PathBuf,
+    /// The declaration files of the config that count in a file without an import.
+    pub ambient: Vec<String>,
 }
 
 /// What a config takes, by names in a copy: its files, and the configs it refers to.
 struct Taken {
     files: HashSet<String>,
     references: Vec<String>,
+    /// Those of the files that declare something for all of them.
+    ambient: Vec<String>,
 }
 
 /// The same as `tsc --showConfig` prints it, with paths that start at the config.
@@ -81,22 +87,26 @@ impl Configs {
     /// place of tsc.
     pub fn compiler_of(&mut self, runner: &Runner, process: Option<&Started>, root: &Path, name: &str) -> Result<Option<Compiler>> {
         let Some(nearest) = nearest_config(&root.join(name)) else { return Ok(None) };
-        let mut open = vec![name_in(root, &text(&nearest))];
+        let nearest = name_in(root, &text(&nearest));
+        let mut open = vec![nearest.clone()];
         let mut seen = HashSet::new();
-        let mut base = nearest;
+        let mut found = None;
         while let Some(config) = open.pop() {
             if !seen.insert(config.clone()) {
                 continue;
             }
             let taken = self.taken(runner, process, root, &config)?;
             if taken.files.contains(name) {
-                base = root.join(&config);
+                found = Some(config);
                 break;
             }
             open.extend(taken.references.iter().rev().cloned());
         }
-        let tsc = base.parent().and_then(|directory| find_up(directory, "node_modules/.bin/tsc"));
-        Ok(tsc.map(|tsc| Compiler { base, tsc }))
+        let config = found.unwrap_or(nearest);
+        let base = root.join(&config);
+        let Some(tsc) = base.parent().and_then(|directory| find_up(directory, "node_modules/.bin/tsc")) else { return Ok(None) };
+        let ambient = self.taken(runner, process, root, &config)?.ambient.iter().map(|name| text(&root.join(name))).collect();
+        Ok(Some(Compiler { base, tsc, ambient }))
     }
 
     fn taken(&mut self, runner: &Runner, process: Option<&Started>, root: &Path, config: &str) -> Result<&Taken> {
@@ -114,9 +124,11 @@ impl Configs {
                 let is_file = path.ends_with(".json");
                 if is_file { name(Path::new(path)) } else { name(&Path::new(path).join("tsconfig.json")) }
             };
-            let files = shown.files.iter().map(|file| name(Path::new(file))).collect();
+            let files: Vec<String> = shown.files.iter().map(|file| name(Path::new(file))).collect();
             let references = shown.references.iter().map(referred).collect();
-            self.0.insert(config.to_owned(), Taken { files, references });
+            let declares = |name: &&String| fs::read_to_string(root.join(name)).is_ok_and(|text| declares_for_all(name, &text));
+            let ambient = files.iter().filter(|name| DECLARATIONS.is_match(name)).filter(declares).cloned().collect();
+            self.0.insert(config.to_owned(), Taken { files: files.into_iter().collect(), references, ambient });
         }
         Ok(&self.0[config])
     }
@@ -142,12 +154,16 @@ pub fn stays_near(file: &Path) -> bool {
     nearest_config(file).is_some_and(|config| stays(&config))
 }
 
-/// A config that checks only some files with the options of another, and where it belongs: beside the
-/// config it extends, so `types` and `rootDir` resolve as they do for the project.
-pub fn config_for(base: &Path, files: &[String]) -> (PathBuf, Value) {
+/// A config that checks only some files with the options of the config they go by, and where it
+/// belongs: beside that one, which it extends, so `types` and `rootDir` resolve as they do for the
+/// project. Of the other files of the project, it takes the declaration files that count without an
+/// import, since tsc knows what they declare when it checks the project.
+pub fn config_for(compiler: &Compiler, files: &[String]) -> (PathBuf, Value) {
     let options = json!({ "noEmit": true, "emitDeclarationOnly": false, "composite": false, "incremental": false });
-    let contents = json!({ "extends": text(base), "compilerOptions": options, "include": [], "files": files });
-    (base.with_file_name(CONFIG), contents)
+    let ambient = compiler.ambient.iter().filter(|name| !files.contains(name));
+    let files: Vec<&String> = files.iter().chain(ambient).collect();
+    let contents = json!({ "extends": text(&compiler.base), "compilerOptions": options, "include": [], "files": files });
+    (compiler.base.with_file_name(CONFIG), contents)
 }
 
 /// The major version of the TypeScript of a tsconfig.json.
@@ -247,15 +263,15 @@ impl<'a> Checker<'a> {
         let changed: Vec<String> = changed.iter().map(absolute).collect();
         let mut errors = Vec::new();
         for (compiler, names) in group_by(files.iter().zip(compilers), |(_, compiler)| (*compiler).clone()) {
-            let Some(Compiler { base, .. }) = compiler else { continue };
+            let Some(compiler) = compiler else { continue };
             let names: Vec<String> = names.iter().map(|(name, _)| absolute(name)).collect();
             let process = match &mut self.process {
                 Some(process) => process,
                 none => none.insert(start_types(self.runner, self.root)?),
             };
-            let (config, contents) = config_for(&base, &names);
+            let (config, contents) = config_for(&compiler, &names);
             let config = json!({ "file": config, "contents": contents });
-            let request = json!({ "base": base, "config": config, "texts": {}, "changed": changed, "errors": names });
+            let request = json!({ "base": compiler.base, "config": config, "changed": changed, "errors": names });
             let Answer::Reply(found) = process.ask::<Vec<TypeError>>(&request, Limits::default())? else { return Ok(None) };
             errors.extend(found.into_iter().map(|error| TypeError { file: name_in(self.root, &error.file), ..error }));
         }
@@ -269,19 +285,20 @@ pub fn type_errors(runner: &Runner, root: &Path, files: &[String], configs: &mut
     let compilers = files.iter().map(|name| configs.compiler_of(runner, None, root, name)).collect::<Result<Vec<_>>>()?;
     let mut errors = Vec::new();
     for (compiler, names) in group_by(files.iter().zip(compilers), |(_, compiler)| compiler.clone()) {
-        let Some(Compiler { base, tsc }) = compiler else { continue };
+        let Some(compiler) = compiler else { continue };
         let names: Vec<String> = names.iter().map(|(name, _)| text(&root.join(name))).collect();
-        let (config, mut contents) = config_for(&base, &names);
+        let (config, mut contents) = config_for(&compiler, &names);
         let run = |contents: &Value| {
             fs::write(&config, contents.to_string())?;
-            runner.run(tsc.as_os_str(), &arguments(&base, &config), root, &[], Limits::default())
+            runner.run(compiler.tsc.as_os_str(), &arguments(&compiler.base, &config), root, &[], Limits::default())
         };
         let mut ran = run(&contents)?;
         // tsc checks nothing when one of the files is JavaScript that the options do not allow, or is outside
         // the `rootDir` of the project, as a test can be.
         let (is_refused, is_outside) = (REFUSED.is_match(&ran.output), OUTSIDE.is_match(&ran.output));
         if is_refused {
-            contents["files"] = json!(names.iter().filter(|name| is_typed(name)).collect::<Vec<_>>());
+            let files = contents["files"].as_array().into_iter().flatten();
+            contents["files"] = files.filter(|name| name.as_str().is_some_and(is_typed)).cloned().collect();
         }
         if is_outside {
             contents["compilerOptions"]["rootDir"] = json!(root);
@@ -329,7 +346,10 @@ pub fn errors_of_each(
     let out = root.join(".git/karaburi-declarations");
     let _ = fs::remove_dir_all(&out);
     let files: Vec<PathBuf> = (0..all.len()).map(named).collect();
-    let (config, mut contents) = config_for(&compiler.base, &files.iter().map(|file| text(file)).collect::<Vec<_>>());
+    // They stand for the file, also where it is one that counts without an import.
+    let ambient = compiler.ambient.iter().filter(|name| Path::new(name) != root.join(file)).cloned().collect();
+    let compiler = &Compiler { ambient, ..compiler.clone() };
+    let (config, mut contents) = config_for(compiler, &files.iter().map(|file| text(file)).collect::<Vec<_>>());
     let options = contents["compilerOptions"].as_object_mut().expect("the options are an object");
     let more =
         json!({ "noEmit": false, "declaration": true, "emitDeclarationOnly": true, "declarationMap": false, "noEmitOnError": false });
@@ -417,7 +437,7 @@ export const last: string = wrong.inner.deep.length;
         symlink(&installed, root.join("node_modules/typescript")).unwrap();
         symlink(installed.join("bin/tsc"), root.join("node_modules/.bin/tsc")).unwrap();
         // Each is a change to the files before it, None for one that is gone.
-        let states: [&[(&str, Option<&str>)]; 9] = [
+        let states: [&[(&str, Option<&str>)]; 10] = [
             &[
                 ("package.json", Some("{\"type\":\"module\"}")),
                 ("tsconfig.json", Some(CONFIG)),
@@ -445,6 +465,13 @@ export const last: string = wrong.inner.deep.length;
                 Some("class Own { private one = 1; }\nexport const made = () => class extends Own { private two = 2; };\n"),
             )],
             &[("src/a.test.ts", Some("// @ts-expect-error\nexport const fine = 1;\n"))],
+            // A name that a declaration file of the config declares for every file, and one of a module, which
+            // is the only one that is wrong in the first file.
+            &[
+                ("src/env.d.ts", Some("declare const made: number;\n")),
+                ("src/other.d.ts", Some("export declare const other: number;\n")),
+                ("src/a.test.ts", Some("export const twice: number = made * 2;\nexport const more: number = other;\n")),
+            ],
         ];
         let runner = Runner::new().unwrap();
         let mut checker = Checker::new(&runner, &root);
@@ -462,6 +489,6 @@ export const last: string = wrong.inner.deep.length;
             counts.push(found.len());
         }
         assert!(checker.process.is_some());
-        assert_eq!(counts, [4, 3, 5, 5, 2, 5, 1, 3, 2]);
+        assert_eq!(counts, [4, 3, 5, 5, 2, 5, 1, 3, 2, 2]);
     }
 }

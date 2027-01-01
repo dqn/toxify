@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -134,6 +133,8 @@ impl Types {
             return unknown();
         }
         let copy = self.own_copy(&mut state)?;
+        // The same config in the copy that is checked.
+        let Some(compiler) = state.configs.compiler_of(&self.runner, None, &copy.dir, file)? else { return none() };
         errors_of_each(&self.runner, &copy.dir, &compiler, file, &self.texts[file], texts, &mut state.stops)
     }
 
@@ -185,8 +186,8 @@ impl Types {
     }
 
     /// The config of the file, when its TypeScript can stay.
-    fn staying(&self, state: &mut State, file: &str) -> Result<Option<PathBuf>> {
-        Ok(self.compiler_of(state, file)?.map(|compiler| compiler.base).filter(|base| stays(base)))
+    fn staying(&self, state: &mut State, file: &str) -> Result<Option<Compiler>> {
+        Ok(self.compiler_of(state, file)?.filter(|compiler| stays(&compiler.base)))
     }
 
     /// What the TypeScript that stays says of the file with this text, or false after it got ready for
@@ -196,14 +197,14 @@ impl Types {
             return Ok(None);
         }
         let files = self.with_importers(state, file);
-        let bases = files.iter().map(|name| self.staying(state, name)).collect::<Result<Option<Vec<PathBuf>>>>()?;
-        let Some(bases) = bases else { return Ok(None) };
+        let compilers = files.iter().map(|name| self.staying(state, name)).collect::<Result<Option<Vec<Compiler>>>>()?;
+        let Some(compilers) = compilers else { return Ok(None) };
         let process = self.process()?;
-        for (base, names) in group_by(files.iter().zip(bases), |(_, base)| base.clone()) {
+        for (compiler, names) in group_by(files.iter().zip(compilers), |(_, compiler)| compiler.clone()) {
             let names: Vec<String> = names.iter().map(|(name, _)| self.absolute(name)).collect();
-            let (config, contents) = config_for(&base, &names);
+            let (config, contents) = config_for(&compiler, &names);
             let config = json!({ "file": config, "contents": contents });
-            let request = json!({ "base": base, "config": config, "file": self.absolute(file), "text": text });
+            let request = json!({ "base": compiler.base, "config": config, "file": self.absolute(file), "text": text });
             match process.ask::<Found>(&request, Limits::default())? {
                 Answer::Reply(found) => {
                     found.stopping.iter().for_each(|message| state.stops.tell(message));

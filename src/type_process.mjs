@@ -190,15 +190,15 @@ function open({ base, config: { file: config, contents } }) {
     return after.getSemanticDiagnostics().length === 0;
   };
 
-  /** What tsc prints for some of the files, as they are now. */
-  const errorsIn = (names) => {
+  /** What tsc prints for some of the files that it checks, as they are now. */
+  const errorsIn = (files, names) => {
     // Without the last program, since files can have come and gone.
-    let program = create(names);
+    let program = create(files);
     // tsc checks nothing when one of the files is JavaScript that the options do not allow. So once more with the
     // files that the program took.
     if (program.getOptionsDiagnostics().some(({ code }) => code === 6504)) {
-      names = names.filter((name) => program.getSourceFile(name));
-      program = create(names);
+      [files, names] = [files, names].map((all) => all.filter((name) => program.getSourceFile(name)));
+      program = create(files);
     }
     const each = (kind) => names.flatMap((name) => program[kind](program.getSourceFile(name)));
     // It leaves out what a later step finds when an earlier one finds something.
@@ -226,7 +226,7 @@ function open({ base, config: { file: config, contents } }) {
     if (errors) {
       if (others.length > 0) host = createHost();
       for (const name of others) sources.delete(name);
-      return errorsIn(errors).filter((error) => error.file === config || errors.includes(error.file));
+      return errorsIn(files, errors).filter((error) => error.file === config || errors.includes(error.file));
     }
     const before = beforeFor(files);
     const stopping = before.stopping();

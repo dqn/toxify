@@ -142,6 +142,22 @@ describe.concurrent("the type check of added tests", () => {
     const { stdout } = await repo.run(["--json", "HEAD"]);
     expect(judged(stdout)).toEqual({ "gives a text": "proved" });
   });
+
+  test.for(["typescript", "typescript6"])("knows what a declaration file of the config declares for every file, with %s", async (installed, { expect }) => {
+    using repo = new Repo({
+      "tsconfig.json": "",
+      "src/globals.d.ts": "export {};\ndeclare global {\n  var __PORT__: string | undefined;\n}\n",
+      "src/port.ts": "export const port = (given: string): string => given;\n",
+    });
+    useTypeScript(repo, installed);
+    // Without the change, only the type of `__PORT__` is in the way.
+    repo.commit({
+      "src/port.ts": 'export const port = (given?: string): string => given ?? "80";\n',
+      "src/port.test.ts": `import { expect, test, vi } from "vitest";\nimport { port } from "./port.ts";\nvi.stubGlobal("__PORT__", undefined);\ntest("gives a port", () => {\n  expect(port(__PORT__) ?? "80").toBe("80");\n});\n`,
+    });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "gives a port": "type-only" });
+  });
 });
 
 describe.concurrent("the type check of changes", () => {
@@ -188,6 +204,19 @@ describe.concurrent("the type check of changes", () => {
     });
     const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
     expect(changes(stdout)).toMatchObject({ '1: items[0] ?? "" -> items[0]': "types", '2: items[items.length - 1] ?? "" -> items[items.length - 1]': "types" });
+  });
+
+  test.for(["typescript", "typescript6"])("knows what a declaration file of the config declares for every file, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "" });
+    useTypeScript(repo, installed);
+    repo.commit({
+      "src/env.d.ts": "declare const __PORT__: string | undefined;\n",
+      "src/port.ts": 'export const port = (): string => __PORT__ ?? "80";\nexport const host = (): string => __HOST__ ?? "localhost";\n',
+      "src/port.test.ts": `import { expect, test, vi } from "vitest";\nimport { host, port } from "./port.ts";\nvi.stubGlobal("__PORT__", "8080");\nvi.stubGlobal("__HOST__", "example.com");\ntest("gives the address", () => {\n  expect(port()).toBe("8080");\n  expect(host()).toBe("example.com");\n});\n`,
+    });
+    const { stdout } = await repo.run(["lines", "--json", "HEAD"]);
+    // No file declares `__HOST__`, so the second line is wrong with and without a change.
+    expect(changes(stdout)).toMatchObject({ '1: __PORT__ ?? "80" -> __PORT__': "types", '2: __HOST__ ?? "localhost" -> __HOST__': "survived" });
   });
 
   // With a tsc for each line, with one tsc for the two lines of a file, and with the TypeScript that stays.
