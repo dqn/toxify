@@ -497,7 +497,7 @@ impl Bench {
                 resolved.extend(same.into_iter().map(|module| (module, file.clone())));
             }
             // What Git ignores can use the code too, such as generated files.
-            uses.add(root, &distinct(resolved.values().flatten().filter(|file| is_parsed(file) && !uses.has(file))));
+            uses.add(root, &distinct(resolved.values().flatten().filter(|file| !uses.has(file))));
         }
         let resolved = resolved.iter().filter_map(|(module, file)| Some((module.clone(), file.clone()?))).collect();
         let mut found: BTreeMap<String, usize> = BTreeMap::new();

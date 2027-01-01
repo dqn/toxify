@@ -8,8 +8,13 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 use crate::paths::{normalize, text as path_text};
-use crate::syntax::parse;
+use crate::syntax::{is_parsed, parse};
 use crate::task::{cores, spread};
+use crate::text::{distinct, pattern};
+
+pattern! {
+    LOADED = r#"\b(?:from|import|require|src\s*=)\s*\(?\s*["'`]([^"'`\n]+)["'`]"#;
+}
 
 /// What a module takes from another one.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +49,9 @@ struct Module {
     loads: IndexSet<String>,
     /// The modules that a test file puts something else in place of: the names, or None for all of them.
     mocks: Vec<(String, Mocked)>,
+    /// Whether it is taken to use all that it loads, and to give that to every module that loads it: one in
+    /// another language, such as a `.vue` file, or one that does not parse.
+    uses_all: bool,
 }
 
 /// Tells which files use a piece of code, going by the names in the modules of a repository. It takes
@@ -70,14 +78,21 @@ impl Uses {
         self.modules.contains_key(file)
     }
 
-    /// Read more modules.
+    /// Read more modules, and the files in other languages that they load by a path, such as `.vue` files.
     pub fn add(&mut self, root: &Path, files: &[String]) {
         let read = |file: &String| {
             let text = std::fs::read_to_string(root.join(file)).ok();
             // One that cannot be read uses nothing.
-            (file.clone(), text.and_then(|text| module_of(file, &text)).unwrap_or_default())
+            (file.clone(), text.map(|text| module_of(file, &text).unwrap_or_else(|| unparsed(&text))).unwrap_or_default())
         };
-        self.modules.extend(spread(files, cores(), read));
+        let mut files = files.to_vec();
+        while !files.is_empty() {
+            let modules = spread(&files, cores(), read);
+            let loaded = modules.iter().flat_map(|(file, module)| module.loads.iter().filter_map(|load| path_of(file, load)));
+            let others: Vec<String> = loaded.filter(|path| !is_parsed(path) && !path.starts_with("..")).collect();
+            self.modules.extend(modules);
+            files = distinct(others.iter().filter(|path| !self.has(path) && root.join(path.as_str()).is_file()));
+        }
     }
 
     /// Whether a test file starts processes itself, for which its tests mostly wait.
@@ -176,7 +191,7 @@ impl Uses {
                         open.push_back(((*importer).to_owned(), Some(own.clone().unwrap_or_else(|| name.clone()))));
                     }
                 }
-                if !named.is_empty() || used.contains(&true) {
+                if !named.is_empty() || used.contains(&true) || module.uses_all {
                     found.entry((*importer).to_owned()).or_insert(away);
                     self.spread_in(importer, module, used, named, &mut open);
                 }
@@ -204,7 +219,7 @@ impl Uses {
                 break;
             }
         }
-        if module.parts.iter().zip(&used).any(|(part, used)| *used && part.declares.is_empty()) {
+        if module.uses_all || module.parts.iter().zip(&used).any(|(part, used)| *used && part.declares.is_empty()) {
             open.push_back((file.to_owned(), None));
         }
         let given = module.exports.iter().filter(|(_, local)| names.contains(*local));
@@ -213,11 +228,9 @@ impl Uses {
 
     /// The file that a module loads by a name.
     fn target<'s>(&'s self, file: &str, load: &str, resolved: &'s HashMap<(String, String), String>) -> Option<&'s str> {
-        if !load.starts_with('.') {
+        let Some(path) = path_of(file, load) else {
             return resolved.get(&(load.to_owned(), file.to_owned())).map(String::as_str);
-        }
-        let load = load.split(['?', '#']).next().unwrap_or(load);
-        let path = path_text(&normalize(&Path::new(file).parent()?.join(load)));
+        };
         let known = |name: &str| self.modules.get_key_value(name).map(|(name, _)| name.as_str());
         let bare = path.rsplit_once('.').filter(|(_, end)| matches!(*end, "js" | "mjs" | "cjs" | "jsx")).map(|(bare, _)| bare);
         let endings = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "jsx"];
@@ -228,8 +241,20 @@ impl Uses {
     }
 }
 
+/// The path in the root that a module names another file by, unless it names it another way.
+fn path_of(file: &str, load: &str) -> Option<String> {
+    let load = load.split(['?', '#']).next().filter(|load| load.starts_with('.'))?;
+    Some(path_text(&normalize(&Path::new(file).parent()?.join(load))))
+}
+
 fn text_of(literal: &StringLiteral) -> String {
     literal.value.display().to_string()
+}
+
+/// A module of which only what looks like the names of the modules it loads can be read.
+fn unparsed(text: &str) -> Module {
+    let loads = LOADED.captures_iter(text).map(|found| found[1].to_owned()).collect();
+    Module { loads, uses_all: true, ..Module::default() }
 }
 
 fn module_of(file: &str, text: &str) -> Option<Module> {
@@ -425,13 +450,13 @@ mod tests {
 
     use super::*;
 
-    /// The files that use the code marked with `|` in `a.ts`.
+    /// The files that use the code marked with `|` in `a.ts`. It is given the ones in JavaScript and TypeScript.
     fn using(files: &[(&str, &str)]) -> Vec<(String, usize)> {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
             fs::write(dir.path().join(name), text.replace('|', "")).unwrap();
         }
-        let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).filter(|name| is_parsed(name)).collect();
         let uses = Uses::read(dir.path(), &names);
         let resolve = |(name, by): (String, String)| Some(((name.clone(), by), format!("{}.ts", name.strip_prefix("#/")?)));
         let resolved = uses.to_resolve().into_iter().filter_map(resolve).collect();
@@ -485,6 +510,19 @@ mod tests {
             ("e.ts", "import { other } from \"./a.ts\";\ntest(() => other);\n"),
         ]);
         assert_eq!(found, away(&[("a.ts", 0), ("b.ts", 1), ("c.ts", 2), ("d.ts", 3)]));
+    }
+
+    #[test]
+    fn takes_a_module_in_another_language_to_use_all_that_it_loads() {
+        let found = using(&[
+            ("a.ts", A),
+            ("b.vue", "<script setup lang=\"ts\">\nimport { other } from './a';\n</script>\n<template>{{ other }}</template>\n"),
+            ("c.svelte", "<script>\n  import B from \"./b.vue\";\n</script>\n<B />\n"),
+            ("d.ts", "import C from \"./c.svelte\";\ntest(() => C);\n"),
+            ("e.ts", "import text from \"./f.txt\";\ntest(() => text);\n"),
+            ("f.txt", "see ./a.ts\n"),
+        ]);
+        assert_eq!(found, away(&[("a.ts", 0), ("b.vue", 1), ("c.svelte", 2), ("d.ts", 3)]));
     }
 
     #[test]

@@ -104,8 +104,9 @@ karaburi lines src/add.ts:2,10-20    # these lines, changed or not
 ```
 
 Without a command, it runs the tests the change adds or edits, and those that use the changed code
-themselves or through one other module, going by the names each module imports. When those are many, the
-others only try what the tests of the change do not notice. Tests that use the code through more modules
+themselves or through one other module, going by the names each module imports. A file in another
+language, such as a `.vue` file, counts as using all of what it imports. When those are many, the others
+only try what the tests of the change do not notice. Tests that use the code through more modules
 seldom notice what those of the change and the nearer ones do not, so they are left out, and the output
 says how many there are: `--far` tries what survives with them too. When the change edits no tests, or
 you name the lines, the nearer tests alone miss more, so every test that uses the code tries what

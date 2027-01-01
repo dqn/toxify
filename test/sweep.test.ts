@@ -53,6 +53,25 @@ describe.concurrent("karaburi lines where the tests try one change after another
     expect(stderr).not.toContain("not tried");
   });
 
+  test("finds the tests that use the code by other ways than a plain import", async ({ expect }) => {
+    const config = `const sfc = { name: "sfc", transform: (code: string, id: string) => (id.endsWith(".vue") ? code.replace(/<\\/?script>/g, "") : undefined) };
+export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", import.meta.url).pathname } } };\n`;
+    const clamp = (most: number) => `export function clamp(n: number) {\n  if (n > 5) return ${most};\n  return n;\n}\n`;
+    const user = (imports: string, clamped: string) => testOf(imports, `test("clamps", async () => expect(${clamped}).toBe(5));`);
+    const sources = (most: number) => ({ "src/shown.ts": clamp(most) });
+    using repo = new Repo({
+      "vitest.config.ts": config,
+      ...sources(4),
+      "src/Shown.vue": '<script>\nimport { clamp } from "./shown.ts";\nexport default { shown: (n) => clamp(n) };\n</script>\n',
+      "src/shown.test.ts": user('import Shown from "@/Shown.vue";', "Shown.shown(9)"),
+      "src/other.test.ts": testOf("", 'test("is", () => expect(1).toBe(1));'),
+    });
+    repo.commit({ ...sources(5), "src/other.test.ts": testOf("", 'test("is", () => expect(2).toBe(2));') });
+
+    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "--far", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ "src/shown.ts:2": "killed" });
+  });
+
   test("tries what runs before the tests with test files that it loads again", async ({ expect }) => {
     const source = `const sizes = new Map([["small", 1], ["large", 5]]);
 const cache = new Map<string, number>();
