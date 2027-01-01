@@ -32,11 +32,12 @@ fn explained(verdict: Verdict) -> (&'static str, &'static str) {
 }
 
 /// What to tell once for all tests that have it in common.
-fn in_common(test: &Judged) -> Option<(&str, usize, &str)> {
+fn in_common(test: &Judged) -> Option<(&str, usize, &str, Verdict, bool)> {
+    let among = |line, reason| (test.file.as_str(), line, reason, test.verdict, test.added);
     match test.verdict {
-        Verdict::Inconclusive => Some((&test.file, 0, &test.reason)),
+        Verdict::Inconclusive => Some(among(0, test.reason.as_str())),
         Verdict::Proved => None,
-        _ => (!test.added).then_some((&test.file, test.line, "")),
+        _ => (!test.added).then(|| among(test.line, "")),
     }
 }
 
@@ -98,4 +99,41 @@ fn sum(called: &str, tests: Vec<&Judged>) -> Option<String> {
         .collect();
     let (proved, unproved) = (count(Verdict::Proved), count(Verdict::Unproved));
     (!tests.is_empty()).then(|| format!("{} {called}: {proved} fail without the change, {unproved} pass{rest}", tests.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn judged(line: usize, name: &str, added: bool, verdict: Verdict, reason: &str) -> Judged {
+        Judged { file: "a.test.ts".into(), line, name: name.into(), added, verdict, reason: reason.into() }
+    }
+
+    #[test]
+    fn says_each_verdict_that_the_edited_tests_of_one_line_have() {
+        let rows = [
+            judged(3, "row 2", false, Verdict::Broken, "expected +0 to be 7"),
+            judged(3, "row 1", false, Verdict::Unproved, ""),
+            judged(3, "row 3", false, Verdict::Unproved, ""),
+        ];
+        let shown = [
+            " ! a.test.ts:3 row 2 (edited)",
+            "     fails with the change too: expected +0 to be 7",
+            " ✗ a.test.ts:3 2 test(s) (edited)",
+            "     passes without the change",
+            "",
+            "3 edited: 0 fail without the change, 2 pass, 1 broken",
+        ];
+        assert_eq!(describe(&rows), shown.join("\n"));
+    }
+
+    #[test]
+    fn does_not_call_an_added_test_edited_that_is_not_judged_for_the_same_reason() {
+        let tests = [
+            judged(3, "a", false, Verdict::Inconclusive, "did not run without the change"),
+            judged(6, "b", true, Verdict::Inconclusive, "did not run without the change"),
+        ];
+        let shown = describe(&tests);
+        assert!(shown.starts_with(" ? a.test.ts:3 a (edited)\n     did not run without the change\n ? a.test.ts:6 b\n"), "{shown}");
+    }
 }

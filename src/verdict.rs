@@ -7,7 +7,7 @@ use crate::syntax::Lines;
 use crate::text::group_by;
 use crate::vitest::{Names, Report, STOPPED, TestResult};
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Verdict {
     /// Fails without the change.
