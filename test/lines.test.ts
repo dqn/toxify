@@ -1,9 +1,12 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 import { base, changes, CLAMPS, GUARDED, TSCONFIG, verdicts } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
+const cli = path.resolve(import.meta.dirname, "../target/release/karaburi");
 const withoutIds = (stdout: string) => stdout.replace(/ \[[0-9a-f]{8}\]$/gm, "");
 
 describe.concurrent("karaburi lines", () => {
@@ -572,6 +575,20 @@ export const other = () => {
     expect(stderr).toContain("trying 2 line(s)");
     expect(status).toBe(1);
   });
+
+  test.for([["HEAD"], ["src/add.ts:3", "--", "node", "--version"]])(
+    "works with variables in the environment that are not UTF-8, given %s",
+    async (args, { expect }) => {
+      using repo = new Repo(base);
+      repo.commit({ "src/add.ts": GUARDED, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
+      // Node gives a process no such value, so a shell does.
+      const legacy = `LEGACY="$(printf 'caf\\351')" PATH="$(printf '/caf\\351'):$PATH" "$0" lines --json --whole-lines "$@" || true`;
+      const options = { cwd: repo.dir, env: { ...process.env, TMPDIR: repo.tmp, KARABURI_CACHE: repo.cache } };
+      const { stdout, stderr } = await promisify(execFile)("sh", ["-c", legacy, cli, ...args], options);
+      expect(stdout, stderr).not.toBe("");
+      expect(verdicts(stdout)).toMatchObject({ "src/add.ts:3": "survived" });
+    },
+  );
 
   test("changes the parts of the lines the tests need", async ({ expect }) => {
     using repo = new Repo(base);

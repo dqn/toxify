@@ -381,7 +381,7 @@ impl Bench {
         }
         let cwd = copy.dir.join(&shared.directory);
         let bin = find_up(&cwd, "node_modules/.bin");
-        let env = bin.map(|bin| ("PATH".to_owned(), format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default())));
+        let env = bin.map(|bin| ("PATH".to_owned(), format!("{}:{}", bin.display(), env::var_os("PATH").unwrap_or_default().display())));
         let env = env.into_iter().chain([temporary_in(&copy.dir)]).collect();
         Ok(Self { copy, cwd, shared, env, state: Mutex::default(), modules: Mutex::default() })
     }

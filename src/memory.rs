@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -98,7 +99,9 @@ impl Memory {
             }
         }
         rest.extend_from_slice(others);
-        let mut told: Vec<(String, String)> = env::vars().filter(|(name, _)| TOLD.is_match(name)).collect();
+        let text = |value: OsString| value.to_string_lossy().into_owned();
+        let mut told: Vec<_> =
+            env::vars_os().map(|(name, value)| (text(name), text(value))).filter(|(name, _)| TOLD.is_match(name)).collect();
         told.sort();
         rest.push(format!("{} {told:?} {:?}", directory.display(), node().ok()));
         // Another karaburi can put the changes elsewhere.
