@@ -13,7 +13,7 @@ use crate::task::{cores, spread};
 use crate::text::{distinct, pattern};
 
 pattern! {
-    LOADED = r#"\b(?:from|import|require|src\s*=)\s*\(?\s*["'`]([^"'`\n]+)["'`]"#;
+    LOADED = r#"\b(?:from|import|require|glob|src\s*=)\s*\(?\s*["'`]([^"'`\n]+)["'`]"#;
 }
 
 /// What a module takes from another one.
@@ -33,6 +33,8 @@ struct Part {
     uses: HashSet<String>,
     /// The modules it loads when it runs.
     loads: Vec<String>,
+    /// The patterns of more that it loads, as `import.meta.glob` takes them.
+    patterns: Vec<String>,
 }
 
 /// What a module declares, and what that uses.
@@ -119,10 +121,11 @@ impl Uses {
         self.modules.get(file)?;
         let mut importers: HashMap<&str, Vec<&str>> = HashMap::new();
         for (name, module) in &self.modules {
-            for load in &module.loads {
-                if let Some(target) = self.target(name, load, resolved) {
-                    importers.entry(target).or_default().push(name);
-                }
+            let loaded = module.loads.iter().filter_map(|load| self.target(name, load, resolved));
+            let patterns = module.parts.iter().flat_map(|part| &part.patterns);
+            let matched = patterns.flat_map(|pattern| self.modules.keys().filter(move |file| is_named(name, pattern, file)));
+            for target in loaded.chain(matched.map(String::as_str)) {
+                importers.entry(target).or_default().push(name);
             }
         }
         let mut found = self.follow(file, offsets, resolved, &importers, &HashMap::new());
@@ -184,7 +187,10 @@ impl Uses {
                 let takes = |taken: &Taken| *taken == Taken::All || *taken == Taken::Name(name.clone());
                 let named = module.imports.iter().filter(|(_, (load, taken))| takes(taken) && is_from(load));
                 let named: HashSet<String> = named.map(|(local, _)| local.clone()).collect();
-                let used: Vec<bool> = module.parts.iter().map(|part| part.loads.iter().any(|load| is_from(load))).collect();
+                let loads = |part: &Part| {
+                    part.loads.iter().any(|load| is_from(load)) || part.patterns.iter().any(|pattern| is_named(importer, pattern, &from))
+                };
+                let used: Vec<bool> = module.parts.iter().map(loads).collect();
                 for (own, load, taken) in &module.passes_on {
                     if takes(taken) && is_from(load) {
                         found.entry((*importer).to_owned()).or_insert(away);
@@ -253,8 +259,26 @@ fn text_of(literal: &StringLiteral) -> String {
 
 /// A module of which only what looks like the names of the modules it loads can be read.
 fn unparsed(text: &str) -> Module {
-    let loads = LOADED.captures_iter(text).map(|found| found[1].to_owned()).collect();
-    Module { loads, uses_all: true, ..Module::default() }
+    let (patterns, loads): (Vec<String>, Vec<String>) =
+        LOADED.captures_iter(text).map(|found| found[1].to_owned()).partition(|name| name.contains('*'));
+    Module { parts: vec![Part { patterns, ..Part::default() }], loads: loads.into_iter().collect(), uses_all: true, ..Module::default() }
+}
+
+const WILDCARDS: [char; 8] = ['*', '?', '[', ']', '{', '}', '(', ')'];
+
+/// Whether a pattern in a module can name a file, as far as the directories before its first wildcard and
+/// the text after its last one tell. What stands for a directory there, such as `@`, can be any.
+fn is_named(file: &str, pattern: &str, target: &str) -> bool {
+    let start = pattern.split(WILDCARDS).next().and_then(|start| start.rsplit_once('/')).map_or("", |(start, _)| start);
+    let end = pattern.rsplit(WILDCARDS).next().unwrap_or_default();
+    let is_inside = match path_of(file, start) {
+        Some(directory) => directory.is_empty() || target.starts_with(&format!("{directory}/")),
+        None => {
+            let directory = start.split_once('/').map_or("", |(_, rest)| rest);
+            directory.is_empty() || format!("/{target}").contains(&format!("/{directory}/"))
+        }
+    };
+    is_inside && target.ends_with(end)
 }
 
 fn module_of(file: &str, text: &str) -> Option<Module> {
@@ -317,8 +341,8 @@ fn read(statement: &Statement, module: &mut Module) {
             }
             let span = statement.span();
             let declares = declared(statement, module);
-            let part = Part { start: span.start as usize, end: span.end as usize, declares, uses: names.uses, loads: names.loads };
-            module.parts.push(part);
+            let (start, end) = (span.start as usize, span.end as usize);
+            module.parts.push(Part { start, end, declares, uses: names.uses, loads: names.loads, patterns: names.patterns });
         }
     }
 }
@@ -403,6 +427,7 @@ impl<'a> Visit<'a> for Bound {
 struct Names {
     uses: HashSet<String>,
     loads: Vec<String>,
+    patterns: Vec<String>,
 }
 
 impl<'a> Visit<'a> for Names {
@@ -417,29 +442,60 @@ impl<'a> Visit<'a> for Names {
     fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'a>) {
-        self.load(&node.source);
+        self.load(&node.source, true);
         walk::walk_import_expression(self, node);
     }
 
     /// Such as `vi.importActual("./a.ts")` and `new URL("./a.ts", import.meta.url)`.
     fn visit_call_expression(&mut self, node: &CallExpression<'a>) {
-        node.arguments.first().and_then(Argument::as_expression).into_iter().for_each(|first| self.load(first));
+        let first = node.arguments.first().and_then(Argument::as_expression);
+        let is_meta = |callee: &StaticMemberExpression| matches!(callee.object, Expression::ImportMeta(_));
+        if matches!(&node.callee, Expression::StaticMemberExpression(callee) if callee.property.name == "glob" && is_meta(callee)) {
+            let patterns: Vec<&Expression> = match first {
+                Some(Expression::ArrayExpression(all)) => all.elements.iter().filter_map(ArrayExpressionElement::as_expression).collect(),
+                first => first.into_iter().collect(),
+            };
+            patterns.into_iter().for_each(|pattern| self.pattern(pattern));
+        } else if let Some(first) = first {
+            self.load(first, matches!(node.callee_name(), Some("require" | "importActual" | "importMock" | "doMock")));
+        }
         walk::walk_call_expression(self, node);
     }
 
     fn visit_new_expression(&mut self, node: &NewExpression<'a>) {
-        node.arguments.first().and_then(Argument::as_expression).into_iter().for_each(|first| self.load(first));
+        node.arguments.first().and_then(Argument::as_expression).into_iter().for_each(|first| self.load(first, false));
         walk::walk_new_expression(self, node);
     }
 }
 
 impl Names {
-    fn load(&mut self, name: &Expression) {
-        if let Expression::StringLiteral(name) = name {
-            self.loads.extend(Some(text_of(name)).filter(|name| name.starts_with(['.', '#', '@', '~'])));
-        } else if let Expression::ImportExpression(import) = name {
+    /// Take what names a module that the code loads. Unless that is sure, as it is in `import()`, it has to
+    /// look like a path, or like a name that a package has for a file of its own.
+    fn load(&mut self, name: &Expression, is_sure: bool) {
+        match name {
+            Expression::StringLiteral(name) => {
+                self.loads.extend(Some(text_of(name)).filter(|name| is_sure || name.starts_with(['.', '#', '@', '~'])));
+            }
+            // What is put into one can be anything, so only one that starts with a text tells something.
+            Expression::TemplateLiteral(name) if is_sure && !name.quasis[0].value.raw.is_empty() => {
+                let text = name.quasis.iter().map(|part| part.value.raw.as_str()).collect::<Vec<_>>().join("*");
+                let text = text.split('?').next().unwrap_or_default().to_owned();
+                if name.quasis.len() > 1 { self.patterns.push(text) } else { self.loads.push(text) }
+            }
             // As in `vi.mock(import("./a.ts"))`.
-            self.load(&import.source);
+            Expression::ImportExpression(import) => self.load(&import.source, true),
+            _ => {}
+        }
+    }
+
+    /// Take a pattern of `import.meta.glob`, apart from one that only leaves files out.
+    fn pattern(&mut self, pattern: &Expression) {
+        let Expression::StringLiteral(pattern) = pattern else { return };
+        let pattern = text_of(pattern);
+        if !pattern.contains(WILDCARDS) {
+            self.loads.push(pattern);
+        } else if !pattern.starts_with('!') {
+            self.patterns.push(pattern);
         }
     }
 }
@@ -458,7 +514,10 @@ mod tests {
         }
         let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).filter(|name| is_parsed(name)).collect();
         let uses = Uses::read(dir.path(), &names);
-        let resolve = |(name, by): (String, String)| Some(((name.clone(), by), format!("{}.ts", name.strip_prefix("#/")?)));
+        let resolve = |(name, by): (String, String)| {
+            let file = format!("{}.ts", name.strip_prefix("#/").or_else(|| name.strip_prefix("$lib/"))?);
+            Some(((name, by), file))
+        };
         let resolved = uses.to_resolve().into_iter().filter_map(resolve).collect();
         let mut found: Vec<(String, usize)> = uses.of("a.ts", &[files[0].1.find('|').unwrap()], &resolved).unwrap().into_iter().collect();
         found.sort();
@@ -510,6 +569,26 @@ mod tests {
             ("e.ts", "import { other } from \"./a.ts\";\ntest(() => other);\n"),
         ]);
         assert_eq!(found, away(&[("a.ts", 0), ("b.ts", 1), ("c.ts", 2), ("d.ts", 3)]));
+    }
+
+    #[test]
+    fn reads_what_code_loads_while_it_runs() {
+        let found = using(&[
+            ("a.ts", A),
+            ("b.ts", "test(async () => (await import(\"$lib/a\")).f());\n"),
+            ("c.ts", "test(async () => (await import(`./a.ts`)).f());\n"),
+            ("d.ts", "const all = import.meta.glob<{ f: () => number }>(\"./*.ts\", { eager: true });\ntest(() => all);\n"),
+            ("e.ts", "const all = import.meta.glob([\"./x/*.ts\", \"/{a,b}.ts\", \"!./b.ts\"]);\ntest(() => all);\n"),
+            ("f.ts", "const load = (name: string) => import(`./${name}.ts?url`);\ntest(() => load(\"a\"));\n"),
+            ("g.ts", "const a = require(\"$lib/a\");\ntest(() => a.f());\n"),
+            ("h.ts", "beforeEach(() => vi.doMock(\"$lib/a\", () => ({})));\n"),
+            ("i.ts", "const all = import.meta.glob([\"./x/*.ts\", \"./*.js\", \"$lib/x/*.ts\"]);\ntest(() => all);\n"),
+            ("j.vue", "<script setup>\nconst all = import.meta.glob('./*.ts');\n</script>\n"),
+            ("k.ts", "import J from \"./j.vue\";\ntest(() => J);\n"),
+            ("l.ts", "const named = t(\"$lib/a\");\nconst made = make(`./${named}.ts`);\nconst any = import(`${named}.ts`);\n"),
+        ]);
+        let users: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(users, ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts", "j.vue", "k.ts"]);
     }
 
     #[test]

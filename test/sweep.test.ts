@@ -58,18 +58,20 @@ describe.concurrent("karaburi lines where the tests try one change after another
 export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", import.meta.url).pathname } } };\n`;
     const clamp = (most: number) => `export function clamp(n: number) {\n  if (n > 5) return ${most};\n  return n;\n}\n`;
     const user = (imports: string, clamped: string) => testOf(imports, `test("clamps", async () => expect(${clamped}).toBe(5));`);
-    const sources = (most: number) => ({ "src/shown.ts": clamp(most) });
+    const sources = (most: number) => Object.fromEntries(["shown", "globbed", "named"].map((name) => [`src/${name}.ts`, clamp(most)]));
     using repo = new Repo({
       "vitest.config.ts": config,
       ...sources(4),
       "src/Shown.vue": '<script>\nimport { clamp } from "./shown.ts";\nexport default { shown: (n) => clamp(n) };\n</script>\n',
       "src/shown.test.ts": user('import Shown from "@/Shown.vue";', "Shown.shown(9)"),
+      "src/globbed.test.ts": user('const all = import.meta.glob<{ clamp: (n: number) => number }>("./glob*.ts", { eager: true });', "Object.values(all)[0]!.clamp(9)"),
+      "src/named.test.ts": user("", '(await import("@/named.ts")).clamp(9)'),
       "src/other.test.ts": testOf("", 'test("is", () => expect(1).toBe(1));'),
     });
     repo.commit({ ...sources(5), "src/other.test.ts": testOf("", 'test("is", () => expect(2).toBe(2));') });
 
     const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "--far", "HEAD"]);
-    expect(verdicts(stdout)).toEqual({ "src/shown.ts:2": "killed" });
+    expect(verdicts(stdout)).toEqual({ "src/globbed.ts:2": "killed", "src/named.ts:2": "killed", "src/shown.ts:2": "killed" });
   });
 
   test("tries what runs before the tests with test files that it loads again", async ({ expect }) => {
