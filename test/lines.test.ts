@@ -76,7 +76,8 @@ describe.concurrent("toxify lines", () => {
     using repo = new Repo({ ...base, "tsconfig.json": TSCONFIG });
     const wrong = `const wrong: string = 1;\n`;
     repo.commit({ "src/add.ts": wrong + base["src/add.ts"] });
-    const typed = `${wrong}const sizes: { small: number; large: number } = {\n  small: 1,\n  large: 2,\n};\nexport const add = (a: number, b: number) => a + b + sizes.small - 1;\n`;
+    // Only the tests need line 3, and only the types line 4, so neither depends on which of the two checks comes first.
+    const typed = `${wrong}const sizes: { small?: number; large: number } = {\n  small: 1,\n  large: 2,\n};\nexport const add = (a: number, b: number) => a + b + sizes.small! - 1;\n`;
     const unneeded = `Object.freeze(sizes);\n`;
     repo.commit({ "src/add.ts": typed + unneeded, "src/add.test.ts": base["src/add.test.ts"] + CLAMPS });
 
