@@ -6,12 +6,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::child::{Answer, Limits, Runner, Started};
-use crate::errors::Result;
+use crate::errors::{Result, log};
 use crate::paths::{find_up, name_in, node, text};
 use crate::text::{group_by, pattern};
 
 const PROGRAM: &str = include_str!("type_process.mjs");
 
+/// An error of a file. One of the config that a check writes stops tsc before it checks any file.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
 pub struct TypeError {
     pub file: String,
@@ -22,6 +23,14 @@ pub struct TypeError {
 pattern! {
     UNDECLARED = r"^error TS(4\d\d\d|9\d\d\d|2742|2527|2883|7056):";
     ERROR = r"(?m)^(.+?)\((\d+),\d+\): (error TS\d+: .*)$";
+    STOPPING = r"(?m)^error TS\d+: .*$";
+    OUTSIDE = r"(?m)^error TS6059: ";
+    TYPED = r"\.[cm]?tsx?$";
+}
+
+/// Whether tsc checks a file with this name whatever the options are, which it does not for JavaScript.
+pub fn is_typed(name: &str) -> bool {
+    TYPED.is_match(name)
 }
 
 /// The config that a check writes beside the one of the project.
@@ -85,15 +94,29 @@ pub struct Checker<'a> {
     runner: &'a Runner,
     root: &'a Path,
     process: Option<Started>,
+    /// The errors that it has told of, since they stop tsc before it checks a file.
+    told: HashSet<String>,
 }
 
 impl<'a> Checker<'a> {
     pub fn new(runner: &'a Runner, root: &'a Path) -> Self {
-        Self { runner, root, process: None }
+        Self { runner, root, process: None, told: HashSet::new() }
     }
 
-    /// `changed` are the files that changed since the last time.
+    /// `changed` are the files that changed since the last time. It leaves out JavaScript, which is an
+    /// error among the files unless the options allow it.
     pub fn errors(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
+        let files: Vec<String> = files.iter().filter(|name| is_typed(name)).cloned().collect();
+        let (stopping, errors): (Vec<_>, Vec<_>) = self.find(&files, changed)?.into_iter().partition(|error| is_config(&error.file));
+        for TypeError { message, .. } in stopping {
+            if self.told.insert(message.clone()) {
+                log(format!("the type check stops before it checks a file, so it finds no type error: {message}"));
+            }
+        }
+        Ok(errors)
+    }
+
+    fn find(&mut self, files: &[String], changed: &[String]) -> Result<Vec<TypeError>> {
         let bases: Vec<PathBuf> = files.iter().filter_map(|name| Some(compiler_of(&self.root.join(name))?.base)).collect();
         if bases.iter().all(|base| stays(base))
             && let Some(errors) = self.ask(files, changed)?
@@ -123,19 +146,30 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Type-check only `files`, relative to `root`, with the options of the tsconfig.json nearest each.
+/// Type-check only `files`, relative to `root`, with the options of the tsconfig.json nearest each. An
+/// error that names no file is one of the config that the check writes.
 pub fn type_errors(runner: &Runner, root: &Path, files: &[String]) -> Result<Vec<TypeError>> {
     let mut errors = Vec::new();
     for (compiler, names) in group_by(files.iter().map(|name| root.join(name)), |name| compiler_of(name)) {
         let Some(Compiler { base, tsc }) = compiler else { continue };
-        let (config, contents) = config_for(&base, &names.iter().map(|name| text(name)).collect::<Vec<_>>());
-        fs::write(&config, contents.to_string())?;
-        let run = runner.run(tsc.as_os_str(), &arguments(&base, &config), root, &[], Limits::default())?;
-        errors.extend(ERROR.captures_iter(&run.output).map(|found| TypeError {
+        let (config, mut contents) = config_for(&base, &names.iter().map(|name| text(name)).collect::<Vec<_>>());
+        let run = |contents: &Value| {
+            fs::write(&config, contents.to_string())?;
+            runner.run(tsc.as_os_str(), &arguments(&base, &config), root, &[], Limits::default())
+        };
+        let mut ran = run(&contents)?;
+        // tsc checks nothing when one of the files is outside the `rootDir` of the project, as a test can be.
+        if OUTSIDE.is_match(&ran.output) {
+            contents["compilerOptions"]["rootDir"] = json!(root);
+            ran = run(&contents)?;
+        }
+        errors.extend(ERROR.captures_iter(&ran.output).map(|found| TypeError {
             file: name_in(root, &text(&root.join(&found[1]))),
             line: found[2].parse().unwrap_or(0),
             message: found[3].to_owned(),
         }));
+        let stopping = STOPPING.find_iter(&ran.output).map(|found| found.as_str().to_owned());
+        errors.extend(stopping.map(|message| TypeError { file: name_in(root, &text(&config)), line: 0, message }));
     }
     Ok(errors)
 }
@@ -254,7 +288,8 @@ export const last: string = wrong.inner.deep.length;
             &[
                 ("package.json", Some("{\"type\":\"module\"}")),
                 ("tsconfig.json", Some(CONFIG)),
-                ("other/tsconfig.json", Some(CONFIG)),
+                // A `rootDir` that no file is in.
+                ("other/tsconfig.json", Some(&*CONFIG.replacen("{\"strict\"", "{\"rootDir\":\"lib\",\"strict\"", 1).leak())),
                 ("src/a.test.ts", Some(TEST)),
                 ("src/shape.ts", Some(SHAPE)),
                 ("other/b.test.ts", Some("import { area } from \"../src/shape.ts\";\nexport const text: string = area({ side: 1 });\n")),

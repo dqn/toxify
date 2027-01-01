@@ -28,14 +28,14 @@ export const free = 1;
 };
 
 /** Has the repository use a TypeScript, by default 6, whose tsc adds a line to a file each time it runs. */
-function useTypeScript(repo: Repo, installed = "typescript6"): () => number {
+function useTypeScript(repo: Repo, installed = "typescript6", options: object = OPTIONS): () => number {
   const log = path.join(repo.tmp, "../tsc-runs");
   const own = path.join(repo.dir, "src/node_modules");
   const real = fs.realpathSync(path.join(modules, installed));
   fs.mkdirSync(path.join(own, ".bin"), { recursive: true });
   fs.symlinkSync(real, path.join(own, "typescript"));
   fs.writeFileSync(path.join(own, ".bin/tsc"), `#!/bin/sh\necho run >> '${log}'\nexec node '${real}/bin/tsc' "$@"\n`, { mode: 0o755 });
-  repo.commit({ "tsconfig.json": null, "src/tsconfig.json": FILES["tsconfig.json"] });
+  repo.commit({ "tsconfig.json": null, "src/tsconfig.json": JSON.stringify({ compilerOptions: options }) });
   return () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").length : 0);
 }
 
@@ -62,6 +62,40 @@ describe.concurrent("the type check of added tests", () => {
     expect(JSON.parse(stdout).tests).toMatchObject([{ name: "measures", verdict: "unproved" }]);
     expect(ran()).toBe(runs);
   });
+
+  const add = (label: string) => `export const add = (a: number, b: number${label}) => a + b;\n`;
+  const imports = 'import { expect, expectTypeOf, test } from "vitest";\nimport { add } from "../lib/add.ts";\n';
+  const labelled = {
+    "src/lib/add.ts": add(", _label?: string"),
+    "src/test/add.test.ts": `${imports}test("takes a label", () => {\n  expectTypeOf(add).parameter(2).toEqualTypeOf<string | undefined>();\n});\n`,
+  };
+  const judged = (stdout: string) =>
+    Object.fromEntries((JSON.parse(stdout) as { tests: { name: string; verdict: string }[] }).tests.map((t) => [t.name, t.verdict]));
+
+  test.for(["typescript", "typescript6"])("finds the error of a test outside `rootDir`, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
+    useTypeScript(repo, installed, { ...OPTIONS, rootDir: "lib" });
+    repo.commit(labelled);
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "takes a label": "proved" });
+  });
+
+  test.for(["typescript", "typescript6"])("finds the error of a test beside a test in JavaScript, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
+    useTypeScript(repo, installed);
+    repo.commit({ ...labelled, "src/test/sum.test.js": `${imports}test("adds", () => {\n  expect(add(1, 2)).toBe(3);\n});\n` });
+    const { stdout } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "takes a label": "proved", adds: "unproved" });
+  });
+
+  test.for(["typescript", "typescript6"])("says what stops it before it checks a file, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/lib/add.ts": add("") });
+    useTypeScript(repo, installed, { ...OPTIONS, types: ["node", "none-such"] });
+    repo.commit(labelled);
+    const { stdout, stderr } = await repo.run(["--json", "HEAD"]);
+    expect(judged(stdout)).toEqual({ "takes a label": "unproved" });
+    expect(stderr.split("\n").filter((line) => line.includes("error TS2688: Cannot find type definition file for 'none-such'."))).toHaveLength(1);
+  });
 });
 
 describe.concurrent("the type check of changes", () => {
@@ -85,5 +119,16 @@ describe.concurrent("the type check of changes", () => {
     expect(verdicts(stdout)).toMatchObject({ "src/a.ts:6": "types", "src/a.ts:9": "survived", "src/a.ts:10": "survived", "src/a.ts:13": "survived" });
     expect(status).toBe(1);
     expect(ran()).toBe(0);
+  });
+
+  test.for(["typescript", "typescript6"])("checks a changed file outside `rootDir` that imports the line's file, with %s", async (installed, { expect }) => {
+    using repo = new Repo({ "tsconfig.json": "", "src/lib/size.ts": "export const size = {};\n" });
+    useTypeScript(repo, installed, { ...OPTIONS, rootDir: "lib" });
+    repo.commit({
+      "src/lib/size.ts": "export const size = {\n  width: 1,\n};\n",
+      "src/test/use.ts": 'import { size } from "../lib/size.ts";\nexport const twice: number = size.width * 2;\n',
+    });
+    const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--", "node", "--version"]);
+    expect(verdicts(stdout)).toMatchObject({ "src/lib/size.ts:2": "types" });
   });
 });

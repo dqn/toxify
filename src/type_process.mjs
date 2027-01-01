@@ -84,7 +84,7 @@ function open({ base, config: { file: config, contents } }) {
   };
   const system = { ...ts.sys, getCurrentDirectory: () => root, readFile: (name, encoding) => given(name) ?? ts.sys.readFile(name, encoding) };
   const parse = (files) => ts.parseJsonConfigFileContent({ ...contents, files }, system, path.dirname(base), undefined, config);
-  const { options } = parse([]);
+  let { options } = parse([]);
   const sources = new Map();
   /** It remembers which files there are. */
   const createHost = () => {
@@ -100,7 +100,12 @@ function open({ base, config: { file: config, contents } }) {
   let host = createHost();
   const create = (files, oldProgram) => {
     const { fileNames, errors } = parse(files);
-    return ts.createProgram({ rootNames: fileNames, options, host, oldProgram, configFileParsingDiagnostics: errors });
+    const make = () => ts.createProgram({ rootNames: fileNames, options, host, oldProgram, configFileParsingDiagnostics: errors });
+    const program = make();
+    // tsc checks nothing when one of the files is outside the `rootDir` of the project, as a test can be.
+    if (!program.getOptionsDiagnostics().some(({ code }) => code === 6059)) return program;
+    options = { ...options, rootDir: root };
+    return make();
   };
 
   let last;
@@ -155,10 +160,11 @@ function open({ base, config: { file: config, contents } }) {
     ];
     let found = [];
     for (const step of steps) if (found.length === 0) found = step();
-    return ts.sortAndDeduplicateDiagnostics(found.filter(({ file }) => file)).map(({ file, start, messageText, code }) => {
+    return ts.sortAndDeduplicateDiagnostics(found).map(({ file, start, messageText, code }) => {
       const [message] = ts.flattenDiagnosticMessageText(messageText, "\n").split("\n");
-      const line = file.getLineAndCharacterOfPosition(start ?? 0).line + 1;
-      return { file: path.resolve(root, file.fileName), line, message: `error TS${code}: ${message}` };
+      // One that names no file is one of the config, and stops tsc before it checks a file.
+      const line = file ? file.getLineAndCharacterOfPosition(start ?? 0).line + 1 : 0;
+      return { file: file ? path.resolve(root, file.fileName) : config, line, message: `error TS${code}: ${message}` };
     });
   };
 
@@ -167,7 +173,7 @@ function open({ base, config: { file: config, contents } }) {
     if (errors) {
       if (others.length > 0) host = createHost();
       for (const name of others) sources.delete(name);
-      return errorsIn(errors).filter((error) => errors.includes(error.file));
+      return errorsIn(errors).filter((error) => error.file === config || errors.includes(error.file));
     }
     const before = beforeFor(files);
     if (!before.program.getSourceFile(file)) return false;

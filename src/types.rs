@@ -12,12 +12,8 @@ use crate::copy::Copy;
 use crate::errors::{Error, Result};
 use crate::paths::text as path_text;
 use crate::syntax::imports;
-use crate::text::{group_by, pattern};
-use crate::typecheck::{TypeError, compiler_of, config_for, errors_of_each, start_types, stays, type_errors};
-
-pattern! {
-    TYPED = r"\.[cm]?tsx?$";
-}
+use crate::text::group_by;
+use crate::typecheck::{TypeError, compiler_of, config_for, errors_of_each, is_typed, start_types, stays, type_errors};
 
 type Errors = Vec<TypeError>;
 
@@ -55,13 +51,13 @@ impl Types {
         let own = Arc::clone(self);
         thread::spawn(move || {
             let mut state = own.state.lock().unwrap();
-            let first = files.iter().find(|file| TYPED.is_match(file) && own.staying(file).is_some());
+            let first = files.iter().find(|file| is_typed(file) && own.staying(file).is_some());
             if own.is_closing.load(Ordering::SeqCst) {
                 return;
             }
             if let Some(file) = first {
                 let _ = own.ask(&mut state, file, None);
-            } else if let Some(file) = files.iter().find(|file| TYPED.is_match(file) && compiler_of(&own.copy.dir.join(file)).is_some()) {
+            } else if let Some(file) = files.iter().find(|file| is_typed(file) && compiler_of(&own.copy.dir.join(file)).is_some()) {
                 let _ = own.as_it_is(&mut state, file);
             }
         });
@@ -70,7 +66,7 @@ impl Types {
     /// Whether the file with this text has a type error, itself or in a changed file that imports it,
     /// that it does not have as it is.
     pub fn worsens(&self, file: &str, text: &str) -> Result<bool> {
-        if !TYPED.is_match(file) || compiler_of(&self.copy.dir.join(file)).is_none() {
+        if !is_typed(file) || compiler_of(&self.copy.dir.join(file)).is_none() {
             return Ok(false);
         }
         let mut state = self.state.lock().unwrap();
@@ -91,7 +87,7 @@ impl Types {
     /// The same for several texts of the file at once, or None for each that has to be checked by itself.
     pub fn worse_among(&self, file: &str, texts: &[&str]) -> Result<Vec<Option<bool>>> {
         let unknown = || Ok(vec![None; texts.len()]);
-        let Some(compiler) = compiler_of(&self.copy.dir.join(file)).filter(|_| TYPED.is_match(file)) else {
+        let Some(compiler) = compiler_of(&self.copy.dir.join(file)).filter(|_| is_typed(file)) else {
             return Ok(vec![Some(false); texts.len()]);
         };
         // A TypeScript that stays reads little again for each.
@@ -182,7 +178,7 @@ impl Types {
 
     fn with_importers(&self, state: &mut State, file: &str) -> Vec<String> {
         let found = state.importers.entry(file.to_owned()).or_insert_with(|| {
-            let others = self.texts.iter().filter(|(name, text)| *name != file && TYPED.is_match(name) && imports(name, text, file));
+            let others = self.texts.iter().filter(|(name, text)| *name != file && is_typed(name) && imports(name, text, file));
             [file.to_owned()].into_iter().chain(others.map(|(name, _)| name.clone())).collect()
         });
         found.clone()
