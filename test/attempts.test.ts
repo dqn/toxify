@@ -51,6 +51,18 @@ describe.concurrent("karaburi lines without a command", () => {
     expect(text.stdout).toMatch(/^ ✗ src\/half\.ts:5 .*\n     with `1` replaced by `2` \[\w+\] \(no test runs it\)\n/);
   });
 
+  test("says which of the lines inside a function no test that imports the file runs", async ({ expect }) => {
+    // With a runner of their own, the tests cannot try one change after another at once.
+    const own = { "vitest.config.ts": 'export default { test: { runner: "./runner.ts" } };\n', "runner.ts": 'export { TestRunner as default } from "vitest";\n' };
+    const source = "export const f = (n: number) => {\n  if (n > 100) {\n    return 0;\n  }\n  return n;\n};\nexport function g(n: number) {\n  const m = n + 1;\n  return m;\n}\n";
+    const tested = 'import { expect, test } from "vitest";\nimport { f } from "./d.ts";\ntest("f", () => {\n  expect(f(1)).toBe(1);\n});\n';
+    using repo = new Repo({ ...own, "src/d.ts": source, "src/d.test.ts": tested });
+    const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "src/d.ts:3,5,8"]);
+    expect(stderr).toContain("running the 1 test file(s) that import src/d.ts");
+    const { lines } = JSON.parse(stdout) as { lines: { line: number; verdict: string; uncovered?: true }[] };
+    expect(lines.map(({ line, verdict, uncovered }) => [line, verdict, uncovered ?? false])).toEqual([[3, "survived", true], [5, "killed", false], [8, "survived", true]]);
+  });
+
   test("finds each test that imports the file, whichever copy looks for it", async ({ expect }) => {
     const all = Array.from({ length: 16 }, (_, at) => at + 1);
     const testOfOne = (at: number) => [`src/${"abcd"[at % 4]}/${at}/one.test.ts`, `import { expect, test } from "vitest";\nimport { n${at} } from "../../many.ts";\ntest("is", () => {\n  expect(n${at}).toBe(${at});\n});\n`];

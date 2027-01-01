@@ -10,6 +10,7 @@ use oxc_span::{GetSpan, Span};
 use oxc_syntax::scope::ScopeFlags;
 
 use crate::syntax::parse;
+use crate::text::is_space;
 
 /// Where a call notes which test files reach a place.
 pub struct Probe {
@@ -41,7 +42,8 @@ const LOADED: usize = 0;
 const NAME: &str = "__karaburi";
 
 /// Have a file note, in the file `out`, which test file reaches the statement or the arrow function's
-/// body around each offset. None when the file does not parse.
+/// body around the code at each offset, which can come after blanks there, as in a line that is to go. None
+/// when the file does not parse.
 pub fn probed(file: &str, text: &str, offsets: &[usize], out: &Path) -> Option<Probe> {
     let allocator = Allocator::default();
     let program = parse(&allocator, file, text)?;
@@ -51,7 +53,8 @@ pub fn probed(file: &str, text: &str, offsets: &[usize], out: &Path) -> Option<P
     let mut ids: IndexMap<(u32, Option<u32>), usize> = IndexMap::new();
     let wanted: Vec<Wanted> = offsets
         .iter()
-        .map(|offset| match finder.place_of(*offset as u32) {
+        .map(|offset| text.len() - text[*offset..].trim_start_matches(is_space).len())
+        .map(|offset| match finder.place_of(offset as u32) {
             None => Wanted { id: LOADED, on_load: true },
             Some(place) => {
                 let next = ids.len() + 1;
@@ -268,6 +271,14 @@ export class C { m() { |return fs; } static { |0; } }
         assert_eq!(reached(code, "m.f(1);"), [0, 1, 2, 3, 8]);
         assert_eq!(reached(code, "m.f(0); m.g(1);"), [0, 1, 2, 4, 5, 8]);
         assert_eq!(reached(code, "new m.C().m();"), [0, 1, 7, 8]);
+    }
+
+    #[test]
+    fn takes_the_blanks_before_a_statement_for_the_statement() {
+        let code = "export const f = (a: number) => {\n  if (a > 1) {\n|    return 0;\n  }\n|  return a;\n};\n\
+                    export function g() {\n|  return 1;\n}\n";
+        assert_eq!(reached(code, "m.f(1);"), [1]);
+        assert_eq!(reached(code, "m.f(2); m.g();"), [0, 2]);
     }
 
     #[test]
