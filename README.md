@@ -333,7 +333,8 @@ only record what it finds, behind the push:
 To see how it does over time, add `--log <file>`. Each run appends a line of JSON with the verdicts on
 the added tests, the time it took, and why a test is `inconclusive`. It leaves out the messages of
 failed tests. `karaburi report <file>` then lists the tests that turned out to need a change, the ones
-that still pass without it, and the time the runs took.
+that still pass without it, and the time the runs took. A run that is stopped while it writes can leave
+a cut line: `report` leaves such lines out, and says which they are.
 
 ## In GitHub Actions
 
