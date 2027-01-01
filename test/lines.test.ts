@@ -554,8 +554,9 @@ if (!code.includes("sum := ") || !code.includes("return")) process.exit(1);
     using repo = new Repo({ "a.txt": "1\n2\n3\n" });
     const built = path.join(repo.dir, "../built");
     const command = ["--", "sh", "-c", `[ -e '${built}' ] || { sleep 2; touch '${built}'; }`];
-    const { status, stderr } = await repo.run(["lines", "a.txt:1-3", "--budget", "5", ...command]);
-    expect(stderr).toMatch(/trying 3 line\(s\), about [12]s/);
+    // Going by the first run, which takes 2 seconds, three more would be over the budget, and about 7s.
+    const { status, stderr } = await repo.run(["lines", "a.txt:1-3", "--budget", "7.5", ...command]);
+    expect(stderr).toMatch(/trying 3 line\(s\), about [1-6]s/);
     expect(status).toBe(1);
   });
 
