@@ -502,8 +502,8 @@ impl Bench {
         let resolved = resolved.iter().filter_map(|(module, file)| Some((module.clone(), file.clone()?))).collect();
         let mut found: BTreeMap<String, usize> = BTreeMap::new();
         for (file, trials) in group_by(trials, |trial| trial.line.file.clone()) {
-            let offsets: Vec<usize> = trials.iter().map(|trial| trial.at).collect();
-            let Some(files) = uses.of(&file, &offsets, &resolved) else { return Ok(None) };
+            let ranges: Vec<_> = trials.iter().map(|trial| (trial.edit.start, trial.edit.end)).collect();
+            let Some(files) = uses.of(&file, &ranges, &resolved) else { return Ok(None) };
             for (name, away) in files {
                 found.entry(name).and_modify(|least| *least = away.min(*least)).or_insert(away);
             }

@@ -29,6 +29,8 @@ struct Part {
     start: usize,
     end: usize,
     declares: Vec<String>,
+    /// The names it gives to other modules by itself, as `export { a } from "./a.ts"` does.
+    gives: Vec<String>,
     /// The names it uses, whether or not they are of the top level.
     uses: HashSet<String>,
     /// The modules it loads when it runs.
@@ -64,6 +66,9 @@ pub struct Uses {
 
 /// A name that a module gives to others, or None for what it does when it loads.
 type Given = (String, Option<String>);
+
+/// Where a part of a text starts and ends.
+pub type Range = (usize, usize);
 
 /// The names that a mock puts something else in place of, or None for all of them.
 type Mocked = Option<HashSet<String>>;
@@ -115,9 +120,9 @@ impl Uses {
         found.into_iter().collect()
     }
 
-    /// The files that use what is at any of the offsets of `file`, each with how many modules it is away,
+    /// The files that use what is in any of the ranges of `file`, each with how many modules it is away,
     /// where `resolved` has the file of each module that is not named by a path. None when it cannot tell.
-    pub fn of(&self, file: &str, offsets: &[usize], resolved: &HashMap<(String, String), String>) -> Option<HashMap<String, usize>> {
+    pub fn of(&self, file: &str, ranges: &[Range], resolved: &HashMap<(String, String), String>) -> Option<HashMap<String, usize>> {
         self.modules.get(file)?;
         let mut importers: HashMap<&str, Vec<&str>> = HashMap::new();
         for (name, module) in &self.modules {
@@ -128,7 +133,7 @@ impl Uses {
                 importers.entry(target).or_default().push(name);
             }
         }
-        let mut found = self.follow(file, offsets, resolved, &importers, &HashMap::new());
+        let mut found = self.follow(file, ranges, resolved, &importers, &HashMap::new());
         let mocking: Vec<(&String, HashMap<&str, &Mocked>)> = found
             .keys()
             .map(|name| {
@@ -138,7 +143,7 @@ impl Uses {
             .filter(|(_, mocks): &(_, HashMap<_, _>)| mocks.keys().any(|mocked| found.contains_key(*mocked)))
             .collect();
         let is_apart = |(name, mocks): &(&String, HashMap<_, _>)| {
-            let still = self.follow(file, offsets, resolved, &importers, mocks);
+            let still = self.follow(file, ranges, resolved, &importers, mocks);
             (!still.contains_key(*name)).then(|| (*name).clone())
         };
         let apart: Vec<String> = spread(&mocking, cores(), is_apart).into_iter().flatten().collect();
@@ -150,7 +155,7 @@ impl Uses {
     fn follow(
         &self,
         file: &str,
-        offsets: &[usize],
+        ranges: &[Range],
         resolved: &HashMap<(String, String), String>,
         importers: &HashMap<&str, Vec<&str>>,
         mocks: &HashMap<&str, &Mocked>,
@@ -159,7 +164,7 @@ impl Uses {
         let mut seen: HashSet<Given> = HashSet::new();
         let mut found: HashMap<String, usize> = HashMap::from([(file.to_owned(), 0)]);
         let mut open: VecDeque<Given> = VecDeque::new();
-        let first = |part: &Part| offsets.iter().any(|at| part.start <= *at && *at < part.end);
+        let first = |part: &Part| ranges.iter().any(|(start, end)| part.start < (*end).max(start + 1) && *start < part.end);
         self.spread_in(file, module, module.parts.iter().map(first).collect(), HashSet::new(), &mut open);
         while let Some(given) = open.pop_front() {
             if !seen.insert(given.clone()) {
@@ -225,11 +230,12 @@ impl Uses {
                 break;
             }
         }
-        if module.uses_all || module.parts.iter().zip(&used).any(|(part, used)| *used && part.declares.is_empty()) {
+        let used = || module.parts.iter().zip(&used).filter(|(_, used)| **used).map(|(part, _)| part);
+        if module.uses_all || used().any(|part| part.declares.is_empty() && part.gives.is_empty()) {
             open.push_back((file.to_owned(), None));
         }
-        let given = module.exports.iter().filter(|(_, local)| names.contains(*local));
-        open.extend(given.map(|(name, _)| (file.to_owned(), Some(name.clone()))));
+        let given = module.exports.iter().filter(|(_, local)| names.contains(*local)).map(|(name, _)| name);
+        open.extend(given.chain(used().flat_map(|part| &part.gives)).map(|name| (file.to_owned(), Some(name.clone()))));
     }
 
     /// The file that a module loads by a name.
@@ -296,7 +302,25 @@ fn module_of(file: &str, text: &str) -> Option<Module> {
     Some(module)
 }
 
+/// Where a statement starts, which is before `export` for a class with decorators there.
+fn start_of(statement: &Statement) -> u32 {
+    let class = match statement {
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            Declaration::ClassDeclaration(class) => Some(class),
+            _ => None,
+        },
+        Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(class),
+            _ => None,
+        },
+        _ => None,
+    };
+    let decorators = class.into_iter().flat_map(|class| &class.decorators).map(|decorator| decorator.span.start);
+    decorators.fold(statement.span().start, u32::min)
+}
+
 fn read(statement: &Statement, module: &mut Module) {
+    let mut part = Part { start: start_of(statement) as usize, end: statement.span().end as usize, ..Part::default() };
     match statement {
         Statement::ImportDeclaration(import) => {
             let load = text_of(&import.source);
@@ -312,21 +336,25 @@ fn read(statement: &Statement, module: &mut Module) {
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(one) => (&one.local, Taken::All),
                 };
                 module.imports.insert(local.name.to_string(), (load.clone(), taken));
+                part.declares.push(local.name.to_string());
             }
         }
         Statement::ExportAllDeclaration(export) if !export.export_kind.is_type() => {
             let load = text_of(&export.source);
             let own = export.exported.as_ref().map(|name| name.name().to_string());
+            part.gives.extend(own.clone());
             module.passes_on.push((own, load, Taken::All));
         }
         Statement::ExportFromDeclaration(export) if !export.export_kind.is_type() => {
             for one in export.specifiers.iter().filter(|one| !one.export_kind.is_type()) {
                 let taken = Taken::Name(one.local.name().to_string());
+                part.gives.push(one.exported.name().to_string());
                 module.passes_on.push((Some(one.exported.name().to_string()), text_of(&export.source), taken));
             }
         }
         Statement::ExportNamedDeclaration(export) if !export.export_kind.is_type() => {
             for one in &export.specifiers {
+                part.gives.push(one.exported.name().to_string());
                 module.exports.insert(one.exported.name().to_string(), one.local.name().to_string());
             }
         }
@@ -339,12 +367,11 @@ fn read(statement: &Statement, module: &mut Module) {
             } else {
                 names.visit_statement(statement);
             }
-            let span = statement.span();
             let declares = declared(statement, module);
-            let (start, end) = (span.start as usize, span.end as usize);
-            module.parts.push(Part { start, end, declares, uses: names.uses, loads: names.loads, patterns: names.patterns });
+            part = Part { declares, uses: names.uses, loads: names.loads, patterns: names.patterns, ..part };
         }
     }
+    module.parts.push(part);
 }
 
 /// What a call of `vi.mock` puts something else in place of, unless that cannot be told.
@@ -506,7 +533,8 @@ mod tests {
 
     use super::*;
 
-    /// The files that use the code marked with `|` in `a.ts`. It is given the ones in JavaScript and TypeScript.
+    /// The files that use the code from `|` to the end of the line in `a.ts`. It is given the ones in JavaScript
+    /// and TypeScript.
     fn using(files: &[(&str, &str)]) -> Vec<(String, usize)> {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
@@ -519,7 +547,9 @@ mod tests {
             Some(((name, by), file))
         };
         let resolved = uses.to_resolve().into_iter().filter_map(resolve).collect();
-        let mut found: Vec<(String, usize)> = uses.of("a.ts", &[files[0].1.find('|').unwrap()], &resolved).unwrap().into_iter().collect();
+        let (before, after) = files[0].1.split_once('|').unwrap();
+        let line = (before.len(), before.len() + after.find('\n').unwrap_or(after.len()));
+        let mut found: Vec<(String, usize)> = uses.of("a.ts", &[line], &resolved).unwrap().into_iter().collect();
         found.sort();
         found
     }
@@ -602,6 +632,30 @@ mod tests {
             ("f.txt", "see ./a.ts\n"),
         ]);
         assert_eq!(found, away(&[("a.ts", 0), ("b.vue", 1), ("c.svelte", 2), ("d.ts", 3)]));
+    }
+
+    #[test]
+    fn starts_from_what_a_line_of_an_import_or_an_export_names_and_from_each_statement_on_a_line() {
+        let users = |a: &'static str| {
+            let found = using(&[
+                ("a.ts", a),
+                ("b.ts", "export const f = 1;\nexport const g = 2;\n"),
+                ("d.ts", "import { f } from \"./a.ts\";\ntest(() => f);\n"),
+                ("e.ts", "import { h } from \"./a.ts\";\ntest(() => h);\n"),
+                ("g.ts", "import \"./a.ts\";\ntest(() => 1);\n"),
+            ]);
+            found.into_iter().map(|(name, _)| name).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(users("export { f } from \"./b.ts\";\n|export { g as h } from \"./b.ts\";\n"), "a.ts e.ts");
+        assert_eq!(users("|export * as h from \"./b.ts\";\nexport const f = 1;\n"), "a.ts e.ts");
+        assert_eq!(users("|export * from \"./b.ts\";\nexport const h = 1;\n"), "a.ts d.ts e.ts g.ts");
+        assert_eq!(users("const f = 1;\nconst h = () => f;\nexport {\n|  f,\n};\nexport { h };\n"), "a.ts d.ts");
+        assert_eq!(users("|import { f as own } from \"./b.ts\";\nexport const f = () => own;\nexport const h = 1;\n"), "a.ts d.ts");
+        assert_eq!(users("|import \"./b.ts\";\nexport const f = 1;\n"), "a.ts d.ts e.ts g.ts");
+        assert_eq!(users("|/** The most. */ export const f = 5;\nexport const h = 1;\n"), "a.ts d.ts");
+        assert_eq!(users("|  export const f = 5;\nexport const h = 1;\n"), "a.ts d.ts");
+        assert_eq!(users("|@sealed\nexport class f {}\nexport const h = 1;\n"), "a.ts d.ts");
+        assert_eq!(users("|const f = 5; const h = 1;\nexport { f };\nexport { h };\n"), "a.ts d.ts e.ts");
     }
 
     #[test]
