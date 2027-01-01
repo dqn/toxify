@@ -112,13 +112,22 @@ test.concurrent("tries in several copies at once, and in one when the command fa
 
 describe.concurrent("tests that get in each other's way in several copies", () => {
   // Fails while another copy runs it, as a server on a fixed port does, once it ran more than `after` times.
+  // The first two runs are in two copies at once: the one that comes first goes on until the other one came, or
+  // for 30 seconds.
   const holds = (after: number, ms: number) => `import fs from "node:fs";
 import { test } from "vitest";
-test("holds", async () => {
-  const [lock, runs] = ["lock", "runs"].map((name) => process.env.TMPDIR + "/../../" + name);
+test("holds", { timeout: 40_000 }, async () => {
+  const [lock, runs, met] = ["lock", "runs", "met"].map((name) => process.env.TMPDIR + "/../../" + name);
   fs.appendFileSync(runs, "x");
-  if (fs.statSync(runs).size <= ${after}) return;
-  fs.closeSync(fs.openSync(lock, "wx"));
+  const run = fs.statSync(runs).size;
+  if (run <= ${after}) return;
+  try {
+    fs.closeSync(fs.openSync(lock, "wx"));
+  } catch (error) {
+    fs.writeFileSync(met, "");
+    throw error;
+  }
+  for (const since = Date.now(); run <= 2 && !fs.existsSync(met) && Date.now() - since < 30_000; ) await new Promise((resolve) => setTimeout(resolve, 10));
   await new Promise((resolve) => setTimeout(resolve, ${ms}));
   fs.rmSync(lock);
 });
