@@ -344,15 +344,19 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
 
   test("gives a test up early whose processes take more and more memory with a change", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
-    // With the change, the process is over what it may take after a few turns of its timer, and stops at 768 MB.
-    // The test may take longer than the usual 5 seconds, which a busy machine can need to get that far.
+    // With the change, the process is over what it may take after a few turns of its timer, and stops at 1.5 GB.
+    // It holds bytes that do not compress and keeps reading them: a machine that is short of memory puts away
+    // what is not in use, and then that does not count. The test may take longer than the usual 5 seconds, so
+    // that it is the program that gives it up.
     repo.commit({
-      "src/main.ts": `const kept = [];
-let left = 20;
+      "src/main.ts": `import { randomFillSync } from "node:crypto";
+const kept = [];
+let [left, seen] = [20, 0];
 const timer = setInterval(() => {
   left -= 1;
   if (left === 0) clearInterval(timer);
-  if (left < 0 && kept.length < 12) kept.push(new Uint8Array(64_000_000).fill(1));
+  if (left < 0 && kept.length < 24) kept.push(randomFillSync(new Uint8Array(64_000_000)));
+  for (const part of kept) for (let at = 0; at < part.length; at += 4096) seen += part[at];
 }, 50);
 `,
       "src/main.test.ts": testOf(
@@ -364,7 +368,7 @@ const timer = setInterval(() => {
       ),
     });
     const { stdout } = await repo.run(["--json", "--whole-lines", "HEAD"]);
-    const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 5);
+    const { verdict, failed } = JSON.parse(stdout).lines.find(({ line }: { line: number }) => line === 6);
     expect(verdict).toBe("killed");
     expect(failed[0].message).toMatch(/^Error: Test took more than \d+ MiB/);
   });
