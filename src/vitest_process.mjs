@@ -92,6 +92,12 @@ async function start(report, args, modules) {
   return { vitest, tests: () => (found ??= vitest.getRelevantTestSpecifications(filter)), bail: config.bail ?? 0, early };
 }
 
+/** A message as text: what a test throws can have a list or an object for one. */
+function textOf(message) {
+  if (typeof message === "string") return message;
+  return message == null ? "" : (JSON.stringify(message) ?? String(message));
+}
+
 function nameOf(test) {
   const names = [test.name];
   for (let at = test.parent; at.type === "suite"; at = at.parent) names.unshift(at.name);
@@ -103,11 +109,11 @@ const failure = ({ moduleId }, line, name, message = "") => ({ file: moduleId, l
 function failuresOf(modules) {
   const all = modules.map((module) => ({ module, tests: [...module.children.allTests()] }));
   return [
-    ...all.filter(({ tests }) => tests.length === 0).map(({ module }) => failure(module, 0, "", module.errors()[0]?.message)),
+    ...all.filter(({ tests }) => tests.length === 0).map(({ module }) => failure(module, 0, "", textOf(module.errors()[0]?.message))),
     ...all.flatMap(({ module, tests }) =>
       tests.filter((test) => test.result().state === "failed").map((test) => {
         const error = test.result().errors?.[0];
-        return failure(module, test.location?.line ?? 0, nameOf(test), error?.stack || error?.message);
+        return failure(module, test.location?.line ?? 0, nameOf(test), textOf(error?.stack || error?.message));
       }),
     ),
   ];

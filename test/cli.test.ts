@@ -656,6 +656,17 @@ describe.concurrent("karaburi", () => {
     }
   });
 
+  test("takes what a failing test throws for its message, also when that has no text for one", async ({ expect }) => {
+    using repo = new Repo(base);
+    const throws = `test("clamps", () => {\n  if (add(-1, 0) !== 0) throw { statusCode: 400, message: ["must not be negative"] };\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + throws });
+    for (const args of [["--json", "HEAD"], ["--json", "HEAD", "--", "--reporter=default"]]) {
+      const { status, stdout } = await repo.run(args);
+      expect((JSON.parse(stdout) as Json).tests).toMatchObject([{ name: "clamps", verdict: "proved", reason: expect.stringContaining("must not be negative") }]);
+      expect(status).toBe(0);
+    }
+  });
+
   test("uses ignored files and leaves them in place", async ({ expect }) => {
     using repo = new Repo({ ...base, ".gitignore": "node_modules\ndist\n.env\n" });
     repo.write({ "dist/built.js": "export const built = 1;\n", ".env": "A=1\n" });

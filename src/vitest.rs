@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use indexmap::{IndexMap, IndexSet};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::child::{Limits, Runner};
 use crate::directories::temporary_in;
@@ -62,8 +63,21 @@ pub struct Failure {
     pub file: String,
     pub line: usize,
     pub name: String,
+    #[serde(deserialize_with = "as_text")]
     pub message: String,
 }
+
+/// A message as text, whatever JSON value it is: what a test throws can have a list or an object for one.
+fn as_text<'de, D: Deserializer<'de>, T: Default + From<String>>(value: D) -> std::result::Result<T, D::Error> {
+    Ok(match Value::deserialize(value)? {
+        Value::Null => T::default(),
+        Value::String(text) => text.into(),
+        other => other.to_string().into(),
+    })
+}
+
+#[derive(Deserialize)]
+struct Message(#[serde(deserialize_with = "as_text")] Option<String>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,6 +90,7 @@ struct JsonReport {
 struct JsonFile {
     name: String,
     status: String,
+    #[serde(default, deserialize_with = "as_text")]
     message: Option<String>,
     start_time: f64,
     end_time: f64,
@@ -91,7 +106,7 @@ struct JsonTest {
     #[serde(default)]
     ancestor_titles: Vec<String>,
     status: String,
-    failure_messages: Option<Vec<Option<String>>>,
+    failure_messages: Option<Vec<Message>>,
     location: Option<JsonLocation>,
 }
 
@@ -280,7 +295,7 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>, stopp
         }
         let first = found.tests.len();
         found.tests.extend(result.assertion_results.iter().map(|test| {
-            let message = test.failure_messages.as_ref().and_then(|messages| messages.first()?.as_deref()).unwrap_or_default();
+            let message = test.failure_messages.as_ref().and_then(|messages| messages.first()?.0.as_deref()).unwrap_or_default();
             TestResult {
                 file: file.clone(),
                 line: test.location.as_ref().map_or(0, |location| location.line),
@@ -299,4 +314,27 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>, stopp
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_a_message_that_is_no_text_for_the_json_it_is() {
+        let report = r#"{"testResults":[
+            {"name":"/r/a.test.ts","status":"failed","message":"","startTime":0,"endTime":1,"assertionResults":[
+                {"fullName":"long","status":"failed","failureMessages":[["too long"],"other"],"location":{"line":3,"column":1}},
+                {"fullName":"none","status":"failed","failureMessages":[null],"location":{"line":5,"column":1}}]},
+            {"name":"/r/b.test.ts","status":"failed","message":{"code":1},"startTime":0,"endTime":1,"assertionResults":[]}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.json");
+        fs::write(&out, report).unwrap();
+        let (failed, _) = read_run(&out, Path::new("/r")).unwrap().unwrap();
+        let messages: Vec<(&str, &str)> = failed.iter().map(|failure| (failure.file.as_str(), failure.message.as_str())).collect();
+        assert_eq!(messages, [("a.test.ts", r#"["too long"]"#), ("a.test.ts", ""), ("b.test.ts", r#"{"code":1}"#)]);
+
+        let failure: Failure = serde_json::from_str(r#"{"file":"a.test.ts","line":3,"name":"long","message":["too long"]}"#).unwrap();
+        assert_eq!(failure.message, r#"["too long"]"#);
+    }
 }
