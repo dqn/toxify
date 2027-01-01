@@ -272,17 +272,20 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
   });
 
   const steps = ["a", "b", "c", "d", "e", "f"];
-  const waiting = (lock: string) => ({
+  /** Each test notes in `waits`, if that is given, which worker ran it, and how long it waited for its process. */
+  const waiting = (lock: string, waits = "") => ({
     "src/steps.ts": `export const steps = (names: string[]) => {\n${steps.map((name) => `  names.push("${name}");\n`).join("")}  return names;\n};\n`,
     "src/main.ts": 'import { steps } from "./steps.ts";\nconst [, , from, to] = process.argv;\nsetTimeout(() => console.log(steps([]).slice(Number(from), Number(to)).join()), 1500);\n',
     "src/steps.test.ts": testOf(
-      'import { execFile } from "node:child_process";\nimport { mkdirSync, rmdirSync } from "node:fs";\nimport { promisify } from "node:util";',
+      'import { execFile } from "node:child_process";\nimport { appendFileSync, mkdirSync, rmdirSync } from "node:fs";\nimport { promisify } from "node:util";',
       `const run = async (from: number, to: number) => {
+  const started = Date.now();
   ${lock && `mkdirSync("${lock}");`}
   try {
     return (await promisify(execFile)(process.execPath, ["src/main.ts", String(from), String(to)])).stdout.trim();
   } finally {
     ${lock && `rmdirSync("${lock}");`}
+    ${waits && `appendFileSync(${JSON.stringify(waits)}, process.pid + " " + (Date.now() - started) + "\\n");`}
   }
 };
 test("starts", async () => expect(await run(0, 2)).toBe("a,b"));
@@ -296,13 +299,19 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
 
   test("spreads tests that wait for other processes over many workers", async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
-    repo.commit(waiting(""));
+    const noted = `${repo.dir}-waits`;
+    repo.commit(waiting("", noted));
     const started = performance.now();
     const { stdout, stderr } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
+    const took = performance.now() - started;
     expect(linesOf(stdout)).toMatchObject(said);
     expect(stderr).toContain("over many workers");
-    // One after another, the tests alone wait for more than 25 seconds.
-    expect(performance.now() - started).toBeLessThan(15_000);
+    const waits = fs.readFileSync(noted, "utf8").trim().split("\n").map((line) => line.split(" ").map(Number) as [number, number]);
+    // One after another, one worker runs each of the 3 tests several times, and the run takes longer than the
+    // tests wait in all.
+    const most = Math.max(...waits.map(([worker]) => waits.filter(([other]) => other === worker).length));
+    expect(most).toBeLessThanOrEqual(3);
+    expect(took).toBeLessThan(waits.reduce((sum, [, waited]) => sum + waited, 0));
   });
 
   test("does not trust many workers at once with tests that fail beside themselves", async ({ expect }) => {
