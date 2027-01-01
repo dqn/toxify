@@ -7,6 +7,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
+use oxc_syntax::scope::ScopeFlags;
 
 use crate::paths::{normalize, text as path_text};
 use crate::syntax::parse;
@@ -38,6 +39,9 @@ struct Part {
     loads: Vec<String>,
     /// The patterns of more that it loads, as `import.meta.glob` takes them.
     patterns: Vec<String>,
+    /// The names that the module declares itself and that a call can change while this loads: it is made on
+    /// them, as `a.b()` is on `a`, or they are given to it.
+    touches: Vec<String>,
 }
 
 /// What a module declares, and what that uses.
@@ -64,7 +68,8 @@ struct Module {
 }
 
 /// Tells which files use a piece of code, going by the names in the modules of a repository. It takes
-/// what a declaration makes at load for what only those use who name it.
+/// what a declaration makes at load for what only those use who name it, or a name of the module that a
+/// call there can change.
 pub struct Uses {
     modules: HashMap<String, Module>,
     /// The file that each link leads to.
@@ -261,7 +266,7 @@ impl Uses {
         loop {
             for (part, used) in module.parts.iter().zip(&used) {
                 if *used {
-                    names.extend(part.declares.iter().cloned());
+                    names.extend(part.declares.iter().chain(&part.touches).cloned());
                 }
             }
             let mut has_more = false;
@@ -357,6 +362,12 @@ fn module_of(file: &str, text: &str) -> Option<Module> {
     for part in &module.parts {
         module.loads.extend(part.loads.iter().cloned());
     }
+    // A call on what another module gives changes it for more than those that use it here.
+    let own: HashSet<&String> =
+        module.parts.iter().flat_map(|part| &part.declares).filter(|name| !module.imports.contains_key(*name)).collect();
+    let touched = |part: &Part| part.touches.iter().filter(|name| own.contains(name)).cloned().collect();
+    let touched: Vec<Vec<String>> = module.parts.iter().map(touched).collect();
+    module.parts.iter_mut().zip(touched).for_each(|(part, touched)| part.touches = touched);
     let imported = module.imports.values().map(|(load, _)| load).chain(module.passes_on.iter().map(|(_, load, _)| load));
     module.loads.extend(imported.cloned().collect::<Vec<_>>());
     Some(module)
@@ -429,7 +440,7 @@ fn read(statement: &Statement, module: &mut Module) {
                 module.actual.append(&mut names.actual);
             }
             let declares = declared(statement, module);
-            part = Part { declares, uses: names.uses, loads: names.loads, patterns: names.patterns, ..part };
+            part = Part { declares, uses: names.uses, loads: names.loads, patterns: names.patterns, touches: names.touches, ..part };
         }
     }
     module.parts.push(part);
@@ -536,6 +547,19 @@ struct Names {
     patterns: Vec<String>,
     /// The modules it loads with `vi.importActual`.
     actual: Vec<String>,
+    /// The names that a call is made on or given outside of a function, which runs when the module loads.
+    touches: Vec<String>,
+    /// How many functions are around the code.
+    depth: usize,
+}
+
+/// The name that a call is made on, as `a` in `a.b.c()` and in `a.b().c()`.
+fn receiver<'s>(callee: &'s Expression) -> Option<&'s str> {
+    match callee.as_member_expression()?.object().get_inner_expression() {
+        Expression::Identifier(name) => Some(name.name.as_str()),
+        Expression::CallExpression(call) => receiver(&call.callee),
+        other => receiver(other),
+    }
 }
 
 impl<'a> Visit<'a> for Names {
@@ -548,6 +572,18 @@ impl<'a> Visit<'a> for Names {
     fn visit_ts_type(&mut self, _: &TSType<'a>) {}
 
     fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'a>) {}
+
+    fn visit_function(&mut self, node: &Function<'a>, flags: ScopeFlags) {
+        self.depth += 1;
+        walk::walk_function(self, node, flags);
+        self.depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
+        self.depth += 1;
+        walk::walk_arrow_function_expression(self, node);
+        self.depth -= 1;
+    }
 
     fn visit_import_expression(&mut self, node: &ImportExpression<'a>) {
         self.load(&node.source, true);
@@ -571,16 +607,27 @@ impl<'a> Visit<'a> for Names {
                 self.actual.push(text_of(first));
             }
         }
+        self.touch(receiver(&node.callee), &node.arguments);
         walk::walk_call_expression(self, node);
     }
 
     fn visit_new_expression(&mut self, node: &NewExpression<'a>) {
         node.arguments.first().and_then(Argument::as_expression).into_iter().for_each(|first| self.load(first, false));
+        self.touch(None, &node.arguments);
         walk::walk_new_expression(self, node);
     }
 }
 
 impl Names {
+    /// Note what a call is made on and the names it is given, unless it is in a function, which runs later.
+    fn touch(&mut self, receiver: Option<&str>, arguments: &[Argument]) {
+        let given = arguments.iter().filter_map(|argument| match argument.as_expression()? {
+            Expression::Identifier(name) => Some(name.name.as_str()),
+            _ => None,
+        });
+        self.touches.extend(receiver.into_iter().chain(given).filter(|_| self.depth == 0).map(str::to_owned));
+    }
+
     /// Take what names a module that the code loads. Unless that is sure, as it is in `import()`, it has to
     /// look like a path, or like a name that a package has for a file of its own.
     fn load(&mut self, name: &Expression, is_sure: bool) {
@@ -765,6 +812,26 @@ mod tests {
         assert_eq!(users("|  export const f = 5;\nexport const h = 1;\n"), "a.ts d.ts");
         assert_eq!(users("|@sealed\nexport class f {}\nexport const h = 1;\n"), "a.ts d.ts");
         assert_eq!(users("|const f = 5; const h = 1;\nexport { f };\nexport { h };\n"), "a.ts d.ts e.ts");
+    }
+
+    #[test]
+    fn takes_a_call_at_load_to_change_the_names_of_the_module_that_it_is_made_on_or_given() {
+        let users = |rest: &str| {
+            let a: &'static str = format!("export const app = make();\nexport const other = 1;\n{rest}\n").leak();
+            let found = using(&[
+                ("a.ts", a),
+                ("d.ts", "import { app } from \"./a.ts\";\ntest(() => app);\n"),
+                ("e.ts", "import { other } from \"./a.ts\";\ntest(() => other);\n"),
+            ]);
+            found.into_iter().map(|(name, _)| name).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(users("const routes = app.get(() => |1);\nexport type Routes = typeof routes;"), "a.ts d.ts");
+        assert_eq!(users("const routes = app.use(one).routes.get(() => |1);"), "a.ts d.ts");
+        assert_eq!(users("const stop = listen(app, () => |1);"), "a.ts d.ts");
+        assert_eq!(users("const run = () => |1;\nconst stop = new Server(app).get(run);"), "a.ts d.ts");
+        // It runs later, if at all.
+        assert_eq!(users("const later = () => app.get(() => |1);"), "a.ts");
+        assert_eq!(users("const made = make(() => |1);"), "a.ts");
     }
 
     #[test]

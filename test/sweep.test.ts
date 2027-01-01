@@ -63,6 +63,12 @@ export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", impor
       "src/config.ts": `export const config = {\n  most: ${most},\n};\nexport const load = () => "real";\n`,
       "src/barrel.ts": `export { clamp } from "./${most === 5 ? "kept" : "old"}.ts";\n`,
       "src/most.ts": `/** The most there can be. */ export const most = ${most};\n`,
+      "src/routes.ts": `export const app = { routes: new Map<string, (n: number) => number>(), get(path: string, run: (n: number) => number) { return this.routes.set(path, run); } };
+const routes = app.get("/clamp", (n) => {
+  if (n > 5) return ${most};
+  return n;
+});
+export type Routes = typeof routes;\n`,
     });
     using repo = new Repo({
       ".gitignore": "node_modules\nsrc/made/\n",
@@ -80,6 +86,7 @@ export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", impor
       "src/old.ts": clamp(5),
       "src/barrel.test.ts": user('import { clamp } from "./barrel.ts";', "clamp(9)"),
       "src/most.test.ts": user('import { most } from "./most.ts";', "most"),
+      "src/routes.test.ts": user('import { app } from "./routes.ts";', 'app.routes.get("/clamp")!(9)'),
       "src/real.test.ts": user(
         'import { vi } from "vitest";\nvi.mock("./real.ts", () => ({ clamp: vi.fn(() => 0) }));\nconst real = await vi.importActual<typeof import("./real.ts")>("./real.ts");',
         "real.clamp(9)",
@@ -91,7 +98,7 @@ export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", impor
     repo.commit({ ...sources(5), "src/other.test.ts": testOf("", 'test("is", () => expect(2).toBe(2));') });
 
     const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "--far", "HEAD"]);
-    const first = ["src/barrel.ts:1", "src/most.ts:1"];
+    const first = ["src/barrel.ts:1", "src/most.ts:1", "src/routes.ts:3"];
     const second = ["index.ts:2", ...["config", "globbed", "ignored", "linked", "named", "real", "shown"].map((name) => `src/${name}.ts:2`)];
     expect(verdicts(stdout)).toEqual(Object.fromEntries([...first, ...second].map((line) => [line, "killed"])));
   });
