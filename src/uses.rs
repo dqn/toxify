@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::Path;
 
 use indexmap::IndexSet;
@@ -8,7 +9,7 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 use crate::paths::{normalize, text as path_text};
-use crate::syntax::{is_parsed, parse};
+use crate::syntax::parse;
 use crate::task::{cores, spread};
 use crate::text::{distinct, pattern};
 
@@ -66,6 +67,8 @@ struct Module {
 /// what a declaration makes at load for what only those use who name it.
 pub struct Uses {
     modules: HashMap<String, Module>,
+    /// The file that each link leads to.
+    links: HashMap<String, String>,
 }
 
 /// A name that a module gives to others, or None for what it does when it loads.
@@ -88,29 +91,52 @@ enum Mocked {
 impl Uses {
     /// Read the modules, given by their names in `root`.
     pub fn read(root: &Path, files: &[String]) -> Self {
-        let mut own = Self { modules: HashMap::new() };
+        let mut own = Self { modules: HashMap::new(), links: HashMap::new() };
         own.add(root, files);
         own
     }
 
     pub fn has(&self, file: &str) -> bool {
-        self.modules.contains_key(file)
+        self.modules.contains_key(file) || self.links.contains_key(file)
     }
 
-    /// Read more modules, and the files in other languages that they load by a path, such as `.vue` files.
+    /// Read more modules, and the files that those load by a path although they were not given: files in other
+    /// languages, such as `.vue` files, and files that Git ignores. A link is the file that it leads to.
     pub fn add(&mut self, root: &Path, files: &[String]) {
-        let read = |file: &String| {
-            let text = std::fs::read_to_string(root.join(file)).ok();
-            // One that cannot be read uses nothing.
-            (file.clone(), text.map(|text| module_of(file, &text).unwrap_or_else(|| unparsed(&text))).unwrap_or_default())
+        let whole = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+        // A file with the one in the root that it leads to, when it is a link, or in a directory that is one.
+        let with_real = |file: String| {
+            let real = fs::canonicalize(root.join(&file)).ok().and_then(|real| Some(path_text(real.strip_prefix(&whole).ok()?)));
+            let real = real.filter(|real| *real != file);
+            (file, real)
         };
+        let read = |file: &String| {
+            let (file, real) = if root.join(file).is_symlink() { with_real(file.clone()) } else { (file.clone(), None) };
+            let text = real.is_none().then(|| fs::read_to_string(root.join(&file)).ok()).flatten();
+            // One that cannot be read uses nothing.
+            let module = text.map(|text| module_of(&file, &text).unwrap_or_else(|| unparsed(&text))).unwrap_or_default();
+            (file, real, module)
+        };
+        let is_there = |name: &str| !name.starts_with("..") && !name.contains("node_modules/") && root.join(name).is_file();
         let mut files = files.to_vec();
         while !files.is_empty() {
-            let modules = spread(&files, cores(), read);
-            let loaded = modules.iter().flat_map(|(file, module)| module.loads.iter().filter_map(|load| path_of(file, load)));
-            let others: Vec<String> = loaded.filter(|path| !is_parsed(path) && !path.starts_with("..")).collect();
-            self.modules.extend(modules);
-            files = distinct(others.iter().filter(|path| !self.has(path) && root.join(path.as_str()).is_file()));
+            // More files to read, each with what it leads to.
+            let mut more: Vec<(String, Option<String>)> = Vec::new();
+            for (file, real, module) in spread(&files, cores(), read) {
+                match real {
+                    Some(_) => more.push((file, real)),
+                    None => drop(self.modules.insert(file, module)),
+                }
+            }
+            let loaded = |file: &String| -> Vec<(String, Option<String>)> {
+                let loads = self.modules.get(file).into_iter().flat_map(|module| &module.loads);
+                let unknown = loads.filter_map(|load| path_of(file, load)).filter(|path| self.named(path).is_none());
+                let found = unknown.filter_map(|path| standing_for(&path, |name| is_there(name).then(|| name.to_owned())));
+                found.map(with_real).collect()
+            };
+            more.extend(spread(&files, cores(), loaded).into_iter().flatten());
+            files = distinct(more.iter().map(|(file, real)| real.as_ref().unwrap_or(file)).filter(|file| !self.has(file)));
+            self.links.extend(more.into_iter().filter_map(|(file, real)| Some((file, real?))));
         }
     }
 
@@ -259,17 +285,32 @@ impl Uses {
 
     /// The file that a module loads by a name.
     fn target<'s>(&'s self, file: &str, load: &str, resolved: &'s HashMap<(String, String), String>) -> Option<&'s str> {
-        let Some(path) = path_of(file, load) else {
-            return resolved.get(&(load.to_owned(), file.to_owned())).map(String::as_str);
-        };
-        let known = |name: &str| self.modules.get_key_value(name).map(|(name, _)| name.as_str());
-        let bare = path.rsplit_once('.').filter(|(_, end)| matches!(*end, "js" | "mjs" | "cjs" | "jsx")).map(|(bare, _)| bare);
-        let endings = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "jsx"];
-        known(&path)
-            .or_else(|| endings.iter().find_map(|end| known(&format!("{path}.{end}"))))
-            .or_else(|| bare.and_then(|bare| endings.iter().find_map(|end| known(&format!("{bare}.{end}")))))
-            .or_else(|| endings.iter().find_map(|end| known(&format!("{path}/index.{end}"))))
+        match path_of(file, load) {
+            Some(path) => self.named(&path),
+            None => resolved.get(&(load.to_owned(), file.to_owned())).map(|name| self.links.get(name).unwrap_or(name).as_str()),
+        }
     }
+
+    /// The module that a path in the root stands for.
+    fn named(&self, path: &str) -> Option<&str> {
+        standing_for(path, |name| {
+            let name = self.links.get(name).map_or(name, String::as_str);
+            self.modules.get_key_value(name).map(|(name, _)| name.as_str())
+        })
+    }
+}
+
+/// What `known` has for the first of the names that a path can stand for: the file itself, one with an ending
+/// in place of none or of that of JavaScript, or the `index` file of a directory.
+fn standing_for<T>(path: &str, known: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let bare = path.rsplit_once('.').filter(|(_, end)| matches!(*end, "js" | "mjs" | "cjs" | "jsx")).map(|(bare, _)| bare);
+    let endings = ["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "jsx"];
+    // The root is a directory without a name.
+    let directory = || if path.is_empty() { String::new() } else { format!("{path}/") };
+    known(path)
+        .or_else(|| endings.iter().find_map(|end| known(&format!("{path}.{end}"))))
+        .or_else(|| bare.and_then(|bare| endings.iter().find_map(|end| known(&format!("{bare}.{end}")))))
+        .or_else(|| endings.iter().find_map(|end| known(&format!("{}index.{end}", directory()))))
 }
 
 /// The path in the root that a module names another file by, unless it names it another way.
@@ -573,18 +614,23 @@ impl Names {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
+    use crate::syntax::is_parsed;
 
-    /// The files that use the code from `|` to the end of the line in `a.ts`. It is given the ones in JavaScript
-    /// and TypeScript.
+    /// The files that use the code from `|` to the end of the line in `a.ts`. A text after `->` is what a link leads
+    /// to. It is given the files in JavaScript and TypeScript that are not in `made`, as if Git ignored that.
     fn using(files: &[(&str, &str)]) -> Vec<(String, usize)> {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
-            fs::write(dir.path().join(name), text.replace('|', "")).unwrap();
+            let file = dir.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            match text.strip_prefix("->") {
+                Some(target) => std::os::unix::fs::symlink(target, file).unwrap(),
+                None => fs::write(file, text.replace('|', "")).unwrap(),
+            }
         }
-        let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).filter(|name| is_parsed(name)).collect();
+        let is_given = |name: &String| is_parsed(name) && !name.starts_with("made/");
+        let names: Vec<String> = files.iter().map(|(name, _)| (*name).to_owned()).filter(is_given).collect();
         let uses = Uses::read(dir.path(), &names);
         let resolve = |(name, by): (String, String)| {
             let file = format!("{}.ts", name.strip_prefix("#/").or_else(|| name.strip_prefix("$lib/"))?);
@@ -663,6 +709,25 @@ mod tests {
         ]);
         let users: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(users, ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts", "g.ts", "h.ts", "j.vue", "k.ts"]);
+    }
+
+    #[test]
+    fn finds_the_file_that_a_path_stands_for_where_git_does_not_list_it() {
+        let found = using(&[
+            ("a.ts", A),
+            ("index.ts", "export { f } from \"./a.ts\";\n"),
+            ("test/b.ts", "import { f } from \"..\";\ntest(() => f());\n"),
+            ("made/c.ts", "export { f } from \"../a.ts\";\n"),
+            ("d.ts", "import { f } from \"./made/c.js\";\ntest(() => f());\n"),
+            ("link.ts", "->a.ts"),
+            ("e.ts", "import { f } from \"./link.ts\";\ntest(() => f());\n"),
+            ("linked", "->made"),
+            ("g.ts", "import { f } from \"./linked/c.ts\";\ntest(() => f());\n"),
+            ("h.ts", "import { f } from \"./made/node_modules/i.ts\";\ntest(() => f());\n"),
+            ("made/node_modules/i.ts", "export { f } from \"../../a.ts\";\n"),
+        ]);
+        let users = [("a.ts", 0), ("d.ts", 2), ("e.ts", 1), ("g.ts", 2), ("index.ts", 1), ("made/c.ts", 1), ("test/b.ts", 2)];
+        assert_eq!(found, away(&users));
     }
 
     #[test]
