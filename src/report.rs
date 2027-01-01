@@ -4,10 +4,14 @@ use std::fs;
 
 use indexmap::IndexMap;
 
+use crate::args::{Spec, flag, parse};
 use crate::errors::{Error, Result, print};
 use crate::git::Git;
 use crate::log::{LogRecord, LoggedTest};
+use crate::tests_added::HELP;
 use crate::verdict::Verdict;
+
+const SPECS: &[Spec] = &[flag("help")];
 
 #[derive(Debug, PartialEq)]
 struct Followed {
@@ -109,7 +113,13 @@ fn read_records(text: &str) -> serde_json::Result<Vec<LogRecord>> {
 
 /// Print what came of the tests that the runs in a log judged.
 pub fn print_report(given: &[String]) -> Result<i32> {
-    let [file] = given else { return Err(Error::Usage("report takes the file that --log wrote".to_owned())) };
+    let args = parse(SPECS, given)?;
+    if args.has("help") {
+        print(&format!("{HELP}\n"));
+        return Ok(0);
+    }
+    let files: Vec<_> = args.positionals.iter().chain(args.rest.iter().flatten()).collect();
+    let [file] = files[..] else { return Err(Error::Usage("report takes the file that --log wrote".to_owned())) };
     let text = fs::read_to_string(file).map_err(|error| Error::cannot_read(file, error))?;
     let records = read_records(&text).map_err(|error| Error::cannot_read(file, error))?;
     let known = RefCell::new(HashMap::new());
