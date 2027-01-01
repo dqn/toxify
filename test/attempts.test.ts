@@ -63,7 +63,8 @@ describe.concurrent("toxify lines without a command", () => {
     expect(lines.map(({ line, verdict, uncovered }) => [line, verdict, uncovered ?? false])).toEqual([[3, "survived", true], [5, "killed", false], [8, "survived", true]]);
   });
 
-  test("finds each test that imports the file, whichever copy looks for it", async ({ expect }) => {
+  // It runs 16 test files many times, which takes far longer while other tests run.
+  test("finds each test that imports the file, whichever copy looks for it", { timeout: 180_000 }, async ({ expect }) => {
     const all = Array.from({ length: 16 }, (_, at) => at + 1);
     const testOfOne = (at: number) => [`src/${"abcd"[at % 4]}/${at}/one.test.ts`, `import { expect, test } from "vitest";\nimport { n${at} } from "../../many.ts";\ntest("is", () => {\n  expect(n${at}).toBe(${at});\n});\n`];
     const many = all.map((at) => `export const n${at} = ${at};\n`).join("");

@@ -64,7 +64,8 @@ function starts(repo: Repo): number {
 
 describe.concurrent("toxify lines with a Vitest that it keeps", () => {
   for (const [name, options] of [["isolated", ""], ["shared", "isolate: false, maxWorkers: 1"], ["threads", 'pool: "threads"'], ["vmThreads", 'pool: "vmThreads"']] as const) {
-    test(`gives what a new one for each run gives (${name})`, async ({ expect }) => {
+    // It starts Vitest once for each line, which takes far longer while other tests run.
+    test(`gives what a new one for each run gives (${name})`, { timeout: 180_000 }, async ({ expect }) => {
       using repo = new Repo({ ...files, "vitest.config.ts": CONFIG(options) });
       const args = ["--jobs", "1", "--json", "src/a.ts:1-7", "--", "vitest", "run", "src"];
       const kept = await repo.run(["lines", ...args]);

@@ -314,7 +314,8 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     expect(took).toBeLessThan(waits.reduce((sum, [, waited]) => sum + waited, 0));
   });
 
-  test("does not trust many workers at once with tests that fail beside themselves", async ({ expect }) => {
+  // Its tests wait for more than 30 seconds one after another, which leaves little of the usual time while other tests run.
+  test("does not trust many workers at once with tests that fail beside themselves", { timeout: 180_000 }, async ({ expect }) => {
     using repo = new Repo({ "a.txt": "" });
     repo.commit(waiting("lock"));
     const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "HEAD", "--keep", "src/main.ts"]);
