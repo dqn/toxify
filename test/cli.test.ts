@@ -262,6 +262,15 @@ describe.concurrent("karaburi", () => {
     expect(status).toBe(0);
   });
 
+  test("tells the tests their directory without a slash at the end", async ({ expect }) => {
+    using repo = new Repo(base);
+    const seen = path.join(repo.tmp, "seen");
+    const notes = `import { writeFileSync } from "node:fs";\ntest("notes", () => {\n  writeFileSync(${JSON.stringify(seen)}, String(process.env.PWD));\n  expect(add(-1, 0)).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + notes });
+    await repo.run(["HEAD"]);
+    expect(fs.readFileSync(seen, "utf8")).toMatch(/\/karaburi-[^/]+$/);
+  });
+
   test("does not count a test that fails with the change too", async ({ expect }) => {
     using repo = new Repo(base);
     const broken = `test("needs a server", () => {\n  expect(add(-1, 0)).toBe(7);\n});\n`;

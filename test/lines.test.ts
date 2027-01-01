@@ -174,6 +174,15 @@ describe.concurrent("karaburi lines", () => {
     }
   });
 
+  test("tells a command its directory without a slash at the end", async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "1\n", "b/c.txt": "1\n" });
+    const isThere = ["sh", "-c", 'test "$PWD" = "$(pwd -P)"'];
+    const root = await repo.run(["lines", "--json", "a.txt:1", "--", ...isThere]);
+    expect(verdicts(root.stdout)).toEqual({ "a.txt:1": "survived" });
+    const inside = await repo.run(["lines", "--json", "c.txt:1", "--", ...isThere], "b");
+    expect(verdicts(inside.stdout)).toEqual({ "b/c.txt:1": "survived" });
+  });
+
   test("leaves a path that only starts like the checkout's alone", async ({ expect }) => {
     using repo = new Repo({ "x.txt": "1\n" });
     const beside = `${repo.dir}-beside`;

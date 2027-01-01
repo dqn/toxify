@@ -18,7 +18,7 @@ use crate::directories::temporary_in;
 use crate::errors::{Result, log};
 use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
 use crate::memory::{Memory, Recalled};
-use crate::paths::{find_up, name_in, text};
+use crate::paths::{directory_in, find_up, name_in, text};
 use crate::probe::{Probe, probed};
 use crate::sweep::{self, Load, Notes, Pair, Plan, Spread, Swept};
 use crate::switched::switched;
@@ -379,7 +379,7 @@ impl Bench {
         if shared.is_vitest {
             copy.record()?;
         }
-        let cwd = copy.dir.join(&shared.directory);
+        let cwd = directory_in(&copy.dir, &shared.directory);
         let bin = find_up(&cwd, "node_modules/.bin");
         let env = bin.map(|bin| ("PATH".to_owned(), format!("{}:{}", bin.display(), env::var_os("PATH").unwrap_or_default().display())));
         let env = env.into_iter().chain([temporary_in(&copy.dir)]).collect();

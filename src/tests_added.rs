@@ -14,7 +14,7 @@ use crate::describe_tests::{describe, json, notices};
 use crate::errors::{Error, Result, log, print};
 use crate::files::is_e2e;
 use crate::log::{LogRecord, append_log, iso, logged_tests};
-use crate::paths::text as path_text;
+use crate::paths::{directory_in, text as path_text};
 use crate::verdict::{Judged, Verdict};
 use crate::vitest::require_vitest;
 
@@ -112,7 +112,7 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
     let vitest_args = args.rest.as_deref().unwrap_or_default();
     let directory = here.directory();
     let root = listing.directory(&directory)?;
-    let cwd = root.join(&directory);
+    let cwd = directory_in(&root, &directory);
     // Without it, each run says what is wrong.
     let kept = Kept::load(&runner, (&root, &cwd), &here.cwd, &change, vitest_args).ok().flatten();
     let copy = thread::scope(|scope| {

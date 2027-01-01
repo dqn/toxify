@@ -34,6 +34,12 @@ pub fn relative(from: &Path, to: &Path) -> PathBuf {
     found
 }
 
+/// The directory in `root` that a relative path names: `root` itself for an empty one, without the slash
+/// that joining adds to its end.
+pub fn directory_in(root: &Path, directory: &Path) -> PathBuf {
+    if directory.as_os_str().is_empty() { root.to_owned() } else { root.join(directory) }
+}
+
 pub fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -93,6 +99,13 @@ mod tests {
             let found = relative(Path::new(from), Path::new(to));
             assert_eq!(found, Path::new(way), "{from} to {to}");
             assert_eq!(is_outside(&found), way.starts_with(".."));
+        }
+    }
+
+    #[test]
+    fn names_a_directory_in_a_root_without_a_slash_at_the_end() {
+        for (directory, named) in [("", "/a"), ("b/c", "/a/b/c")] {
+            assert_eq!(text(&directory_in(Path::new("/a"), Path::new(directory))), named);
         }
     }
 
