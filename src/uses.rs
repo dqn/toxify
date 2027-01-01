@@ -51,8 +51,12 @@ struct Module {
     passes_on: Vec<(Option<String>, String, Taken)>,
     /// Every module that it loads.
     loads: IndexSet<String>,
-    /// The modules that a test file puts something else in place of: the names, or None for all of them.
+    /// The modules that a test file puts something else in place of.
     mocks: Vec<(String, Mocked)>,
+    /// The modules that it loads as they are, whatever is in place of them.
+    actual: Vec<String>,
+    /// The names of its top level that are functions or classes.
+    functions: HashSet<String>,
     /// Whether it is taken to use all that it loads, and to give that to every module that loads it: one in
     /// another language, such as a `.vue` file, or one that does not parse.
     uses_all: bool,
@@ -70,8 +74,16 @@ type Given = (String, Option<String>);
 /// Where a part of a text starts and ends.
 pub type Range = (usize, usize);
 
-/// The names that a mock puts something else in place of, or None for all of them.
-type Mocked = Option<HashSet<String>>;
+/// What a mock puts something else in place of.
+#[derive(Debug)]
+enum Mocked {
+    /// All that the module gives, which does not load.
+    All,
+    /// These names, beside what the module gives by itself.
+    Names(HashSet<String>),
+    /// The functions and classes, as a mock without a factory does. The module loads, and its other values stay.
+    Functions,
+}
 
 impl Uses {
     /// Read the modules, given by their names in `root`.
@@ -137,8 +149,11 @@ impl Uses {
         let mocking: Vec<(&String, HashMap<&str, &Mocked>)> = found
             .keys()
             .map(|name| {
-                let mocks = self.modules[name].mocks.iter();
-                (name, mocks.filter_map(|(load, names)| Some((self.target(name, load, resolved)?, names))).collect())
+                let module = &self.modules[name];
+                let actual: Vec<&str> = module.actual.iter().filter_map(|load| self.target(name, load, resolved)).collect();
+                let mocks = module.mocks.iter().filter_map(|(load, mocked)| Some((self.target(name, load, resolved)?, mocked)));
+                // The real one is there too then.
+                (name, mocks.filter(|(target, _)| !actual.contains(target)).collect())
             })
             .filter(|(_, mocks): &(_, HashMap<_, _>)| mocks.keys().any(|mocked| found.contains_key(*mocked)))
             .collect();
@@ -171,12 +186,16 @@ impl Uses {
                 continue;
             }
             let (from, name) = given;
-            let is_mocked = |names: &Mocked| match (names, &name) {
-                (None, _) => true,
-                (Some(names), Some(name)) => names.contains(name),
-                (Some(_), None) => false,
+            let is_mocked = |mocked: &Mocked| match (mocked, &name) {
+                (Mocked::All, _) => true,
+                (Mocked::Names(names), Some(name)) => names.contains(name),
+                (Mocked::Functions, Some(name)) => {
+                    let giving = &self.modules[&from];
+                    giving.exports.get(name).is_some_and(|local| giving.functions.contains(local))
+                }
+                (_, None) => false,
             };
-            if mocks.get(from.as_str()).is_some_and(|names| is_mocked(names)) {
+            if mocks.get(from.as_str()).is_some_and(|mocked| is_mocked(mocked)) {
                 continue;
             }
             let away = found[&from] + 1;
@@ -366,6 +385,7 @@ fn read(statement: &Statement, module: &mut Module) {
                 factory.into_iter().for_each(|factory| names.visit_expression(factory));
             } else {
                 names.visit_statement(statement);
+                module.actual.append(&mut names.actual);
             }
             let declares = declared(statement, module);
             part = Part { declares, uses: names.uses, loads: names.loads, patterns: names.patterns, ..part };
@@ -390,7 +410,7 @@ fn mock_of<'s, 'a>(statement: &'s Statement<'a>) -> Option<(String, Mocked, Opti
     };
     let Expression::StringLiteral(load) = load else { return None };
     let load = text_of(load);
-    let Some(factory) = call.arguments.get(1) else { return Some((load, None, None)) };
+    let Some(factory) = call.arguments.get(1) else { return Some((load, Mocked::Functions, None)) };
     let factory = factory.as_expression()?;
     let Expression::ArrowFunctionExpression(function) = factory else { return None };
     let Expression::ObjectExpression(object) = function.body.as_expression()?.without_parentheses() else { return None };
@@ -403,24 +423,35 @@ fn mock_of<'s, 'a>(statement: &'s Statement<'a>) -> Option<(String, Mocked, Opti
             _ => return None,
         }
     }
-    Some((load, has_others.then_some(names), Some(factory)))
+    Some((load, if has_others { Mocked::Names(names) } else { Mocked::All }, Some(factory)))
 }
 
-/// The names that a statement declares, of which it notes the exported ones.
+/// Whether a value is a function or a class.
+fn is_function(value: &Expression) -> bool {
+    let value = value.get_inner_expression();
+    matches!(value, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) | Expression::ClassExpression(_))
+}
+
+/// The names that a statement declares, of which it notes the exported ones, and the functions and classes.
 fn declared(statement: &Statement, module: &mut Module) -> Vec<String> {
-    let of = |declaration: &Declaration| -> Vec<String> {
-        match declaration {
+    let of = |declaration: &Declaration, module: &mut Module| -> Vec<String> {
+        let (names, are_functions): (Vec<String>, bool) = match declaration {
             Declaration::VariableDeclaration(variables) => {
                 let mut bound = Bound::default();
                 variables.declarations.iter().for_each(|one| bound.visit_binding_pattern(&one.id));
-                bound.0
+                (bound.0, variables.declarations.iter().all(|one| one.init.as_ref().is_some_and(is_function)))
             }
-            other => other.id().map(|id| id.name.to_string()).into_iter().collect(),
-        }
+            other => {
+                let are_functions = matches!(other, Declaration::FunctionDeclaration(_) | Declaration::ClassDeclaration(_));
+                (other.id().map(|id| id.name.to_string()).into_iter().collect(), are_functions)
+            }
+        };
+        module.functions.extend(names.iter().filter(|_| are_functions).cloned());
+        names
     };
     match statement {
         Statement::ExportDeclaration(export) => {
-            let names = of(&export.declaration);
+            let names = of(&export.declaration, module);
             module.exports.extend(names.iter().map(|name| (name.clone(), name.clone())));
             names
         }
@@ -431,10 +462,17 @@ fn declared(statement: &Statement, module: &mut Module) -> Vec<String> {
                 _ => None,
             };
             let own = own.map(|id| id.name.to_string());
+            let is_declared = matches!(
+                &export.declaration,
+                ExportDefaultDeclarationKind::FunctionDeclaration(_) | ExportDefaultDeclarationKind::ClassDeclaration(_)
+            );
+            if is_declared || export.declaration.as_expression().is_some_and(is_function) {
+                module.functions.insert("default".to_owned());
+            }
             module.exports.insert("default".to_owned(), "default".to_owned());
             ["default".to_owned()].into_iter().chain(own).collect()
         }
-        statement => statement.as_declaration().map(of).unwrap_or_default(),
+        statement => statement.as_declaration().map(|declaration| of(declaration, module)).unwrap_or_default(),
     }
 }
 
@@ -455,6 +493,8 @@ struct Names {
     uses: HashSet<String>,
     loads: Vec<String>,
     patterns: Vec<String>,
+    /// The modules it loads with `vi.importActual`.
+    actual: Vec<String>,
 }
 
 impl<'a> Visit<'a> for Names {
@@ -484,7 +524,11 @@ impl<'a> Visit<'a> for Names {
             };
             patterns.into_iter().for_each(|pattern| self.pattern(pattern));
         } else if let Some(first) = first {
-            self.load(first, matches!(node.callee_name(), Some("require" | "importActual" | "importMock" | "doMock")));
+            let name = node.callee_name();
+            self.load(first, matches!(name, Some("require" | "importActual" | "importMock" | "doMock")));
+            if let (Some("importActual"), Expression::StringLiteral(first)) = (name, first) {
+                self.actual.push(text_of(first));
+            }
         }
         walk::walk_call_expression(self, node);
     }
@@ -673,6 +717,30 @@ mod tests {
         assert!(test("vi.mock(\"./a.ts\", { spy: true });"));
         assert!(test("vi.mock(\"./a.ts\", async () => {\n  const own = await make();\n  return own;\n});"));
         assert!(test("vi.mock(\"./b.ts\", () => ({ b: () => all.f() }));\nimport * as all from \"./a.ts\";"));
+        assert!(test("vi.mock(\"./a.ts\", () => ({ f: vi.fn() }));\nconst real = await vi.importActual(\"./a\");"));
+    }
+
+    #[test]
+    fn takes_a_mock_without_a_factory_to_keep_what_is_not_a_function_or_a_class() {
+        let a = "export const most = { n: |1 };\nexport const f = () => most.n;\nexport function g() { return most.n; }\n\
+                 export class K { n = most.n; }\nexport default () => most.n;\n";
+        let test = |a: &'static str, imported: &str, mock: &str| {
+            let test: &'static str = format!("import {imported} \"./a.ts\";\n{mock}\ntest(() => 1);\n").leak();
+            using(&[("a.ts", a), ("d.ts", test)]).iter().any(|(name, _)| name == "d.ts")
+        };
+        let (mock, other) = ("vi.mock(\"./a.ts\");", "vi.mock(\"./a.ts\", () => ({}));");
+        assert!(test(a, "{ most } from", mock));
+        assert!(test(a, "* as all from", mock));
+        assert!(!test(a, "{ most } from", other));
+        for imported in ["{ f } from", "{ g } from", "{ K } from", "made from"] {
+            assert!(!test(a, imported, mock), "{imported}");
+        }
+        // The module still loads.
+        assert!(test("register(() => |1);\n", "", mock));
+        assert!(!test("register(() => |1);\n", "", other));
+        // What a factory loads as it is, it gives in place of the module.
+        let partly = "vi.mock(\"./a.ts\", async () => ({ ...(await vi.importActual(\"./a.ts\")), f: vi.fn() }));";
+        assert!(!test("export const f = () => |1;\n", "{ f } from", partly));
     }
 
     #[test]

@@ -59,7 +59,8 @@ export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", impor
     const clamp = (most: number) => `export function clamp(n: number) {\n  if (n > 5) return ${most};\n  return n;\n}\n`;
     const user = (imports: string, clamped: string) => testOf(imports, `test("clamps", async () => expect(${clamped}).toBe(5));`);
     const sources = (most: number) => ({
-      ...Object.fromEntries(["shown", "globbed", "named"].map((name) => [`src/${name}.ts`, clamp(most)])),
+      ...Object.fromEntries(["shown", "globbed", "named", "real"].map((name) => [`src/${name}.ts`, clamp(most)])),
+      "src/config.ts": `export const config = {\n  most: ${most},\n};\nexport const load = () => "real";\n`,
       "src/barrel.ts": `export { clamp } from "./${most === 5 ? "kept" : "old"}.ts";\n`,
       "src/most.ts": `/** The most there can be. */ export const most = ${most};\n`,
     });
@@ -74,12 +75,17 @@ export default { plugins: [sfc], resolve: { alias: { "@": new URL("./src", impor
       "src/old.ts": clamp(5),
       "src/barrel.test.ts": user('import { clamp } from "./barrel.ts";', "clamp(9)"),
       "src/most.test.ts": user('import { most } from "./most.ts";', "most"),
+      "src/real.test.ts": user(
+        'import { vi } from "vitest";\nvi.mock("./real.ts", () => ({ clamp: vi.fn(() => 0) }));\nconst real = await vi.importActual<typeof import("./real.ts")>("./real.ts");',
+        "real.clamp(9)",
+      ),
+      "src/config.test.ts": user('import { vi } from "vitest";\nimport { config, load } from "./config.ts";\nvi.mock("./config.ts");', "load() ?? config.most"),
       "src/other.test.ts": testOf("", 'test("is", () => expect(1).toBe(1));'),
     });
     repo.commit({ ...sources(5), "src/other.test.ts": testOf("", 'test("is", () => expect(2).toBe(2));') });
 
     const { stdout } = await repo.run(["lines", "--json", "--whole-lines", "--far", "HEAD"]);
-    const changed = ["src/barrel.ts:1", "src/globbed.ts:2", "src/most.ts:1", "src/named.ts:2", "src/shown.ts:2"];
+    const changed = ["src/barrel.ts:1", "src/config.ts:2", "src/globbed.ts:2", "src/most.ts:1", "src/named.ts:2", "src/real.ts:2", "src/shown.ts:2"];
     expect(verdicts(stdout)).toEqual(Object.fromEntries(changed.map((line) => [line, "killed"])));
   });
 
