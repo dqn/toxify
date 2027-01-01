@@ -225,6 +225,12 @@ pub struct ListedTest {
 /// The names of the tests of each file, with ` > ` between a suite and what is in it.
 pub type Names = HashMap<String, HashSet<String>>;
 
+/// The major version of the Vitest that `bin` starts, which is the one installed beside it.
+fn version_of(bin: &Path) -> Option<u32> {
+    let package = fs::read(bin.parent()?.with_file_name("vitest/package.json")).ok()?;
+    serde_json::from_slice::<Value>(&package).ok()?["version"].as_str()?.split('.').next()?.parse().ok()
+}
+
 /// The names of the tests in the files, without running any, or None when Vitest does not tell.
 pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], args: &[String]) -> Result<Option<Names>> {
     let Some(bin) = find_up(cwd, "node_modules/.bin/vitest") else { return Ok(None) };
@@ -232,8 +238,12 @@ pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     let _ = fs::remove_file(&out);
     let mut words = vec!["list".to_owned()];
     words.extend(files.iter().map(|name| text(&root.join(name))));
-    // Going by the source alone, Vitest 5 tells one name for all rows of a table.
-    words.extend([format!("--json={}", out.display()), "--no-static-parse".to_owned(), NO_TYPE_CHECK.to_owned()]);
+    words.extend([format!("--json={}", out.display()), NO_TYPE_CHECK.to_owned()]);
+    // Going by the source alone, Vitest 5 tells one name for all rows of a table. One before it loads the
+    // files in any case, and ends at the option when it does not know it.
+    if version_of(&bin).is_none_or(|major| major >= 5) {
+        words.push("--no-static-parse".to_owned());
+    }
     words.extend_from_slice(args);
     runner.run(bin.as_os_str(), &words, cwd, &[temporary_in(root)], Limits::default())?;
     let listed = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
@@ -335,7 +345,38 @@ fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>, stopp
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
+
+    #[test]
+    fn lists_the_tests_with_a_vitest_that_does_not_know_the_option_to_run_the_files() {
+        let home = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(home.path()).unwrap();
+        for directory in [".git", "node_modules/.bin", "node_modules/vitest"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        // It ends at that option, as Vitest does before 4.1, and lists one test otherwise.
+        let vitest = r#"#!/bin/sh
+for word; do
+  case "$word" in
+    --no-static-parse) exit 1 ;;
+    --json=*) out=${word#--json=} ;;
+  esac
+done
+echo "[{\"name\":\"adds\",\"file\":\"$PWD/a.test.ts\"}]" > "$out"
+"#;
+        let bin = root.join("node_modules/.bin/vitest");
+        fs::write(&bin, vitest).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = Runner::new().unwrap();
+        // Only from version 5 on, it goes by the source alone unless it gets the option.
+        for (version, is_listed) in [("3.2.7", true), ("4.0.9", true), ("5.1.2", false)] {
+            fs::write(root.join("node_modules/vitest/package.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
+            let names = list_tests(&runner, &root, &root, &["a.test.ts".to_owned()], &[]).unwrap();
+            assert_eq!(names.is_some_and(|names| names["a.test.ts"].contains("adds")), is_listed, "{version}");
+        }
+    }
 
     #[test]
     fn takes_a_message_that_is_no_text_for_the_json_it_is() {
