@@ -46,6 +46,10 @@ A test that was there before is judged as well, and marked `(edited)`, when the 
 its function, or when it fails without the change. Many edits are not meant to change what a test
 shows, so an edited test that passes without the change does not change the exit status.
 
+A test on a line that the change adds was there before when its file had as many tests with its title
+before the change, at least. So a test that the change moves, puts into a suite, or makes `async` is an
+edited one, and a test that it renames is an added one.
+
 A `✗` is a question, not always a defect: a test can pin behavior that the change is meant to keep, and
 in a change with thorough tests most of them do. Only its author can tell the two apart: a test that
 is meant to show the change has to fail without it, and one that pins what the change keeps can stay as
@@ -376,6 +380,10 @@ and fail only when `karaburi` cannot tell:
   to one that fails without the change.
 - A table row that the change edits, but that keeps its name, counts only when it fails without the
   change.
+- A test file that the change renames counts as a new one, so each of its tests is an added one.
+- A test whose title is computed, such as `test(name, ...)`, is an added one when the change adds the
+  line it is declared on. So is each test of one title on such a line when the file has more of them
+  than before.
 - A test that reads build output instead of the source passes without the change, because nothing is
   rebuilt.
 - `*.test-d.ts` files are not run.

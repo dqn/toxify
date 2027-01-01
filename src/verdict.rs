@@ -37,16 +37,16 @@ pub struct Judged {
 
 /// Which tests a change adds or edits.
 pub struct Touched<'a> {
-    /// The lines each test file gains.
+    /// The lines each test file gains, without those where it declares a test from before.
     pub added_lines: &'a IndexMap<String, Lines>,
-    /// The lines where the tests are declared whose functions gain lines, by file.
+    /// The lines where the tests from before are declared that the change edits, by file.
     pub edited: HashMap<String, Lines>,
     /// The files and names of the tests that a table or a loop gains.
     pub gained: HashSet<(String, String)>,
 }
 
 /// The tests that share the line they are declared on, as those for the rows of a table do, unless the
-/// change adds that line.
+/// change adds them with that line.
 pub fn looped<'r>(report: &'r Report, added_lines: &IndexMap<String, Lines>) -> Vec<&'r TestResult> {
     let is_added = |test: &TestResult| added_lines.get(&test.file).is_some_and(|lines| lines.contains(&test.line));
     let declared = group_by(report.tests.iter().filter(|test| !is_added(test)), |test| (&test.file, test.line));

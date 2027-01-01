@@ -5,10 +5,12 @@ use std::ops;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
+
 use crate::change::{Change, Range};
 use crate::child::{Answer, Limits, Runner};
 use crate::copy::Copy;
-use crate::declared::edited_tests;
+use crate::declared::Declarations;
 use crate::directories::temporary_in;
 use crate::errors::{Error, Result, log};
 use crate::files::{FileKind, file_kind};
@@ -99,7 +101,10 @@ impl Comparison<'_> {
         self.copy.set_files(&self.range.base.base, reverted)?;
         let within = |count: usize| Limits { time: None, cpu: Some(Duration::from_secs(10) + took * 3 * (*WORKERS).min(count) as u32) };
         let (mut without, endless) = self.run_each_within(files, within)?;
-        let touched = Touched { added_lines, edited, gained: self.gained(&with_change)? };
+        // A test from before on a line that its file gains is an edited one, and no added one.
+        let added_lines: IndexMap<String, Lines> =
+            edited.iter().map(|(file, edited)| (file.clone(), &added_lines[file] - edited)).collect();
+        let touched = Touched { added_lines: &added_lines, gained: self.gained(&with_change, &added_lines)?, edited };
         let (created, unloaded) = self.unloaded(&without);
         if !unloaded.is_empty() {
             log(format!("running {} again with {}, which it does not load without", unloaded.join(", "), created.join(", ")));
@@ -212,18 +217,23 @@ impl Comparison<'_> {
         Ok(())
     }
 
-    /// The lines where the tests are declared whose functions gain lines, by file.
+    /// The lines where the tests from before are declared that the change edits, by file.
     fn edited(&self, files: &[String], with_change: &Report) -> Result<HashMap<String, Lines>> {
         let edited = files.iter().map(|file| {
             let tests: Lines = with_change.tests.iter().filter(|test| test.file == *file).map(|test| test.line).collect();
-            Ok((file.clone(), edited_tests(file, &self.copy.read(file)?, &tests, &self.change.added_lines[file])))
+            let added = &self.change.added_lines[file];
+            // Only a test on a line that the file gains can be one that it had before on another.
+            let is_read = !self.change.created.contains(file) && !tests.is_disjoint(added);
+            let before = is_read.then(|| self.copy.git.attempt(&["show", &format!("{}:{file}", self.range.base.base)])).flatten();
+            let before = Declarations::of(file, before.as_deref().unwrap_or_default());
+            Ok((file.clone(), Declarations::of(file, &self.copy.read(file)?).edited(&before, &tests, added)))
         });
         edited.collect()
     }
 
     /// The files and names of the tests that a table or a loop gains.
-    fn gained(&self, with_change: &Report) -> Result<HashSet<(String, String)>> {
-        let in_loops = looped(with_change, &self.change.added_lines);
+    fn gained(&self, with_change: &Report, added_lines: &IndexMap<String, Lines>) -> Result<HashSet<(String, String)>> {
+        let in_loops = looped(with_change, added_lines);
         if in_loops.is_empty() {
             return Ok(HashSet::new());
         }

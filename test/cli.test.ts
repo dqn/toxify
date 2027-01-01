@@ -90,6 +90,28 @@ describe.concurrent("karaburi", () => {
     expect(unproved.status).toBe(0);
   });
 
+  test("takes a test from before for edited when the change adds the line it is declared on", async ({ expect }) => {
+    const inline = (rows: string) => `test.each([${rows}])("inline %i", (n) => {\n  expect(add(n, 0)).toBe(Math.max(0, n));\n});\n`;
+    using repo = new Repo({ ...base, "src/add.test.ts": IMPORTS + OLD_TEST + inline("1, 2") });
+    const tests = OLD_TEST.replace("() =>", "async () =>") + inline("1, 2, -1") + PROVES;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + tests });
+    const touched = await repo.run(["--json", "HEAD"]);
+    expect((JSON.parse(touched.stdout) as Json).tests).toMatchObject([
+      { name: "adds", added: false, verdict: "unproved" },
+      { name: "inline -1", added: true, verdict: "proved" },
+      { name: "clamps", added: true, verdict: "proved" },
+    ]);
+    expect(touched.status).toBe(0);
+
+    const inSuite = `import { describe } from "vitest";\ndescribe("add", () => {\n${tests.replace(/^(?=.)/gm, "  ")}});\n`;
+    repo.commit({ "src/add.ts": CLAMPED.replace("a + b", "b + a"), "src/add.test.ts": IMPORTS + inSuite });
+    const moved = await repo.run(["--json", "HEAD"]);
+    expect((JSON.parse(moved.stdout) as Json).tests.map(({ name, added, verdict }) => [name, added, verdict])).toEqual(
+      ["adds", "inline 1", "inline 2", "inline -1", "clamps"].map((name) => [`add ${name}`, false, "unproved"]),
+    );
+    expect(moved.status).toBe(0);
+  });
+
   test("counts a test that fails without the change for what it reads from its file", async ({ expect }) => {
     const reads = (rows: string) => `${IMPORTS}const rows = [[1, 2, 3]${rows}];\ntest("adds each", () => {\n  for (const [a, b, sum] of rows) expect(add(a, b)).toBe(sum);\n});\n`;
     using repo = new Repo({ ...base, "src/add.test.ts": reads("") });
