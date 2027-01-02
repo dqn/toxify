@@ -12,7 +12,7 @@ use crate::directories::temporary_in;
 use crate::errors::{Error, Result};
 use crate::paths::{find_up, name_in, on_path, text};
 use crate::task::cores;
-use crate::text::{distinct, first_line, pattern, tail};
+use crate::text::{distinct, first_line, from_json, pattern, tail};
 
 pub struct TestResult {
     pub file: String,
@@ -208,7 +208,7 @@ pub fn run_vitest(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
 /// What the Vitest that `run_vitest` started last in `root` says went wrong apart from the tests, which
 /// can be why it ran none. Nothing when it started none there.
 pub fn run_errors(root: &Path) -> Vec<String> {
-    let errors = fs::read(root.join(".git/maomao-errors.json")).ok().and_then(|errors| serde_json::from_slice(&errors).ok());
+    let errors = fs::read(root.join(".git/maomao-errors.json")).ok().and_then(|errors| from_json(&errors).ok());
     let within = format!("{}/", text(root));
     errors.map_or_else(Vec::new, |errors: Vec<String>| errors.iter().map(|error| error.replace(&within, "")).collect())
 }
@@ -259,7 +259,7 @@ pub fn list_tests(runner: &Runner, root: &Path, cwd: &Path, files: &[String], ar
     }
     words.extend_from_slice(args);
     runner.run(bin.as_os_str(), &words, cwd, &[temporary_in(root)], Limits::default())?;
-    let listed = fs::read(&out).ok().and_then(|listed| serde_json::from_slice(&listed).ok());
+    let listed = fs::read(&out).ok().and_then(|listed| from_json(&listed).ok());
     Ok(listed.map(|listed| by_file(root, listed)))
 }
 
@@ -313,8 +313,7 @@ pub fn in_order(mut failures: Vec<Failure>) -> Vec<Failure> {
 /// tests of a file in which a hook failed before any test ran. That leaves out a hook of a suite, and takes
 /// in the tests that were to be skipped anyway.
 fn parse_report(report: &[u8], root: &Path, files: Option<&HashSet<&str>>, stopped: Option<&[Failure]>) -> Result<Report> {
-    let report: JsonReport =
-        serde_json::from_slice(report).map_err(|error| Error::exit(format!("cannot read the report of Vitest: {error}")))?;
+    let report: JsonReport = from_json(report).map_err(|error| Error::exit(format!("cannot read the report of Vitest: {error}")))?;
     let mut found = Report { tests: Vec::new(), load_errors: IndexMap::new(), failed: IndexSet::new(), took: HashMap::new() };
     let root_name = text(root);
     let told: Option<HashMap<_, _>> =

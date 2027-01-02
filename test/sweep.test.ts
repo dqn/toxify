@@ -650,6 +650,20 @@ export const add = (a: number, b: number) => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test.for([
+    ["one after another", []],
+    ["by itself", ["--", "vitest", "run", "--retry=0"]],
+    ["by itself in a Vitest of its own", ["--", "npx", "vitest", "run", "--pool=vmThreads"]],
+  ] as const)("reads what a test says that has half of a character in it, with each change %s", async ([, more], { expect }) => {
+    using repo = new Repo({
+      "src/half.ts": 'export const half = () => "\\ud83d";\n',
+      "src/half.test.ts": testOf('import { half } from "./half.ts";', 'test("is half", () => {\n  if (half() !== "\\ud83d") throw new Error(`not \\ud83d but ${half()}`);\n});'),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/half.ts", ...more]);
+    expect(changes(stdout)).toMatchObject({ '1: "\\ud83d" -> ""': "killed" });
+    expect(stdout).toContain("not \ufffd but");
+  });
+
   test("goes on with the other test files while one does not end with a change", async ({ expect }) => {
     using repo = new Repo({
       "src/steps.ts": "export const steps = () => {\n  return 3;\n};\nexport const add = (a: number, b: number) => {\n  return a + b;\n};\nexport const less = (a: number) => {\n  return a - 1;\n};\n",

@@ -24,7 +24,7 @@ use signal_hook::iterator::Signals;
 use crate::directories::temporary_among;
 use crate::errors::{Error, Result};
 use crate::leftovers;
-use crate::text::pattern;
+use crate::text::{from_json, pattern};
 
 pub struct Output {
     /// None when a signal ended it.
@@ -353,7 +353,7 @@ impl Started {
         self.send(message);
         match receive(&events, self.group, limits) {
             Ok(Event::Reply(line)) => {
-                serde_json::from_str(&line).map(Answer::Reply).map_err(|error| Error::exit(format!("a wrong answer: {error}")))
+                from_json(line.as_bytes()).map(Answer::Reply).map_err(|error| Error::exit(format!("a wrong answer: {error}")))
             }
             Ok(Event::Ended) | Err(RecvTimeoutError::Disconnected) => Ok(Answer::Ended),
             Err(RecvTimeoutError::Timeout) => {

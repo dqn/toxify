@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::errors::Result;
 use crate::memory::{KnownFile, KnownTest};
 use crate::paths::{name_in, text};
-use crate::text::first_line;
+use crate::text::{first_line, from_json};
 use crate::vitest::{Failure, in_order, ran_out_of_time};
 
 const RUNNER: &str = include_str!("switching_runner.mjs");
@@ -445,7 +445,7 @@ impl Notes {
         let mut own = Self::default();
         let within = text(root);
         for line in log.lines() {
-            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let Ok(entry) = from_json::<serde_json::Value>(line.as_bytes()) else { continue };
             let number = |at: usize| entry[at].as_u64().map(|number| number as usize);
             let numbers =
                 |at: usize| entry[at].as_array().into_iter().flatten().filter_map(|one| Some(one.as_u64()? as usize)).collect::<Vec<_>>();
@@ -618,7 +618,7 @@ impl Notes {
         let has_ended = |name: &String| self.files.get(name).is_some_and(FileNotes::has_ended);
         let (ended, left): (Vec<_>, Vec<_>) = self.all.clone()?.into_iter().partition(has_ended);
         let is_kept = |line: &&str| {
-            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+            let Ok(entry) = from_json::<serde_json::Value>(line.as_bytes()) else { return false };
             let is_over = |name: &str| !left.contains(&name_in(root, name));
             entry[0] == "outside" || (entry[0] != "late" && entry[1].as_str().is_some_and(is_over))
         };

@@ -1,8 +1,11 @@
 //! Text the way JavaScript takes it, where results and IDs depend on it.
 
+use std::borrow::Cow;
 use std::hash::Hash;
 
 use indexmap::{IndexMap, IndexSet};
+use regex::bytes::Captures;
+use serde::de::DeserializeOwned;
 
 pub fn is_space(c: char) -> bool {
     matches!(
@@ -37,6 +40,15 @@ pub fn tail(text: &str) -> String {
     lines[lines.len().saturating_sub(20)..].join("\n")
 }
 
+/// Read JSON that JavaScript wrote, where a string can have one half of a character without the other.
+pub fn from_json<T: DeserializeOwned>(json: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(json).or_else(|error| {
+        let whole =
+            ESCAPE.replace_all(json, |found: &Captures| if found.get(1).is_some() { b"\\ufffd".to_vec() } else { found[0].to_vec() });
+        if let Cow::Owned(whole) = whole { serde_json::from_slice(&whole) } else { Err(error) }
+    })
+}
+
 /// The items by key, both in the order they come in.
 pub fn group_by<K: Hash + Eq, T>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> IndexMap<K, Vec<T>> {
     let mut groups: IndexMap<K, Vec<T>> = IndexMap::new();
@@ -58,3 +70,24 @@ macro_rules! pattern {
     };
 }
 pub(crate) use pattern;
+
+/// Each escape in JSON, of which the group is half of a character by itself.
+static ESCAPE: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+    let (first, second) = (r"u[dD][89abAB][0-9a-fA-F]{2}", r"u[dD][c-fC-F][0-9a-fA-F]{2}");
+    regex::bytes::Regex::new(&format!(r"\\(?:{first}\\{second}|({first}|{second})|.)")).unwrap()
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_json_that_has_half_of_a_character() {
+        let read = |json: &str| from_json::<String>(json.as_bytes()).ok();
+        assert_eq!(read(r#""a\ud83db""#).as_deref(), Some("a\u{fffd}b"));
+        assert_eq!(read(r#""\ude00\ud83d\ud83d\ude00\n""#).as_deref(), Some("\u{fffd}\u{fffd}\u{1f600}\n"));
+        // Here the backslash is one of the text.
+        assert_eq!(read(r#""\ud83d \\ud83d""#).as_deref(), Some("\u{fffd} \\ud83d"));
+        assert_eq!(read(r#""\ud83d"#), None);
+    }
+}
