@@ -1070,10 +1070,13 @@ impl Bench {
             if loading.options.every_failure || pairs.len() < 2 * workers {
                 return Ok(());
             }
-            // Each file first runs without a change, several times at once if it is going to.
+            // Each file first runs without a change, and then several times at once if it is going to.
             let counts = group_by(pairs.iter(), |(_, name)| name.clone());
             let first = counts.keys().map(|name| (Vec::new(), name.clone()));
-            let beside = counts.iter().flat_map(|(name, pairs)| vec![(Vec::new(), name.clone()); pairs.len().min(workers).min(BESIDE) - 1]);
+            let beside = counts.iter().flat_map(|(name, pairs)| {
+                let times = pairs.len().min(workers).min(BESIDE);
+                vec![(Vec::new(), name.clone()); if times > 1 { times } else { 0 }]
+            });
             let pairs: Vec<Pair> = first.chain(beside).chain(pairs.iter().cloned()).collect();
             loading.plan.reloads.set(true);
             let ran = self.run_pairs(state, loading, workers, pairs);

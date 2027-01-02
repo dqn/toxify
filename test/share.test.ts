@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { describe, test } from "vitest";
 import { changes, verdicts, WORKERS } from "./lines.ts";
 import { Repo } from "./repo.ts";
@@ -53,6 +54,36 @@ describe.concurrent("maomao with a test file that takes long with the changes", 
     });
     const { stdout } = await repo.run(["run", "--json", "src/sums.ts", ...TAKES]);
     expect(changes(stdout)).toEqual(noticed(13, 14, 15, 16));
+  });
+
+  test("does not take it for noticing one that the file fails beside itself when the workers start one after another", async ({ expect }) => {
+    using repo = new Repo({ "src/sums.ts": ADDS });
+    const at = `${repo.dir}-at`;
+    fs.mkdirSync(at);
+    repo.write({
+      "vitest.config.ts": `export default { test: { execArgv: ["--import", ${JSON.stringify(path.join(repo.dir, "late.mjs"))}] } };\n`,
+      // Only those that load the file without a change, to see whether it passes beside itself.
+      "late.mjs": `import { mkdirSync, readFileSync } from "node:fs";
+const { pairs = [] } = JSON.parse(readFileSync(".git/maomao-plan.json", "utf8"));
+if (pairs.length > 1 && pairs.every(([ids]) => ids.length === 0)) {
+  let count = 0;
+  for (;; count++) try { mkdirSync(${JSON.stringify(at)} + "/late-" + count); break; } catch {}
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, count * 400);
+}
+`,
+      "src/sums.test.ts": testOf(
+        'import { mkdirSync, rmdirSync } from "node:fs";\nimport { sums } from "./sums.ts";',
+        `test("adds", async () => {
+  mkdirSync("lock");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  rmdirSync("lock");
+  expect(sums(10).slice(0, 4)).toEqual(${sums}.slice(0, 4));
+});`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/sums.ts", ...TAKES]);
+    expect(changes(stdout)).toEqual(noticed(...numbers.slice(4)));
+    if (WORKERS > 1) expect(fs.readdirSync(at).length).toBeGreaterThan(1);
   });
 
   test("does not take it for noticing one that the file fails with once, as others run it", async ({ expect }) => {

@@ -584,6 +584,8 @@ async function sweep({ vitest, tests, early, setups }, request) {
   if (new Set(specs.map((spec) => spec.project)).size === 1) fs.appendFileSync(request.log, `${JSON.stringify(["all", specs.map((spec) => spec.moduleId)])}\n`);
   const before = configs.map(({ runner, bail, isolate, execArgv }) => ({ runner, bail, isolate, execArgv }));
   for (const config of configs) Object.assign(config, { runner: request.sweep, bail: 0, maxWorkers: workersOf(config, request) });
+  // Those that are to start together have to know for how many there is room.
+  fs.writeFileSync(path.join(request.claims, "workers"), String(Math.min(request.workers, ...configs.map((config) => Number(config.maxWorkers) || Infinity))));
   // This makes code slower, which does not matter beside tests that wait.
   if (request.waits) for (const config of configs) if (config.pool === "forks") config.execArgv = [...(config.execArgv ?? []), "--optimize-for-size"];
   // With a change on from the start, each test file is the first one in its worker.

@@ -928,6 +928,20 @@ const withPatience = (config, ms) => {
   return { ...config, testTimeout: longer(config.testTimeout), hookTimeout: longer(config.hookTimeout) };
 };
 
+/** Waits until the workers are there that load the file as it is at the same time, to see whether it passes beside
+ *  itself, as it tells nothing when one of them does so after the other. Returns whether they are. `first` is how
+ *  many load it before that. */
+async function meet(file, project, { first = 0 } = {}) {
+  const own = plan.pairs.flatMap(([ids, name], index) => (ids.length === 0 && name === file ? [index] : []));
+  const board = new Board(`there-${own[0]}-${encodeURIComponent(project ?? "")}-`);
+  let at = 0;
+  while (!board.take(at)) at++;
+  const most = Number(fs.readFileSync(`${plan.claims}/workers`, "utf8"));
+  const last = Math.min((Math.floor(at / most) + 1) * most, own.length - first) - 1;
+  for (const since = performance.now(); !board.has(last) && performance.now() - since < OTHERS.most; ) await pause(1);
+  return board.has(last);
+}
+
 /** Runs a test file with changes turned on from the start: one that the loading of the file can reach, or
  *  several at once that its tests pass with one by one. */
 class LoadingRunner extends Runner {
@@ -940,8 +954,10 @@ class LoadingRunner extends Runner {
   /** Whether what comes next says nothing more. */
   isOver = false;
   isNoticed = false;
+  /** Whether the others loaded the file as it is at the same time, if any were to. */
+  hasMet = true;
 
-  onBeforeCollect(paths) {
+  async onBeforeCollect(paths) {
     this.file = paths[0];
     this.ids = this.claim();
     // Nothing is left to try, so this ends here.
@@ -955,6 +971,7 @@ class LoadingRunner extends Runner {
     run.usual = this.usual;
     loadOthers(this);
     if (this.usual.took < Infinity) this.config = withPatience(this.config, this.usual.took * (this.ids.length > 1 ? 10 : PATIENCE.times));
+    if (this.ids.length === 0) this.hasMet = await meet(this.file, this.config.name);
     turnOn(this.ids);
     return super.onBeforeCollect?.(paths);
   }
@@ -1009,7 +1026,7 @@ class LoadingRunner extends Runner {
     const apartNow = reachedApart();
     for (const place of apartNow) run.reached.add(place);
     if (apartNow.length > 0 || hasChildren()) endLeftovers({ all: true });
-    if (this.ids.length === 0 && !this.isNoticed) note("unchanged", this.file);
+    if (this.ids.length === 0 && !this.isNoticed && this.hasMet) note("unchanged", this.file);
     for (const id of this.ids) if (!this.isNoticed) note("passed", this.file, id, run.reached.has(plan.places[id]));
     note("loaded", this.file, this.label);
     this.isOver = true;
@@ -1215,6 +1232,7 @@ class ReloadingRunner extends Runner {
     this.waitedSince = undefined;
     const label = id === undefined ? `-${worker}` : String(id);
     note("try", file, label);
+    const hasMet = id !== undefined || !usual || (await meet(file, this.config.name, { first: 1 }));
     const started = performance.now();
     const spare = [...notReaching, ...(usual?.slow ?? [])];
     const { failure, isUncaught, ran, reached, rounds, isEndless, tests, lines } = await this.load(file, {
@@ -1223,6 +1241,7 @@ class ReloadingRunner extends Runner {
       ...this.within(id === undefined ? undefined : usual),
     });
     note("loaded", file, label);
+    if (!hasMet) return;
     if (id === undefined) return this.learn(file, failure, usual ?? { ...usualWith(tests, performance.now() - started, rounds), reached: [...reached], lines, fits: roomForMore() });
     if (isEndless) note("late", file, id);
     else if (!failure) note("passed", file, id, reached.has(plan.places[id]));
