@@ -64,6 +64,12 @@ class Before {
   }
 }
 
+/** What has types of the same shape count as different ones, in the declarations of a file. */
+const IS_NOMINAL = /\b(private|protected|enum|unique symbol)\b|#private/;
+/** What the files are called that stand for a file with one of several texts. */
+const copyOf = (file, index) => file.replace(/(\.[cm]?[jt]sx?)$/, `.maomao-${index}$1`);
+const withoutCopy = (text, index) => text?.replaceAll(`.maomao-${index}`, "");
+
 /** The declarations that other files see, or undefined when that cannot be told. */
 function shapeOf(program, name) {
   let shape;
@@ -120,9 +126,11 @@ function taken(config) {
 function open({ base, config: { file: config, contents } }) {
   const ts = createRequire(base)("typescript");
   let changed;
+  /** The texts of files that are not there. */
+  let copies = new Map();
   const given = (name) => {
     const full = path.resolve(name);
-    return full === changed?.file ? changed.text : texts.get(full);
+    return full === changed?.file ? changed.text : (copies.get(full) ?? texts.get(full));
   };
   const system = { ...ts.sys, getCurrentDirectory: () => root, readFile: (name, encoding) => given(name) ?? ts.sys.readFile(name, encoding) };
   const parse = (files) => ts.parseJsonConfigFileContent({ ...contents, files }, system, path.dirname(base), undefined, config);
@@ -133,7 +141,7 @@ function open({ base, config: { file: config, contents } }) {
     const created = ts.createIncrementalCompilerHost(options, system);
     const read = created.getSourceFile.bind(created);
     created.getSourceFile = (name, ...rest) => {
-      if (path.resolve(name) === changed?.file) return read(name, ...rest);
+      if (path.resolve(name) === changed?.file || copies.has(path.resolve(name))) return read(name, ...rest);
       if (!sources.has(name)) sources.set(name, read(name, ...rest));
       return sources.get(name);
     };
@@ -190,6 +198,50 @@ function open({ base, config: { file: config, contents } }) {
     return after.getSemanticDiagnostics().length === 0;
   };
 
+  /** Whether tsc prints an error for each of several texts of a file that it does not print without the change, or null
+   *  where that takes a check by itself. Each is a file of its own in one program, which finds out only once what they
+   *  share: most of what a check takes. */
+  const worsenEach = (before, ambient, file, all) => {
+    const unknown = all.map(() => null);
+    const original = before.program.getSourceFile(file);
+    const kinds = ["getSyntacticDiagnostics", "getOptionsDiagnostics", "getGlobalDiagnostics"];
+    if (!original || before.stopping().length > 0 || kinds.some((kind) => before.errors(kind).size > 0)) return unknown;
+    // What it declares for all files would be there many times.
+    if (!original.externalModuleIndicator || original.moduleAugmentations?.length > 0 || original.ambientModuleNames?.length > 0) return unknown;
+    const names = all.map((_, index) => copyOf(file, index));
+    copies = new Map(names.map((name, index) => [name, all[index]]));
+    try {
+      const program = create([...names, ...ambient], before.program);
+      // What the file uses can use the file as it is, which a copy is to agree with.
+      const isCircular = program.getSourceFile(file) !== undefined;
+      if (isCircular && IS_NOMINAL.test(before.shape(file) ?? "enum")) return unknown;
+      if ([program.getOptionsDiagnostics(), program.getGlobalDiagnostics()].some((found) => found.length > 0)) return unknown;
+      return names.map((name, index) => {
+        const source = program.getSourceFile(name);
+        if (!source) return null;
+        if (program.getSyntacticDiagnostics(source).length > 0) return true;
+        if (source.moduleAugmentations?.length > 0 || source.ambientModuleNames?.length > 0 || !source.externalModuleIndicator) return null;
+        const linesBefore = movedLines(original, source);
+        const isNew = (kind) => {
+          const known = before.errors(kind, file);
+          return partsOf(ts, program[kind](source)).some(([, line, code, message]) =>
+            linesBefore(line).every((was) => !known.has(JSON.stringify([original.fileName, was, code, withoutCopy(message, index)]))),
+          );
+        };
+        const shape = withoutCopy(shapeOf(program, name), index);
+        const isSameShape = shape !== undefined && shape === before.shape(file);
+        if (isCircular && !isSameShape) return null;
+        // How it prints a type that was wrong before can depend on what else there is.
+        if (isNew("getSemanticDiagnostics")) return before.errors("getSemanticDiagnostics", file).size > 0 ? null : true;
+        // What others see of it is for a check of its own.
+        if (!isSameShape) return null;
+        return options.declaration && isNew("getDeclarationDiagnostics") ? null : false;
+      });
+    } finally {
+      copies = new Map();
+    }
+  };
+
   /** What tsc prints for some of the files that it checks, as they are now. */
   const errorsIn = (files, names) => {
     // Without the last program, since files can have come and gone.
@@ -221,7 +273,7 @@ function open({ base, config: { file: config, contents } }) {
     });
   };
 
-  return ({ config: { contents: { files } }, file, text, errors, changed: others = [] }) => {
+  return ({ config: { contents: { files } }, file, text, importers, all, errors, changed: others = [] }) => {
     changed = undefined;
     if (errors) {
       if (others.length > 0) host = createHost();
@@ -229,6 +281,7 @@ function open({ base, config: { file: config, contents } }) {
       return errorsIn(files, errors).filter((error) => error.file === config || errors.includes(error.file));
     }
     const before = beforeFor(files);
+    if (all) return { each: worsenEach(before, files.filter((name) => name !== file && !importers.includes(name)), file, all) };
     const stopping = before.stopping();
     const isWorse = () => {
       if (!before.program.getSourceFile(file)) return false;

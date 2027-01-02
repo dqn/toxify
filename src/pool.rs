@@ -13,8 +13,11 @@ use crate::trials::{Trial, Verdict, address};
 use crate::types::Types;
 
 pub type Trials<'a> = &'a [Arc<Trial>];
-/// How many changes of a file one TypeScript checks before it looks for more.
-const AT_ONCE: usize = 8;
+/// How many more TypeScripts at most check beside the tests, and how many while none runs.
+const OTHERS_BESIDE: usize = 2;
+const OTHERS_ALONE: usize = 5;
+/// How many changes of a file one TypeScript checks at once.
+const AT_ONCE: usize = 32;
 
 type Judge<'a> = dyn Fn(&Bench, &Arc<Trial>) -> Result<Judged> + Sync + 'a;
 type Next<'a> = dyn Fn(&Arc<Trial>) -> Vec<Arc<Trial>> + Sync + 'a;
@@ -64,56 +67,66 @@ impl Pool {
     /// Check many trials for types at once where that is possible, which takes little longer than one.
     pub fn check_at_once(&self, trials: Trials) -> Result<()> {
         let Some(types) = self.types.get() else { return Ok(()) };
-        let open: Vec<Arc<Trial>> = {
+        // One that stays checks them beside the tests.
+        let open: Vec<&Arc<Trial>> = {
             let known = self.worse.lock().unwrap();
-            trials.iter().filter(|trial| !known.contains_key(&address(trial))).cloned().collect()
+            trials.iter().filter(|trial| !types.stays_for(&trial.line.file) && !known.contains_key(&address(trial))).collect()
         };
         for (file, trials) in group_by(open, |trial| trial.line.file.clone()) {
-            let own: Vec<String> = trials.iter().map(|trial| trial.mutated()).collect();
-            let alike: Vec<(usize, String)> =
-                trials.iter().enumerate().filter_map(|(index, trial)| Some((index, trial.mutated_alike()?))).collect();
-            let texts: Vec<&str> = own.iter().chain(alike.iter().map(|(_, text)| text)).map(String::as_str).collect();
-            let mut found = types.worse_among(&file, &texts)?;
-            let others = found.split_off(own.len());
-            for ((index, _), other) in alike.iter().zip(others) {
-                // Both ways to write it have to be wrong.
-                found[*index] = match (found[*index], other) {
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    (Some(true), Some(true)) => Some(true),
-                    _ => None,
-                };
-            }
-            let known = trials.iter().zip(found).filter_map(|(trial, is_worse)| Some((address(trial), is_worse?)));
-            self.worse.lock().unwrap().extend(known);
+            self.check_of_file(types, &file, &trials)?;
         }
         Ok(())
     }
 
-    /// Check the trials for types one after another until `is_over`, where a TypeScript stays for that.
+    /// Check several trials of a file for types at once, as far as that tells.
+    fn check_of_file(&self, types: &Types, file: &str, trials: &[&Arc<Trial>]) -> Result<()> {
+        let own: Vec<String> = trials.iter().map(|trial| trial.mutated()).collect();
+        let alike: Vec<(usize, String)> =
+            trials.iter().enumerate().filter_map(|(index, trial)| Some((index, trial.mutated_alike()?))).collect();
+        let texts: Vec<&str> = own.iter().chain(alike.iter().map(|(_, text)| text)).map(String::as_str).collect();
+        let mut found = types.worse_among(file, &texts)?;
+        let others = found.split_off(own.len());
+        for ((index, _), other) in alike.iter().zip(others) {
+            // Both ways to write it have to be wrong.
+            found[*index] = match (found[*index], other) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        let known = trials.iter().zip(found).filter_map(|(trial, is_worse)| Some((address(trial), is_worse?)));
+        self.worse.lock().unwrap().extend(known);
+        Ok(())
+    }
+
+    /// Check the trials for types until `is_over`, where a TypeScript stays for that.
     pub fn check_until(&self, trials: Trials, is_over: &AtomicBool) -> Result<()> {
-        let Some(types) = self.types.get() else { return Ok(()) };
-        for trial in trials.iter().filter(|trial| types.stays_for(&trial.line.file)) {
-            if is_over.load(Ordering::SeqCst) {
-                break;
-            }
-            self.is_worse(trial)?;
-        }
-        Ok(())
+        self.check_with(trials, is_over, OTHERS_BESIDE)
     }
 
-    /// Check the trials for types as `check_until` does, while no test runs: with more than one TypeScript when that
-    /// takes long.
+    /// The same for all of them, while no test runs.
     pub fn check_rest(&self, trials: Trials) -> Result<()> {
+        let found = self.check_with(trials, &AtomicBool::new(false), OTHERS_ALONE);
+        // Tests can run again after that.
+        let mut others = self.others.lock().unwrap();
+        let most = others.len().min(OTHERS_BESIDE);
+        others.drain(most..).for_each(|types| types.close());
+        found
+    }
+
+    /// `most` is how many more TypeScripts to start at most when that takes long with one.
+    fn check_with(&self, trials: Trials, is_over: &AtomicBool, most: usize) -> Result<()> {
         let Some(types) = self.types.get() else { return Ok(()) };
         let open: Vec<&Arc<Trial>> = {
             let known = self.worse.lock().unwrap();
             trials.iter().filter(|trial| types.stays_for(&trial.line.file) && !known.contains_key(&address(trial))).collect()
         };
-        let others: Vec<Arc<Types>> = types.others_for(open.len()).into_iter().map(Arc::new).collect();
-        if others.is_empty() {
-            return self.check_until(trials, &AtomicBool::new(false));
-        }
-        self.others.lock().unwrap().clone_from(&others);
+        let others: Vec<Arc<Types>> = {
+            let mut others = self.others.lock().unwrap();
+            let wanted = types.others_for(open.len(), others.len(), most);
+            others.extend((0..wanted).map(|_| Arc::new(types.another())));
+            others.clone()
+        };
         // Those of one file go together, since each takes long to check a file for the first time.
         let parts: Vec<Vec<&Arc<Trial>>> = group_by(open, |trial| trial.line.file.clone())
             .into_iter()
@@ -122,18 +135,27 @@ impl Pool {
         let next = AtomicUsize::new(0);
         let check = |types: &Types| -> Result<()> {
             while let Some(part) = parts.get(next.fetch_add(1, Ordering::SeqCst)) {
+                if is_over.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                self.check_of_file(types, &part[0].line.file, part)?;
                 for trial in part {
-                    self.is_worse_by(types, trial)?;
+                    if is_over.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    if !self.worse.lock().unwrap().contains_key(&address(trial)) {
+                        self.is_worse_by(types, trial)?;
+                    }
                 }
             }
             Ok(())
         };
-        let found = thread::scope(|scope| {
+        thread::scope(|scope| {
             let check = &check;
             join_all([types].into_iter().chain(&others).map(|types| scope.spawn(move || check(types))).collect())
-        });
-        self.others.lock().unwrap().drain(..).for_each(|types| types.close());
-        found.into_iter().collect()
+        })
+        .into_iter()
+        .collect()
     }
 
     /// Whether the type check is known to find something wrong with it.

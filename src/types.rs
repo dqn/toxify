@@ -21,8 +21,6 @@ use crate::typecheck::{
 
 type Errors = Vec<TypeError>;
 
-/// How many more at most have a TypeScript of their own.
-const MOST_OTHERS: usize = 5;
 /// By how many seconds another one has to have it end sooner.
 const WORTH_ANOTHER: f64 = 0.3;
 
@@ -33,6 +31,12 @@ struct Found {
     is_worse: bool,
     /// The errors that stop tsc before it checks a file, as the files are.
     stopping: Vec<String>,
+}
+
+/// The same for several texts, or None where it has to check one by itself.
+#[derive(Deserialize)]
+struct FoundOfEach {
+    each: Vec<Option<bool>>,
 }
 
 #[derive(Default)]
@@ -81,10 +85,14 @@ impl Types {
         Self { runner, copy, texts, process, is_closing, pace: Mutex::default(), state: Mutex::default() }
     }
 
-    /// As many others, each with a TypeScript of its own, as have `checks` more of them end sooner.
-    pub fn others_for(&self, checks: usize) -> Vec<Self> {
-        let others = others_for(checks, *self.pace.lock().unwrap());
-        (0..others).map(|_| Self::with(Arc::clone(&self.runner), Arc::clone(&self.copy), self.texts.clone())).collect()
+    /// The same with a TypeScript of its own.
+    pub fn another(&self) -> Self {
+        Self::with(Arc::clone(&self.runner), Arc::clone(&self.copy), self.texts.clone())
+    }
+
+    /// How many more others to start beside the `known` ones, and `most` in all, for so many checks to end sooner.
+    pub fn others_for(&self, checks: usize, known: usize, most: usize) -> usize {
+        others_for(checks, *self.pace.lock().unwrap(), known, most)
     }
 
     /// Get ready for changes to the first of the files, which can take longer than each of them.
@@ -159,8 +167,7 @@ impl Types {
         if !is_typed(file) {
             return none();
         }
-        // A TypeScript that stays reads little again for each. It does not wait for what is checked now.
-        if texts.len() < 2 || stays_near(&self.copy.dir.join(file)) {
+        if texts.len() < 2 {
             return unknown();
         }
         let mut state = self.state.lock().unwrap();
@@ -169,7 +176,12 @@ impl Types {
         }
         let Some(compiler) = self.compiler_of(&mut state, file)? else { return none() };
         if stays(&compiler.base) {
-            return unknown();
+            let since = Instant::now();
+            let found = self.ask_of_each(&mut state, &compiler, file, texts)?;
+            let mut pace = self.pace.lock().unwrap();
+            pace.checks += found.iter().flatten().count() as u32;
+            pace.checking += since.elapsed();
+            return Ok(found);
         }
         let copy = self.own_copy(&mut state)?;
         // The same config in the copy that is checked.
@@ -260,6 +272,25 @@ impl Types {
         Ok(Some(false))
     }
 
+    /// What the TypeScript that stays says of the file with each of the texts, where it can tell for several at once.
+    fn ask_of_each(&self, state: &mut State, compiler: &Compiler, file: &str, texts: &[&str]) -> Result<Vec<Option<bool>>> {
+        let files = self.with_importers(state, file);
+        let same = files.iter().map(|name| Ok(self.staying(state, name)?.as_ref() == Some(compiler))).collect::<Result<Vec<_>>>()?;
+        if state.has_ended || !same.iter().all(|is_same| *is_same) {
+            return Ok(vec![None; texts.len()]);
+        }
+        let names: Vec<String> = files.iter().map(|name| self.absolute(name)).collect();
+        let (config, contents) = config_for(compiler, &names);
+        let config = json!({ "file": config, "contents": contents });
+        let request =
+            json!({ "base": compiler.base, "config": config, "file": self.absolute(file), "importers": names[1..], "all": texts });
+        if let Answer::Reply(FoundOfEach { each }) = self.process()?.ask(&request, Limits::default())? {
+            return Ok(each);
+        }
+        state.has_ended = true;
+        Ok(vec![None; texts.len()])
+    }
+
     fn run(&self, state: &mut State, file: &str, text: &str) -> Result<Errors> {
         let copy = self.own_copy(state)?;
         copy.write(file, text, false)?;
@@ -281,11 +312,13 @@ impl Types {
 }
 
 /// How many others to start for so many checks. Each takes as long to get ready as the first did, and much memory.
-fn others_for(checks: usize, pace: Pace) -> usize {
+fn others_for(checks: usize, pace: Pace, known: usize, most: usize) -> usize {
     let rest = pace.checking.as_secs_f64() / f64::from(pace.checks.max(1)) * checks as f64;
     let start = pace.start.as_secs_f64();
-    let takes = |others: usize| if others == 0 { rest } else { start + (rest + start) / (others + 1) as f64 };
-    (1..=MOST_OTHERS).fold(0, |best, others| if takes(others) + WORTH_ANOTHER < takes(best) { others } else { best })
+    // Those that are there go on while the new ones get ready.
+    let takes = |new: usize| (rest + start * new as f64) / (known + new + 1) as f64;
+    let is_worth = |new: usize, best: usize| takes(new) > start && takes(new) + WORTH_ANOTHER < takes(best);
+    (1..=most.saturating_sub(known)).fold(0, |best, new| if is_worth(new, best) { new } else { best })
 }
 
 /// Tells which lines of a text a line of a changed one can be, since a change that joins or drops lines
@@ -335,6 +368,7 @@ export const free = 1;
 "#;
     const B: &str = "import type { Box } from \"./a.ts\";\nexport const size = (box: Box) => (box ? 1 : 0);\nexport const other = (box: Box) => box.same(box);\n";
     const C: &str = "import { free, shape } from \"./a.ts\";\nexport const area = shape.kind === \"square\" ? shape.side : 0;\nexport const one: number = free;\n";
+    const D: &str = "import { one } from \"./c.ts\";\nexport const two: number = one + 1;\n";
     const CONFIG: &str = r#"{"compilerOptions":{"strict":true,"module":"nodenext","allowImportingTsExtensions":true,"noEmit":true,"types":["node"],"skipLibCheck":true}}"#;
 
     /// Each with whether it makes the types wrong.
@@ -360,6 +394,42 @@ export const free = 1;
         ("declare global {\n  var maomao: number;\n}", "export const more: string = 2;", true),
     ];
 
+    /// Files that import each other, without and with a type that is told by where it is declared.
+    const E: &str = "import { twice } from \"./f.ts\";\nexport type Pair = { left: number };\nexport const sum = (pair: Pair): number => twice(pair) + 1;\n";
+    const F: &str = "import type { Pair } from \"./e.ts\";\nexport const twice = (pair: Pair): number => pair.left * 2;\n";
+    const G: &str = "import { has } from \"./h.ts\";\nexport class Door {\n  private isOpen = false;\n  look(): boolean {\n    return has(this) && this.isOpen;\n  }\n}\n";
+    const H: &str = "import type { Door } from \"./g.ts\";\nexport const has = (door: Door): boolean => Boolean(door);\n";
+
+    /// Changes to a file with this text, each with whether it makes the types wrong, and what is known of that after all
+    /// were checked at once.
+    type Changes<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str, bool, Option<bool>)]);
+    const AT_ONCE: [Changes; 3] = [
+        (
+            "src/c.ts",
+            C,
+            &[
+                ("\"square\"", "\"circle\"", true, Some(true)),
+                ("shape.side : 0", "shape.side : 1", false, Some(false)),
+                ("number = free", "string = free", true, Some(true)),
+                // What others see of the file is for a check of its own.
+                ("shape.side : 0", "shape.side : \"\"", false, None),
+                ("= free", "= (free", true, Some(true)),
+                ("\"./a.ts\";\n", "\"./a.ts\";\n\n", false, Some(false)),
+            ],
+        ),
+        (
+            "src/e.ts",
+            E,
+            &[
+                ("+ 1", "+ 2", false, Some(false)),
+                ("twice(pair) + 1", "\"\"", true, Some(true)),
+                ("left: number", "right: number", true, None),
+                ("): number", "): string", true, None),
+            ],
+        ),
+        ("src/g.ts", G, &[("&&", "||", false, None), ("this.isOpen", "1", true, None)]),
+    ];
+
     /// `own` is the directory that has the TypeScript, and `tsc` the script that stands for its tsc. Returns
     /// what that wrote to its log.
     fn check(typescript: &str, tsc: impl Fn(&Path, &Path) -> String) -> String {
@@ -381,6 +451,11 @@ export const free = 1;
             ("src/a.ts", A),
             ("src/b.ts", B),
             ("src/c.ts", C),
+            ("src/d.ts", D),
+            ("src/e.ts", E),
+            ("src/f.ts", F),
+            ("src/g.ts", G),
+            ("src/h.ts", H),
         ];
         for (name, text) in files {
             fs::write(root.join(name), text).unwrap();
@@ -391,22 +466,34 @@ export const free = 1;
         git.run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "x"]).unwrap();
 
         let copy = Copy::create(new_directory(Path::new(""), None).unwrap(), Listing::start(&git, false), None, Path::new("")).unwrap();
-        let types = Types::new(Arc::new(Runner::new().unwrap()), Arc::clone(&copy), &["src/a.ts".into(), "src/c.ts".into()]).unwrap();
+        let types = Types::new(
+            Arc::new(Runner::new().unwrap()),
+            Arc::clone(&copy),
+            &["a", "c", "d", "e", "f", "g", "h"].map(|name| format!("src/{name}.ts")),
+        )
+        .unwrap();
         // What the copy has on the disk does not matter, as a test can run there at the same time.
         copy.write("src/a.ts", "export {};\n", false).unwrap();
         let found = at_once(&CHANGES, |(from, to, _)| types.worsens("src/a.ts", &A.replacen(from, to, 1)));
         if typescript == "typescript6" {
-            let other = Types::with(Arc::clone(&types.runner), Arc::clone(&copy), types.texts.clone());
+            let other = types.another();
             let by_other = at_once(&CHANGES, |(from, to, _)| other.worsens("src/a.ts", &A.replacen(from, to, 1)));
             other.close();
             assert_eq!(by_other.unwrap(), CHANGES.map(|(_, _, is_worse)| is_worse));
+            for (file, text, changes) in AT_ONCE {
+                let texts: Vec<String> = changes.iter().map(|(from, to, ..)| text.replacen(from, to, 1)).collect();
+                let found = types.worse_among(file, &texts.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+                assert_eq!(found, changes.iter().map(|(.., found)| *found).collect::<Vec<_>>(), "{file}");
+                let found: Vec<bool> = texts.iter().map(|text| types.worsens(file, text).unwrap()).collect();
+                assert_eq!(found, changes.iter().map(|(_, _, is_worse, _)| *is_worse).collect::<Vec<_>>(), "{file}");
+            }
         }
         let texts = CHANGES.map(|(from, to, _)| A.replacen(from, to, 1));
         let at_once = types.worse_among("src/a.ts", &texts.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
         let left = fs::read_dir(copy.dir.join("src")).unwrap().count();
         types.close();
         copy.remove();
-        assert_eq!(left, 3);
+        assert_eq!(left, 8);
         for ((from, to, is_worse), found) in CHANGES.iter().zip(&at_once) {
             assert!(found.is_none_or(|found| found == *is_worse), "{from} {to}");
         }
@@ -430,11 +517,14 @@ export const free = 1;
             checks,
             checking: Duration::from_secs_f64(checking),
         };
-        assert_eq!(others_for(1000, pace(1.0, 0, 0.0)), 0);
-        assert_eq!(others_for(0, pace(1.0, 100, 10.0)), 0);
-        assert_eq!(others_for(20, pace(2.0, 100, 10.0)), 0);
-        assert_eq!(others_for(60, pace(1.0, 100, 10.0)), 4);
-        assert_eq!(others_for(1000, pace(1.0, 100, 10.0)), MOST_OTHERS);
+        // Nothing is known yet of how long one takes.
+        assert_eq!(others_for(1000, pace(1.0, 0, 0.0), 0, 5), 0);
+        assert_eq!(others_for(0, pace(1.0, 100, 10.0), 0, 5), 0);
+        assert_eq!(others_for(20, pace(2.0, 100, 10.0), 0, 5), 0);
+        assert_eq!(others_for(40, pace(1.0, 100, 10.0), 0, 5), 4);
+        assert_eq!(others_for(1000, pace(1.0, 100, 10.0), 0, 5), 5);
+        assert_eq!(others_for(1000, pace(1.0, 100, 10.0), 2, 5), 3);
+        assert_eq!(others_for(1000, pace(1.0, 100, 10.0), 2, 2), 0);
     }
 
     #[test]
