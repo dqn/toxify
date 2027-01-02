@@ -678,6 +678,18 @@ export const add = (a: number, b: number) => {
     expect(stderr).not.toContain("failing without a change");
   });
 
+  test.for(["skip", "todo"] as const)("needs no run by itself for a test file that has nothing but a test.%s", async (kind, { expect }) => {
+    using repo = new Repo({
+      "src/table.ts": "const make = (size: number) => {\n  const table: number[] = [];\n  for (let at = 0; at < size; at++) table.push(at * 2);\n  return table;\n};\nexport const table = make(4);\n",
+      "src/table.test.ts": testOf('import { table } from "./table.ts";', 'test("is long", () => expect(table.length).toBeGreaterThan(2));'),
+      "src/later.test.ts": testOf('import { table } from "./table.ts";', `test.${kind}("is right"${kind === "skip" ? ", () => expect(table).toEqual([0, 2, 4, 6])" : ""});\nvoid [table, beforeAll, expect];`),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/table.ts"]);
+    expect(changes(stdout)).toMatchObject({ "3: 2 -> 3": "survived", "3: < -> <=": "survived", "3: 0 -> 1": "survived" });
+    expect(stderr).toContain("with test files that load again");
+    expect(stderr).not.toContain("by themselves");
+  });
+
   test("goes on with the other test files while one does not end with a change", async ({ expect }) => {
     using repo = new Repo({
       "src/steps.ts": "export const steps = () => {\n  return 3;\n};\nexport const add = (a: number, b: number) => {\n  return a + b;\n};\nexport const less = (a: number) => {\n  return a - 1;\n};\n",

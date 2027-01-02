@@ -39,7 +39,19 @@ class Runner extends (vitest.TestRunner ?? vitest.VitestTestRunner) {
     if (fs.existsSync(paths[0]) && TAKES_PROCESS.test(fs.readFileSync(paths[0], "utf8"))) keepProcess();
     return super.onBeforeCollect?.(paths);
   }
+
+  /** Vitest does not tell that a file is over of which no test is to run, and has no snapshots ready for it. */
+  async onAfterRunFiles(files) {
+    for (const file of files) if (isLeftOut(file)) await this.onAfterRunSuite(file);
+    return super.onAfterRunFiles?.(files);
+  }
+
+  onAfterRunSuite(suite) {
+    return isLeftOut(suite) ? undefined : super.onAfterRunSuite?.(suite);
+  }
 }
+
+const isLeftOut = ({ mode }) => mode === "skip" || mode === "todo";
 
 /** The places that are each for a file as a whole, with that file. The changes there are in what loads instead of it. */
 const whole = new Map(plan.whole);
