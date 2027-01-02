@@ -86,6 +86,29 @@ if (pairs.length > 1 && pairs.every(([ids]) => ids.length === 0)) {
     if (WORKERS > 1) expect(fs.readdirSync(at).length).toBeGreaterThan(1);
   });
 
+  test("has few workers load several files beside themselves without waiting for each other", { timeout: 60_000 }, async ({ expect }) => {
+    using repo = new Repo({
+      "src/sums.ts": ADDS,
+      "vitest.config.ts": "export default { test: { maxWorkers: 2 } };\n",
+      // Each notices every fourth one, and the first file takes longer, so that the workers come to different files.
+      ...Object.fromEntries(
+        [0, 1, 2].map((rest) => [
+          `src/by${rest}.test.ts`,
+          testOf(
+            'import { sums } from "./sums.ts";',
+            `${rest === 0 ? "await new Promise((resolve) => setTimeout(resolve, 300));\n" : ""}const all = sums(10);\ntest("adds", () => expect(all.filter((_, at) => at % 4 === ${rest})).toEqual(${sums}.filter((_, at) => at % 4 === ${rest})));`,
+          ),
+        ]),
+      ),
+    });
+    const since = performance.now();
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/sums.ts", ...TAKES]);
+    expect(changes(stdout)).toEqual(noticed(...numbers.filter((by) => (by - 1) % 4 === 3)));
+    expect(stderr).toContain("with test files that load again");
+    // One that nobody comes to waits for 30 seconds.
+    expect(performance.now() - since).toBeLessThan(25_000);
+  });
+
   test("does not take it for noticing one that the file fails with once, as others run it", async ({ expect }) => {
     using repo = new Repo({ "src/sums.ts": ADDS });
     const at = `${repo.dir}-at`;

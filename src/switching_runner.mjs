@@ -970,13 +970,13 @@ class LoadedRunner extends Runner {
 
 /** Waits until the workers are there that load the file as it is at the same time, to see whether it passes beside
  *  itself, as it tells nothing when one of them does so after the other. Returns whether they are. `first` is how
- *  many load it before that. */
-async function meet(file, project, { first = 0 } = {}) {
+ *  many load it before that, and `together` how many wait for each other at most. */
+async function meet(file, project, { first = 0, together = Infinity } = {}) {
   const own = plan.pairs.flatMap(([ids, name], index) => (ids.length === 0 && name === file ? [index] : []));
   const board = new Board(`there-${own[0]}-${encodeURIComponent(project ?? "")}-`);
   let at = 0;
   while (!board.take(at)) at++;
-  const most = Number(fs.readFileSync(`${plan.claims}/workers`, "utf8"));
+  const most = Math.min(Number(fs.readFileSync(`${plan.claims}/workers`, "utf8")), together);
   const last = Math.min((Math.floor(at / most) + 1) * most, own.length - first) - 1;
   for (const since = performance.now(); !board.has(last) && performance.now() - since < OTHERS.most; ) await pause(1);
   return board.has(last);
@@ -1237,8 +1237,48 @@ class ReloadingRunner extends Runner {
   /** Whether the file fails as it is, beside itself in other workers. */
   isFailing = (file) => fs.existsSync(this.nameOf("fails", file));
 
+  /** Whether this worker is the first to take the pair. */
+  take(index) {
+    this.taken.add(index);
+    try {
+      fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The next load of a file without a change, beside itself in other workers. All of them go to the same file until
+   *  enough came for it, as two that wait for others at different files would wait for each other. */
+  claimBeside(only) {
+    const queue = `${plan.claims}/beside-${encodeURIComponent(this.config.name ?? "")}${only ? `-${plan.pairs.findIndex(([, file]) => file === only)}` : ""}`;
+    const files = [...new Set(plan.pairs.map(([, file]) => file))].filter((file) => !only || file === only);
+    const isLeft = (file) => !this.besides.has(file) && this.usualOf(file) && !this.isFailing(file);
+    const takeOf = (file) => {
+      const [, ...indices] = plan.pairs.flatMap(([ids, name], index) => (ids.length === 0 && name === file ? [index] : []));
+      const index = indices.find((index) => !this.taken.has(index) && this.take(index));
+      if (index === undefined) this.besides.add(file);
+      return index;
+    };
+    while (true) {
+      const known = fs.existsSync(queue) ? fs.readFileSync(queue, "utf8").trim().split("\n").map(Number) : [];
+      for (const file of known.map((at) => files[at]).filter(isLeft)) {
+        const index = takeOf(file);
+        if (index !== undefined) return { id: undefined, file, spare: plan.pairs[index][2], usual: this.usualOf(file) };
+      }
+      const next = files.findIndex((file, at) => !known.includes(at) && isLeft(file));
+      if (next === -1) return undefined;
+      // Another one can have come first, so look at it again.
+      fs.appendFileSync(queue, `${next}\n`);
+    }
+  }
+  /** The files that enough workers came to. */
+  besides = new Set();
+
   /** The next load that no worker took, or "wait" while all that is left needs to know how its file does. */
   claim(only) {
+    const beside = this.claimBeside(only);
+    if (beside) return beside;
     const files = new Map();
     let isWaiting = false;
     for (const [index, [ids, file, spare]] of plan.pairs.entries()) {
@@ -1252,12 +1292,7 @@ class ReloadingRunner extends Runner {
         isWaiting = true;
         continue;
       }
-      this.taken.add(index);
-      try {
-        fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
-      } catch {
-        continue;
-      }
+      if (!this.take(index)) continue;
       // What does not run without the change does not with it.
       if (ids.length > 0 && !usual.reached.has(plan.places[ids[0]])) note("unreached", file, ids[0]);
       else return { id: ids[0], file, spare, usual };
@@ -1285,7 +1320,7 @@ class ReloadingRunner extends Runner {
     this.waitedSince = undefined;
     const label = id === undefined ? `-${worker}` : String(id);
     note("try", file, label);
-    const hasMet = id !== undefined || !usual || (await meet(file, this.config.name, { first: 1 }));
+    const hasMet = id !== undefined || !usual || (await meet(file, this.config.name, { first: 1, together: 2 }));
     const started = performance.now();
     const spare = [...notReaching, ...(usual?.slow ?? [])];
     const { failure, isUncaught, ran, reached, rounds, isEndless, tests, lines } = await this.load(file, {
@@ -1294,7 +1329,8 @@ class ReloadingRunner extends Runner {
       ...this.within(id === undefined ? undefined : usual),
     });
     note("loaded", file, label);
-    if (!hasMet) return;
+    // It is over for those that wait for it, although it does not tell how the file does beside itself.
+    if (!hasMet) return fs.appendFileSync(this.nameOf("done", file), ".");
     if (id === undefined) return this.learn(file, failure, usual ?? { ...usualWith(tests, performance.now() - started, rounds), reached: [...reached], lines, fits: roomForMore() });
     if (isEndless) note("late", file, id);
     else if (!failure) note("passed", file, id, reached.has(plan.places[id]));
