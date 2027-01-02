@@ -407,11 +407,13 @@ function processes() {
   });
 }
 
-/** End this process once a test has gone on for too long with a change on, which nothing in its worker
- *  can end, and call `onOver` once nothing is left to do for the tests that workers share. Before that, end
+/** End a worker in which a test has gone on for too long with a change on, as nothing in it can end that, or this
+ *  process where others cannot go on for it, and call `onOver` once nothing is left to do for the tests that workers share. Before that, end
  *  what the worker waits for. The function it returns stops watching. */
-function watch({ log, claims, patience, usual, spread }, onOver) {
+function watch({ log, claims, patience, usual, spread }, { onOver, helpers }) {
   const files = new Map();
+  /** The tests that each worker ran without a change, and what the last one reached and was tried with. */
+  const ran = new Map();
   /** How long each shared test takes, and which files are done. */
   const [shared, over] = [new Map(), new Set()];
   let isOver = spread.length === 0;
@@ -435,6 +437,9 @@ function watch({ log, claims, patience, usual, spread }, onOver) {
         // Several workers can run the same file then, each with another change.
         const file = patience ? `${name} ${number}` : `${name} ${entry.at(-1)}`;
         const before = files.get(file);
+        if (kind === "enters") ran.set(entry.at(-1), { tests: [], reached: [], tried: [] });
+        if (kind === "test") Object.assign(ran.get(entry.at(-1)) ?? {}, { reached: entry[3], tried: [] }).tests?.push(entry[4]);
+        if (kind === "try") ran.get(entry.at(-1))?.tried.push(number);
         files.set(file, { kind, name, number, worker: entry.at(-1), since: now, ended: 0, took: kind === "test" ? number : (before?.took ?? 0) });
       }
     }
@@ -463,7 +468,11 @@ function watch({ log, claims, patience, usual, spread }, onOver) {
     const late = [...files.values()].filter(isLate);
     // It is null for several changes at once, which are then tried one by one.
     for (const { name, number } of late) fs.appendFileSync(log, `${JSON.stringify(["late", name, Number(number)])}\n`);
-    if (late.length > 0) process.exit(1);
+    for (const [key, one] of files) {
+      if (!late.includes(one)) continue;
+      if (patience || !helpers?.replace(one, ran.get(one.worker))) process.exit(1);
+      files.delete(key);
+    }
     if (!isOver && spread.every((name) => over.has(name))) {
       isOver = true;
       onOver();
@@ -490,9 +499,9 @@ class Helpers {
   /** Whether the run is over that has each test file once. */
   isLast = false;
 
-  constructor(vitest, specs, { claims, workers }) {
+  constructor(vitest, specs, { claims, workers, log, plan }) {
     this.vitest = vitest;
-    this.claims = claims;
+    Object.assign(this, { claims, log, plan });
     const projects = [...new Set(specs.map((spec) => spec.project))];
     this.most = Math.min(workers, ...projects.map(({ config }) => workersOf(config, { workers }) ?? Infinity));
     if (this.most < 2) return;
@@ -555,6 +564,41 @@ class Helpers {
     // What others left in their processes does not matter there.
     file.spec.project.config.isolate = true;
     one.ended = this.vitest.pool.runTests([file.spec], []).catch(() => {}).finally(() => this.pending.delete(one));
+  }
+
+  /** End a worker that does not get on with a change, and have others go on with its file without that one. Returns
+   *  whether that is possible. `ran` has the tests that it ran without a change, and what the last one reached and was tried with. */
+  replace({ name, number, worker }, ran) {
+    const [pid, thread] = worker.split("-").map(Number);
+    const own = this.files?.find(({ spec, directory }) => spec.moduleId === name && fs.existsSync(path.join(directory, `by-${worker}`)));
+    if (!own || !ran?.tests.length || thread !== 0 || pid === process.pid) return false;
+    const inFile = (one) => path.join(own.directory, one);
+    endAwaited(this.log, worker);
+    process.kill(pid, "SIGKILL");
+    const { changes, noticed: states } = JSON.parse(fs.readFileSync(this.plan, "utf8"));
+    const noticed = fs.openSync(states, "r+");
+    fs.writeSync(noticed, Buffer.from([1]), 0, 1, number);
+    fs.closeSync(noticed);
+    const test = ran.tests.at(-1);
+    const size = `c/size-${test}`;
+    if (!fs.existsSync(inFile("done"))) {
+      // It was alone until now, and what it tried holds.
+      fs.appendFileSync(inFile("progress"), ran.tests.slice(0, -1).map((id) => `-${id}\n`).join(""));
+      fs.writeFileSync(inFile("done"), JSON.stringify({ test, ids: ran.tried }));
+    } else if (fs.existsSync(inFile(size))) {
+      // The others take what it had for done.
+      const count = JSON.parse(fs.readFileSync(inFile(size), "utf8"));
+      const taken = fs.readdirSync(inFile("c")).filter((one) => one.startsWith(`${test}-`) && fs.readFileSync(inFile(`c/${one}`), "latin1") === worker);
+      const isTaken = (id) => taken.includes(`${test}-${Math.floor(id / count)}`);
+      const ids = ran.reached.flatMap((place) => changes[place]).filter((id) => isTaken(id) && !ran.tried.includes(id));
+      fs.appendFileSync(this.log, `${JSON.stringify(["untried", name, ids])}\n`);
+    }
+    fs.appendFileSync(inFile("progress"), `!${test}\n`);
+    const { before, pool } = JSON.parse(fs.readFileSync(inFile(`by-${worker}`), "utf8"));
+    if (before > 0) fs.rmSync(path.join(this.claims, `pool-${pool}`), { force: true });
+    fs.writeFileSync(inFile(`in-${before}`), "");
+    fs.writeFileSync(inFile(`out-${before}`), "");
+    return true;
   }
 
   /** Wait until nothing is left to do. Workers that still load a file then have nothing to try. */
@@ -624,8 +668,8 @@ async function sweep({ vitest, tests, early, setups }, request) {
   };
   // Vitest 5 keeps the one that it made first.
   vitest.getSequencer = () => new sequence.sequencer();
-  const stop = watch(request, () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}));
   const helpers = request.helps ? new Helpers(vitest, specs, request) : undefined;
+  const stop = watch(request, { onOver: () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}), helpers });
   try {
     await vitest.runTestSpecifications(specs);
     await helpers?.end();

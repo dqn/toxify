@@ -650,6 +650,30 @@ export const add = (a: number, b: number) => {
     expect(repo.processes()).toEqual([]);
   });
 
+  test("goes on with the other test files while one does not end with a change", async ({ expect }) => {
+    using repo = new Repo({
+      "src/steps.ts": "export const steps = () => {\n  return 3;\n};\nexport const add = (a: number, b: number) => {\n  return a + b;\n};\nexport const less = (a: number) => {\n  return a - 1;\n};\n",
+      "src/walk.ts": 'import { steps } from "./steps.ts";\nexport const walk = () => {\n  const most = steps();\n  let at = 0;\n  while (at !== most) at++;\n  return at;\n};\n',
+      "src/steps.test.ts": testOf(
+        'import { add, less } from "./steps.ts";\nimport { walk } from "./walk.ts";',
+        'test("adds", () => expect(add(1, 2)).toBe(3));\ntest("walks", () => expect(walk()).toBe(3));\ntest("takes away", () => expect(less(3)).toBe(2));',
+      ),
+      "src/long.test.ts": testOf(
+        'import { appendFileSync } from "node:fs";\nimport { less } from "./steps.ts";',
+        'appendFileSync("loads", "x");\ntest("takes long", () => new Promise((resolve) => setTimeout(resolve, 7000)), 30_000);\ntest("is there", () => expect(less).toBeTypeOf("function"));',
+      ),
+    });
+    const loads = path.join(repo.dir, "loads");
+    fs.writeFileSync(loads, "");
+    const long = fs.readFileSync(path.join(repo.dir, "src/long.test.ts"), "utf8").replace('"loads"', JSON.stringify(loads));
+    repo.commit({ "src/long.test.ts": long });
+    const subs = [["return 3", "return -1"], ["a + b", "a - b"], ["a - 1", "a + 1"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
+    const { stdout } = await repo.run(["run", "--json", "src/steps.ts", ...subs]);
+    expect(changes(stdout)).toEqual({ "2: return 3 -> return -1": "timeout", "5: a + b -> a - b": "killed", "8: a - 1 -> a + 1": "killed" });
+    expect(fs.readFileSync(loads, "utf8")).toBe("x");
+    expect(repo.processes()).toEqual([]);
+  });
+
   test("ends each loop that goes on for good where it is", async ({ expect }) => {
     const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
     const loops = names.map((name) => `export const ${name} = (n: number) => {\n  let at = 0;\n  while (at < n) at++;\n  do {\n    at += 1;\n  } while (at < n + 2);\n  return at;\n};\n`);

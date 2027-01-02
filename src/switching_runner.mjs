@@ -389,10 +389,10 @@ class Board {
     return new Set(names.map((name) => name.slice(start.length)));
   }
 
-  /** Whether this worker is the first to take something. */
+  /** Whether this worker is the first to take something, which then tells by whom it is taken. */
   take(name) {
     try {
-      fs.closeSync(fs.openSync(`${plan.claims}/${this.own}${name}`, "wx"));
+      fs.writeFileSync(`${plan.claims}/${this.own}${name}`, worker, { flag: "wx" });
       return true;
     } catch {
       return false;
@@ -518,6 +518,8 @@ class SwitchingRunner extends Runner {
   /** What the first one tried before others joined, which are changes with the test that ran then. */
   done;
   finished = [];
+  /** How many of the places that are reached outside of the tests the notes have. */
+  toldOutside = 0;
   /** The changes that were noticed here, with when that was. */
   noticed = [];
   /** Those with which a loop seemed not to end here before it did in another worker. */
@@ -536,7 +538,7 @@ class SwitchingRunner extends Runner {
     run.isFirst = (id) => this.endless.has(id) || (new Board("endless-").take(id) && Boolean(this.endless.add(id)));
     // Without isolation, one can have a file after another.
     Object.assign(this, { isOver: false, numbers: new Map(), before: 0, isShared: false, isAlone: false, hasSkipped: false, done: undefined });
-    Object.assign(this, { finished: [], noticed: [], cost: -performance.now(), spent: 0, used: 0, begun: 0 });
+    Object.assign(this, { finished: [], toldOutside: 0, noticed: [], cost: -performance.now(), spent: 0, used: 0, begun: 0 });
     this.file = paths[0];
     const own = sharing?.boards[`${this.config.name ?? ""} ${this.file}`];
     if (own !== undefined) {
@@ -547,6 +549,7 @@ class SwitchingRunner extends Runner {
       this.isAlone = this.board.has("alone");
       if (this.isShared) this.keepApart();
       else new Board("pool-").take(process.env.VITEST_POOL_ID);
+      this.board.put(`by-${worker}`, { before: this.before, pool: process.env.VITEST_POOL_ID });
     }
     note("enters", this.file);
     return super.onBeforeCollect?.(paths);
@@ -855,6 +858,9 @@ class SwitchingRunner extends Runner {
 
   finish(test) {
     this.finished.push(test.id);
+    // A worker that has to be ended does not come to tell.
+    if (run.outside.size > this.toldOutside) note("outside-of", this.file, [...run.outside]);
+    this.toldOutside = run.outside.size;
     if (this.isShared) this.progress.add(`-${test.id}`);
   }
 

@@ -94,7 +94,8 @@ pub fn leave_out(root: &Path, changes: &[usize]) -> Result<()> {
 /// The files by which maomao and the runner in the workers of Vitest talk to each other.
 pub struct Plan {
     pub runner: PathBuf,
-    plan: PathBuf,
+    /// What the runner reads.
+    pub plan: PathBuf,
     log: PathBuf,
     noticed: PathBuf,
     /// Whether that is the file of a run in another copy.
@@ -516,7 +517,7 @@ impl Notes {
                         notes.noticed.entry(id).or_default().push(failure);
                     }
                 }
-                "leaves" => notes.outside.extend(numbers(2)),
+                "leaves" | "outside-of" => notes.outside.extend(numbers(2)),
                 "end" => {
                     notes.ended.insert(project(3));
                     notes.outside.extend(numbers(2));

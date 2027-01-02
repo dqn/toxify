@@ -62,6 +62,7 @@ struct SweepRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     tests: Option<Vec<String>>,
     sweep: PathBuf,
+    plan: PathBuf,
     log: PathBuf,
     /// How many test files to run at the same time at most.
     workers: usize,
@@ -274,6 +275,7 @@ impl KeptVitest {
             changed: self.absolute(changed),
             tests: tests.map(|tests| self.absolute(tests)),
             sweep: plan.runner.clone(),
+            plan: plan.plan.clone(),
             log: plan.log().to_owned(),
             workers: pace.workers,
             patience: pace.patience,
