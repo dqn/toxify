@@ -155,6 +155,39 @@ test("starts", () => expect(state).toBe("started"));`,
     expect(stderr).toMatch(/making sure of \d+ of them, with test files that load again/);
   });
 
+  /** Nothing tells a change in `double` from the code without it once the cache has the value. */
+  const CACHED = `const cache = new Map<string, number>();
+const double = (n: number) => n * 2;
+export const sizeOf = (name: string) => {
+  if (!cache.has(name)) cache.set(name, double(name.length));
+  return cache.get(name);
+};
+export const other = (n: number) => {
+  const more = n + 1;
+  return more > 0;
+};
+`;
+
+  test.for([
+    ["waits", "", "await new Promise((resolve) => setTimeout(resolve, 1200));"],
+    ["waits for a process", 'import { execFile } from "node:child_process";\nimport { promisify } from "node:util";', 'await promisify(execFile)("sleep", ["1.2"]);'],
+  ])("loads a file that takes long again for what a cache hides from it, also when others run more of the code: %s", async ([, imports, waits], { expect }) => {
+    using repo = new Repo({
+      "src/size.ts": CACHED,
+      "test/long.test.ts": testOf(
+        `${imports}\nimport { sizeOf } from "../src/size.ts";`,
+        `test("knows sizes", async () => {\n  ${waits}\n  expect(sizeOf("small")).toBe(10);\n});`,
+      ),
+      "test/wide.test.ts": testOf(
+        'import { other, sizeOf } from "../src/size.ts";',
+        'test("runs more", () => expect([typeof sizeOf("small"), typeof other(1)]).toEqual(["number", "boolean"]));',
+      ),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/size.ts:2"]);
+    expect(changes(stdout)).toMatchObject({ "2: * -> /": "killed", "2: 2 -> 3": "killed" });
+    expect(stderr.includes("spreading the tests of test/long.test.ts")).toBe(imports !== "" && WORKERS > 1);
+  });
+
   test.for([
     ["", "starts"],
     // Nothing undoes that, so the file fails when the same worker loads it again.

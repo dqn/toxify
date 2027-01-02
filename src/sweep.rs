@@ -690,12 +690,8 @@ impl Notes {
             if reaching.is_empty() {
                 return Noticed::Not { is_reached: false };
             }
-            // A test passed with it, but what an earlier run of the test left can be why. For a file that
-            // takes long, that has to do, unless no other one runs more of the code.
-            let most = reaching.iter().filter_map(|name| Some((self.files.get(*name)?.reached.len(), *name))).max().map(|(_, name)| name);
-            let is_wanted =
-                |name: &&String| Some(*name) == most || self.files.get(*name).is_none_or(|notes| !has_tried(notes) || notes.took < LONG);
-            Noticed::Unsure(reaching.into_iter().filter(is_wanted).cloned().collect())
+            // A test passed with it, but what an earlier run of the test left, such as in a cache, can be why.
+            Noticed::Unsure(reaching.into_iter().cloned().collect())
         };
         let mut passed = HashSet::new();
         for (name, notes) in self.files.iter().filter(|(_, notes)| notes.has_ended()) {
@@ -731,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_a_test_file_that_takes_long_again_only_when_no_other_runs_more_of_the_code() {
+    fn loads_each_test_file_again_that_reaches_a_change_also_when_it_takes_long() {
         let log = r#"["test","/copy/all.test.ts",1500,[1,2,3]]
 ["end","/copy/all.test.ts",[]]
 ["test","/copy/one.test.ts",1500,[1,4]]
@@ -740,7 +736,7 @@ mod tests {
 ["end","/copy/quick.test.ts",[]]
 "#;
         let found = swept(log, &[Some(1), Some(4), Some(5)]);
-        assert!(matches!(&found[0], Noticed::Unsure(tests) if tests[..] == ["all.test.ts", "quick.test.ts"]), "{found:?}");
+        assert!(matches!(&found[0], Noticed::Unsure(tests) if tests[..] == ["all.test.ts", "one.test.ts", "quick.test.ts"]), "{found:?}");
         assert!(matches!(&found[1], Noticed::Unsure(tests) if tests[..] == ["one.test.ts"]), "{found:?}");
         assert!(matches!(found[2], Noticed::Not { is_reached: false }), "{found:?}");
     }
