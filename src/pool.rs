@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -13,6 +13,9 @@ use crate::trials::{Trial, Verdict, address};
 use crate::types::Types;
 
 pub type Trials<'a> = &'a [Arc<Trial>];
+/// How many changes of a file one TypeScript checks before it looks for more.
+const AT_ONCE: usize = 8;
+
 type Judge<'a> = dyn Fn(&Bench, &Arc<Trial>) -> Result<Judged> + Sync + 'a;
 type Next<'a> = dyn Fn(&Arc<Trial>) -> Vec<Arc<Trial>> + Sync + 'a;
 /// Whether a trial takes a run of its own, for which those that take none need not wait.
@@ -26,6 +29,8 @@ pub type Joining = Task<Option<Arc<Bench>>>;
 pub struct Pool {
     shared: Arc<Shared>,
     types: OnceLock<Arc<Types>>,
+    /// More of them, as long as there is much to check.
+    others: Mutex<Vec<Arc<Types>>>,
     /// What the type check said of each trial.
     worse: Mutex<HashMap<usize, bool>>,
     /// What the code does not build without or with.
@@ -34,7 +39,7 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(shared: Arc<Shared>) -> Self {
-        Self { shared, types: OnceLock::new(), worse: Mutex::default(), broken: Mutex::default() }
+        Self { shared, types: OnceLock::new(), others: Mutex::default(), worse: Mutex::default(), broken: Mutex::default() }
     }
 
     /// Check the types from now on, and get ready for changes to the files.
@@ -46,6 +51,7 @@ impl Pool {
         if let Some(types) = self.types.get() {
             types.close();
         }
+        self.others.lock().unwrap().iter().for_each(|types| types.close());
     }
 
     pub fn log_broken(&self) {
@@ -93,6 +99,41 @@ impl Pool {
             self.is_worse(trial)?;
         }
         Ok(())
+    }
+
+    /// Check the trials for types as `check_until` does, while no test runs: with more than one TypeScript when that
+    /// takes long.
+    pub fn check_rest(&self, trials: Trials) -> Result<()> {
+        let Some(types) = self.types.get() else { return Ok(()) };
+        let open: Vec<&Arc<Trial>> = {
+            let known = self.worse.lock().unwrap();
+            trials.iter().filter(|trial| types.stays_for(&trial.line.file) && !known.contains_key(&address(trial))).collect()
+        };
+        let others: Vec<Arc<Types>> = types.others_for(open.len()).into_iter().map(Arc::new).collect();
+        if others.is_empty() {
+            return self.check_until(trials, &AtomicBool::new(false));
+        }
+        self.others.lock().unwrap().clone_from(&others);
+        // Those of one file go together, since each takes long to check a file for the first time.
+        let parts: Vec<Vec<&Arc<Trial>>> = group_by(open, |trial| trial.line.file.clone())
+            .into_iter()
+            .flat_map(|(_, trials)| trials.chunks(AT_ONCE).map(<[_]>::to_vec).collect::<Vec<_>>())
+            .collect();
+        let next = AtomicUsize::new(0);
+        let check = |types: &Types| -> Result<()> {
+            while let Some(part) = parts.get(next.fetch_add(1, Ordering::SeqCst)) {
+                for trial in part {
+                    self.is_worse_by(types, trial)?;
+                }
+            }
+            Ok(())
+        };
+        let found = thread::scope(|scope| {
+            let check = &check;
+            join_all([types].into_iter().chain(&others).map(|types| scope.spawn(move || check(types))).collect())
+        });
+        self.others.lock().unwrap().drain(..).for_each(|types| types.close());
+        found.into_iter().collect()
     }
 
     /// Whether the type check is known to find something wrong with it.
@@ -213,7 +254,11 @@ impl Pool {
         if let Some(known) = self.worse.lock().unwrap().get(&address(trial)) {
             return Ok(*known);
         }
-        let worsens = |text: String| self.types.get().map_or(Ok(false), |types| types.worsens(&trial.line.file, &text));
+        self.types.get().map_or(Ok(false), |types| self.is_worse_by(types, trial))
+    }
+
+    fn is_worse_by(&self, types: &Types, trial: &Arc<Trial>) -> Result<bool> {
+        let worsens = |text: String| types.worsens(&trial.line.file, &text);
         let is_worse = worsens(trial.mutated())? && trial.mutated_alike().map_or(Ok(true), worsens)?;
         self.worse.lock().unwrap().insert(address(trial), is_worse);
         Ok(is_worse)

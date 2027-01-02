@@ -202,6 +202,10 @@ fn arguments(base: &Path, config: &Path) -> Vec<String> {
 /// Start the process in which such a TypeScript stays.
 pub fn start_types(runner: &Runner, root: &Path) -> Result<Started> {
     let program = root.join(".git/maomao-types.mjs");
+    // Another one can be about to read it.
+    if fs::read(&program).is_ok_and(|text| text == PROGRAM.as_bytes()) {
+        return runner.start(node()?.as_os_str(), &[text(&program), text(root)], root, &[]);
+    }
     fs::write(&program, PROGRAM)?;
     runner.start(node()?.as_os_str(), &[text(&program), text(root)], root, &[])
 }

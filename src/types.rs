@@ -3,6 +3,7 @@ use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -19,6 +20,11 @@ use crate::typecheck::{
 };
 
 type Errors = Vec<TypeError>;
+
+/// How many more at most have a TypeScript of their own.
+const MOST_OTHERS: usize = 5;
+/// By how many seconds another one has to have it end sooner.
+const WORTH_ANOTHER: f64 = 0.3;
 
 /// What the TypeScript that stays says of a file with a text.
 #[derive(Deserialize)]
@@ -40,6 +46,15 @@ struct State {
     own: Option<Arc<Copy>>,
 }
 
+/// How long the TypeScript that stays took until now.
+#[derive(Clone, Copy, Default)]
+struct Pace {
+    /// To get ready.
+    start: Duration,
+    checks: u32,
+    checking: Duration,
+}
+
 /// Tells which changes to a file add a type error, apart from the runs of the tests: one after another
 /// in a TypeScript that stays, or, from version 7 on, with tsc in a copy of its own.
 pub struct Types {
@@ -49,6 +64,7 @@ pub struct Types {
     texts: IndexMap<String, String>,
     process: OnceLock<Started>,
     is_closing: AtomicBool,
+    pace: Mutex<Pace>,
     /// Held while something is checked.
     state: Mutex<State>,
 }
@@ -57,7 +73,18 @@ impl Types {
     pub fn new(runner: Arc<Runner>, copy: Arc<Copy>, changed: &[String]) -> Result<Self> {
         let texts = copy.files_among(changed)?.into_iter().map(|name| Ok((name.clone(), copy.read(&name)?)));
         let texts = texts.collect::<Result<_>>()?;
-        Ok(Self { runner, copy, texts, process: OnceLock::new(), is_closing: AtomicBool::new(false), state: Mutex::default() })
+        Ok(Self::with(runner, copy, texts))
+    }
+
+    fn with(runner: Arc<Runner>, copy: Arc<Copy>, texts: IndexMap<String, String>) -> Self {
+        let (process, is_closing) = (OnceLock::new(), AtomicBool::new(false));
+        Self { runner, copy, texts, process, is_closing, pace: Mutex::default(), state: Mutex::default() }
+    }
+
+    /// As many others, each with a TypeScript of its own, as have `checks` more of them end sooner.
+    pub fn others_for(&self, checks: usize) -> Vec<Self> {
+        let others = others_for(checks, *self.pace.lock().unwrap());
+        (0..others).map(|_| Self::with(Arc::clone(&self.runner), Arc::clone(&self.copy), self.texts.clone())).collect()
     }
 
     /// Get ready for changes to the first of the files, which can take longer than each of them.
@@ -77,7 +104,10 @@ impl Types {
         for file in files.iter().filter(|file| is_typed(file)) {
             let Some(compiler) = self.compiler_of(state, file)? else { continue };
             if stays(&compiler.base) {
-                return self.ask(state, file, None).map(drop);
+                let since = Instant::now();
+                self.ask(state, file, None)?;
+                self.pace.lock().unwrap().start = since.elapsed();
+                return Ok(());
             }
             checked.get_or_insert(file);
         }
@@ -95,7 +125,11 @@ impl Types {
         if self.compiler_of(&mut state, file)?.is_none() {
             return Ok(false);
         }
+        let since = Instant::now();
         if let Some(is_worse) = self.ask(&mut state, file, Some(text))? {
+            let mut pace = self.pace.lock().unwrap();
+            pace.checks += 1;
+            pace.checking += since.elapsed();
             return Ok(is_worse);
         }
         if self.is_closing.load(Ordering::SeqCst) {
@@ -246,6 +280,14 @@ impl Types {
     }
 }
 
+/// How many others to start for so many checks. Each takes as long to get ready as the first did, and much memory.
+fn others_for(checks: usize, pace: Pace) -> usize {
+    let rest = pace.checking.as_secs_f64() / f64::from(pace.checks.max(1)) * checks as f64;
+    let start = pace.start.as_secs_f64();
+    let takes = |others: usize| if others == 0 { rest } else { start + (rest + start) / (others + 1) as f64 };
+    (1..=MOST_OTHERS).fold(0, |best, others| if takes(others) + WORTH_ANOTHER < takes(best) { others } else { best })
+}
+
 /// Tells which lines of a text a line of a changed one can be, since a change that joins or drops lines
 /// moves the errors below it: the same line above where the two differ, as far up or down as the rest moved
 /// below that, and each of the lines between.
@@ -353,6 +395,12 @@ export const free = 1;
         // What the copy has on the disk does not matter, as a test can run there at the same time.
         copy.write("src/a.ts", "export {};\n", false).unwrap();
         let found = at_once(&CHANGES, |(from, to, _)| types.worsens("src/a.ts", &A.replacen(from, to, 1)));
+        if typescript == "typescript6" {
+            let other = Types::with(Arc::clone(&types.runner), Arc::clone(&copy), types.texts.clone());
+            let by_other = at_once(&CHANGES, |(from, to, _)| other.worsens("src/a.ts", &A.replacen(from, to, 1)));
+            other.close();
+            assert_eq!(by_other.unwrap(), CHANGES.map(|(_, _, is_worse)| is_worse));
+        }
         let texts = CHANGES.map(|(from, to, _)| A.replacen(from, to, 1));
         let at_once = types.worse_among("src/a.ts", &texts.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
         let left = fs::read_dir(copy.dir.join("src")).unwrap().count();
@@ -373,6 +421,20 @@ export const free = 1;
 
     fn noting(real: &Path, log: &Path) -> String {
         format!("#!/bin/sh\necho \"$@\" >> '{}'\nexec node '{}/bin/tsc' \"$@\"\n", log.display(), real.display())
+    }
+
+    #[test]
+    fn starts_others_only_for_what_takes_far_longer_than_to_get_ready() {
+        let pace = |start: f64, checks: u32, checking: f64| Pace {
+            start: Duration::from_secs_f64(start),
+            checks,
+            checking: Duration::from_secs_f64(checking),
+        };
+        assert_eq!(others_for(1000, pace(1.0, 0, 0.0)), 0);
+        assert_eq!(others_for(0, pace(1.0, 100, 10.0)), 0);
+        assert_eq!(others_for(20, pace(2.0, 100, 10.0)), 0);
+        assert_eq!(others_for(60, pace(1.0, 100, 10.0)), 4);
+        assert_eq!(others_for(1000, pace(1.0, 100, 10.0)), MOST_OTHERS);
     }
 
     #[test]

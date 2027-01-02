@@ -385,7 +385,7 @@ impl Attempts {
             self.load(command, (&self.to_load(trials, found), &passed(found)), found, (swept, &mut reloaded), Loads::New)?;
         }
         // What the type check finds wrong has parts to load too. They all go at once, as each round takes long.
-        self.pool.check_until(&passed(found), &AtomicBool::new(false))?;
+        self.pool.check_rest(&passed(found))?;
         // The parts of the lines that only turned out to be noticed there.
         self.load(command, (&self.to_load(trials, found), &passed(found)), found, (swept, &mut reloaded), Loads::Both)
     }
