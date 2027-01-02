@@ -115,9 +115,12 @@ lines that hold only types are left out.
 
 ## Where it runs
 
-`maomao` runs the tests in a temporary copy, and never edits your checkout. But the copy links to the
+`maomao` runs the tests in temporary copies, and never edits your checkout. But a copy links to the
 installed packages, and to ignored files and directories that are too large to copy, so a test that
 writes to those can write to the ones in your checkout.
+
+The same test can run several times at once. Where it fails because of that, such as when it needs a fixed
+port, `maomao` runs it alone instead.
 
 What a run keeps for the next one is in `~/Library/Caches/maomao` on macOS and `~/.cache/maomao` on
 Linux, or in `<dir>/maomao` with `MAOMAO_CACHE=<dir>`. It is safe to delete.

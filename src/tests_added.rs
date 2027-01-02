@@ -22,8 +22,10 @@ pub const HELP: &str = r#"usage: maomao tests [options] [-- <vitest args>]
 
 Runs the tests a change adds or edits with the change and with its source files reverted, and lists
 the ones that pass both times. The change is what HEAD adds since its merge base with the default
-branch, unless an option says otherwise. Run it in the package that has the tests. It works on a
-temporary copy of the commit, so it neither edits the checkout nor sees uncommitted changes.
+branch, unless an option says otherwise. Run it in the package that has the tests. It works on
+temporary copies of the commit, so it neither edits the checkout nor sees uncommitted changes. The
+tests run with the change and without it at the same time, and alone again where that may have made
+them fail. Those in e2e directories never run twice at once.
 
 options:
   --since <commit>     take the merge base with this commit, not with the default branch
