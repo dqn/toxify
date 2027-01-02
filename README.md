@@ -1,5 +1,7 @@
 # maomao
 
+English | [日本語](https://github.com/dqn/maomao/blob/main/README.ja.md)
+
 Mutation testing for a whole project, or for the lines you change.
 
 `maomao` removes the lines of your code one at a time, runs the tests each time, and lists the lines they
@@ -16,6 +18,29 @@ npm install --save-dev @dqn/maomao
 
 It runs on macOS and Linux, and needs Git and Node. It finds the tests to run with Vitest, or takes any
 other command. To run it with `npx`, use `npx @dqn/maomao`: on npm, `maomao` is another package.
+
+## Speed
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dqn/maomao/main/docs/speed-dark.svg">
+  <img src="https://raw.githubusercontent.com/dqn/maomao/main/docs/speed-light.svg" width="720" alt="Bar chart of the seconds in the table below: maomao takes the least for each of the five libraries.">
+</picture>
+
+Seconds to test the whole `src` of a library without a cache, and in parentheses how many changes that tries:
+
+|  | maomao | [StrykerJS](https://stryker-mutator.io) | [mutator](https://github.com/mizchi/mutator) | [mootant](https://github.com/mootantjs/mootant) |
+| --- | --- | --- | --- | --- |
+| [defu](https://github.com/unjs/defu) | **0.9 s** (108) | 2.7 s (103) | 2.8 s (107) | 3.6 s (59) |
+| [scule](https://github.com/unjs/scule) | **2.2 s** (193) | 2.8 s (81) | 5.3 s (154) | 7.9 s (126) |
+| [cookie-es](https://github.com/unjs/cookie-es) | **3.6 s** (751) | 9.4 s (725) | 11.4 s (730) | 16.9 s (509) |
+| [ufo](https://github.com/unjs/ufo) | **11.0 s** (1,336) | 15.4 s (1,017) | 26.8 s (1,136) | 29.5 s (864) |
+| [pathe](https://github.com/unjs/pathe) | **56.5 s** (1,312) | 62.9 s (957) | 63.7 s (1,026) | stopped after 290 s |
+
+Each is the median of three runs with the default options, one tool after another: `maomao run`,
+`stryker run` with its Vitest runner on `src/**/*.ts`, `mutator`, and `mootant run src --no-cache`. They ran
+in January 2027 with maomao 0.2.1, StrykerJS 10.3.0, mutator 0.5.15, mootant 0.7.0, Vitest 5.1.2, and Node 26
+on an Apple M3 Pro with 12 cores. The tools do not make the same changes, so the times compare whole runs, not
+single changes. mootant ran only once on pathe. Other projects can turn out otherwise.
 
 ## Usage
 
@@ -159,6 +184,8 @@ step pass with one, and fail only when `maomao` cannot tell:
 `cargo test` runs the unit tests, and `pnpm test` those and the ones in `test`, which run the program on
 small repositories. To run those with another Vitest, install the packages of `package.json` with that
 version elsewhere, and name the `node_modules` there in `MAOMAO_TEST_MODULES`.
+
+The chart above is drawn by `node docs/speed.mjs`, from the numbers in that file.
 
 A tag such as `v0.1.0`, which names the version in `Cargo.toml`, publishes the npm packages.
 
