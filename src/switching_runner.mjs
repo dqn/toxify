@@ -1005,6 +1005,10 @@ class SwitchingRunner extends Runner {
 /** How long a file may take to load, in milliseconds, for a loop in it not to count as one without an end. */
 const LOADING = 500;
 
+/** How long a file may take to load with changes on that takes this long without one, in milliseconds. A test that
+ *  waits for too long ends by itself before that. */
+const mostOf = (took, { testTimeout }) => took * 10 + Math.max(testTimeout || Infinity, 5000) + 1000;
+
 /** The settings with that much more time for each test, in milliseconds, as others run beside it. */
 const withPatience = (config, ms) => {
   const longer = (time) => (time > 0 ? time + ms : time);
@@ -1082,7 +1086,7 @@ class LoadingRunner extends LoadedRunner {
     if (!this.ids) throw new Error("maomao: nothing to try");
     // Several workers can load the file without a change, which only differ in this.
     this.label = this.ids.join() || `-${process.pid}`;
-    note("try", this.file, this.label);
+    note("try", this.file, this.label, this.ids.length > 0 && this.usual.took < Infinity ? this.usual.most : null);
     const caught = (error) => this.notice(undefined, error ?? new Error("rejected"));
     process.on("unhandledRejection", caught).on("uncaughtException", caught);
     run.reached = new Set();
@@ -1104,7 +1108,7 @@ class LoadingRunner extends LoadedRunner {
         fs.closeSync(fs.openSync(`${plan.claims}/${name}`, "wx"));
         [this.claimed, this.held] = [`${plan.claims}/${name}`, `${plan.claims}/held-${name}`];
         // It loads the code too, which the time is not known of.
-        [this.spare, this.usual] = [spare, { took: rounds === null ? Infinity : took + LOADING, rounds: rounds ?? 0, most: took * 10 + 15_000 }];
+        [this.spare, this.usual] = [spare, { took: rounds === null ? Infinity : took + LOADING, rounds: rounds ?? 0, most: mostOf(took + LOADING, this.config) }];
         return open;
       } catch {}
     }
@@ -1394,7 +1398,7 @@ class ReloadingRunner extends Runner {
   async try({ id, file, spare: notReaching, usual }) {
     this.waitedSince = undefined;
     const label = id === undefined ? `-${worker}` : String(id);
-    note("try", file, label);
+    note("try", file, label, id === undefined ? null : mostOf(usual.whole.took, this.config));
     const hasMet = id !== undefined || !usual || (await meet(file, this.config.name, { first: 1, together: 2 }));
     const started = performance.now();
     const spare = [...notReaching, ...(usual?.slow ?? [])];
@@ -1420,7 +1424,7 @@ class ReloadingRunner extends Runner {
   }
 
   /** How long a load may take, which is known from the usual for a change. */
-  within = (usual) => ({ usual: usual && { ...usual, most: usual.took * 10 + 15_000 }, patience: usual ? usual.took * PATIENCE.times : 60_000 });
+  within = (usual) => ({ usual: usual && { ...usual, most: mostOf(usual.took, this.config) }, patience: usual ? usual.took * PATIENCE.times : 60_000 });
 
   /** Tell the others how the file does as it is. */
   learn(file, failure, usual) {

@@ -409,7 +409,7 @@ function processes() {
 
 /** End a worker in which a test has gone on for too long with a change on, as nothing in it can end that, or this
  *  process where others cannot go on for it, and call `onOver` once nothing is left to do for the tests that workers share. Before that, end
- *  what the worker waits for. The function it returns stops watching. */
+ *  what the worker waits for. What it returns tells of that, and stops watching. */
 function watch({ log, claims, patience, usual, spread }, { onOver, helpers }) {
   const files = new Map();
   /** The tests that each worker ran without a change, and what the last one reached and was tried with. */
@@ -440,13 +440,14 @@ function watch({ log, claims, patience, usual, spread }, { onOver, helpers }) {
         if (kind === "enters") ran.set(entry.at(-1), { tests: [], reached: [], tried: [] });
         if (kind === "test") Object.assign(ran.get(entry.at(-1)) ?? {}, { reached: entry[3], tried: [] }).tests?.push(entry[4]);
         if (kind === "try") ran.get(entry.at(-1))?.tried.push(number);
-        files.set(file, { kind, name, number, worker: entry.at(-1), since: now, ended: 0, took: kind === "test" ? number : (before?.took ?? 0) });
+        const most = patience && typeof test === "number" ? test : undefined;
+        files.set(file, { kind, name, number, most, worker: entry.at(-1), since: now, ended: 0, took: kind === "test" ? number : (before?.took ?? 0) });
       }
     }
     // One that has not ended without a change yet can take as long with it.
     const isUnchanged = (number) => String(number).startsWith("-");
-    const limitOf = ({ name, number, test, took }) =>
-      test === undefined ? (patience ? patience + (isUnchanged(number) ? UNCHANGED : 0) : 5000 + 10 * took) : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
+    const limitOf = ({ name, number, most, test, took }) =>
+      test === undefined ? (patience ? most ?? patience + (isUnchanged(number) ? UNCHANGED : 0) : 5000 + 10 * took) : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
     const isLate = (one) => one.kind === "try" && now - one.since > limitOf(one);
     const mostOf = (one) => {
       // A test that begins without a change tells its own limit.
@@ -470,8 +471,9 @@ function watch({ log, claims, patience, usual, spread }, { onOver, helpers }) {
     for (const { name, number } of late) fs.appendFileSync(log, `${JSON.stringify(["late", name, Number(number)])}\n`);
     for (const [key, one] of files) {
       if (!late.includes(one)) continue;
-      if (patience || !helpers?.replace(one, ran.get(one.worker))) process.exit(1);
+      if (!(patience ? !isUnchanged(one.number) && one.test === undefined && endWorker(log, one.worker) : helpers?.replace(one, ran.get(one.worker)))) process.exit(1);
       files.delete(key);
+      watching.ended++;
     }
     if (!isOver && spread.every((name) => over.has(name))) {
       isOver = true;
@@ -479,7 +481,20 @@ function watch({ log, claims, patience, usual, spread }, { onOver, helpers }) {
     }
   };
   const timer = setInterval(look, spread.length > 0 ? 100 : 500);
-  return () => clearInterval(timer);
+  /** `ended` is how many workers it ended. */
+  const watching = { ended: 0, stop: () => clearInterval(timer) };
+  return watching;
+}
+
+/** End a worker that is a process of its own, and what it waits for. Returns whether it is one. */
+function endWorker(log, worker) {
+  const [pid, thread] = worker.split("-").map(Number);
+  if (thread !== 0 || pid === process.pid) return false;
+  endAwaited(log, worker);
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+  return true;
 }
 
 /** When a worker joins others on a test file: once one spent so long on its tests, in milliseconds, and what is
@@ -569,12 +584,9 @@ class Helpers {
   /** End a worker that does not get on with a change, and have others go on with its file without that one. Returns
    *  whether that is possible. `ran` has the tests that it ran without a change, and what the last one reached and was tried with. */
   replace({ name, number, worker }, ran) {
-    const [pid, thread] = worker.split("-").map(Number);
     const own = this.files?.find(({ spec, directory }) => spec.moduleId === name && fs.existsSync(path.join(directory, `by-${worker}`)));
-    if (!own || !ran?.tests.length || thread !== 0 || pid === process.pid) return false;
+    if (!own || !ran?.tests.length || !endWorker(this.log, worker)) return false;
     const inFile = (one) => path.join(own.directory, one);
-    endAwaited(this.log, worker);
-    process.kill(pid, "SIGKILL");
     const { changes, noticed: states } = JSON.parse(fs.readFileSync(this.plan, "utf8"));
     const noticed = fs.openSync(states, "r+");
     fs.writeSync(noticed, Buffer.from([1]), 0, 1, number);
@@ -669,10 +681,15 @@ async function sweep({ vitest, tests, early, setups }, request) {
   // Vitest 5 keeps the one that it made first.
   vitest.getSequencer = () => new sequence.sequencer();
   const helpers = request.helps ? new Helpers(vitest, specs, request) : undefined;
-  const stop = watch(request, { onOver: () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}), helpers });
+  const watching = watch(request, { onOver: () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}), helpers });
   try {
     await vitest.runTestSpecifications(specs);
     await helpers?.end();
+    // What is left once there are none to take the place of those that were ended.
+    for (let known = 0; request.reloads && watching.ended - known > SPARE; ) {
+      known = watching.ended;
+      await vitest.runTestSpecifications(specs);
+    }
     // What a worker waited for had to be ended, which can be for the system's sake. Those loads are free again.
     const specOf = ({ file, project }) => specs.find((spec) => spec.moduleId === file && (spec.project.config.name ?? "") === project);
     const done = new Map();
@@ -687,7 +704,7 @@ async function sweep({ vitest, tests, early, setups }, request) {
       await vitest.runTestSpecifications(again.map(specOf));
     }
   } finally {
-    stop();
+    watching.stop();
     helpers?.stop();
     sequence.sequencer = sequencer;
     delete vitest.getSequencer;
