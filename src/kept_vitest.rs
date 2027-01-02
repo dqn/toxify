@@ -104,14 +104,18 @@ struct SweepReply {
     tests: Option<Vec<String>>,
     #[serde(default)]
     repeats: bool,
+    #[serde(default)]
+    outdated: bool,
 }
 
 /// What came of such a run.
 pub struct Sweep {
     /// The test files that were to run.
     pub tests: Vec<String>,
-    /// Whether nothing but the test files can have loaded the changed files.
+    /// Whether nothing but the test files can have loaded the changed files, apart from what notes that it runs them.
     pub repeats: bool,
+    /// Whether nothing ran, as the global setup did with other code. Only a new one runs it again.
+    pub is_outdated: bool,
 }
 
 /// Asks for the file of each module, given with a file that asks for it.
@@ -278,8 +282,8 @@ impl KeptVitest {
             claims: plan.claims.clone(),
         };
         Ok(match self.process.ask::<SweepReply>(&request, limits)? {
-            Answer::Reply(SweepReply { tests, repeats }) => {
-                Answer::Reply(tests.map(|tests| Sweep { tests: self.relative(&tests), repeats }))
+            Answer::Reply(SweepReply { tests, repeats, outdated }) => {
+                Answer::Reply(tests.map(|tests| Sweep { tests: self.relative(&tests), repeats, is_outdated: outdated }))
             }
             Answer::Timeout => Answer::Timeout,
             Answer::Ended => Answer::Ended,

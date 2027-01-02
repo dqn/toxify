@@ -1,11 +1,14 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { describe, test } from "vitest";
 import { changes, TSCONFIG, verdicts, WORKERS } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
 const testOf = (imports: string, body: string) => `import { beforeAll, expect, test } from "vitest";\n${imports}\n${body}\n`;
 /** What counts before the config, on a machine with any number of cores. */
+/** A config that notes each Vitest that starts. */
+const STARTS = 'import fs from "node:fs";\nfs.appendFileSync(process.env.TMPDIR + "/../../starts", "x");\nexport default {};\n';
 const ONE_WORKER = { VITEST_MAX_WORKERS: "1" };
 
 describe.concurrent("maomao where the tests try one change after another", () => {
@@ -591,6 +594,128 @@ export const add = (a: number, b: number) => {
     const { stdout, stderr } = await repo.run(["run", "--json", "src/loops.ts", ...subs]);
     const found = (JSON.parse(stdout) as { lines: { verdict: string }[] }).lines.map(({ verdict }) => verdict);
     expect(found).toEqual(Array.from({ length: 16 }, () => "timeout"));
+    expect(stderr).not.toContain("with the tests that run them");
+  });
+
+  const COUNTS = ["a", "b", "c", "d", "e", "f"].map((name) => `export const ${name} = (n: number) => {\n  let at = 0;\n  while (at < n) at++;\n  return at;\n};\n`).join("");
+  const CALLS = 'import * as counts from "./counts.ts";\nexport const call = (name: string) => counts[name as "a"](3);\n';
+  const SLOW = `import { one } from "./one.ts";\nconst wait = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);\n`;
+
+  test.for([
+    [
+      "takes its time",
+      { "src/counts.ts": SLOW + COUNTS.replaceAll("at++;", "{ wait(); at += one; }"), "src/one.ts": "export const one = 1;\n" },
+      'import { call } from "./call.ts";',
+      "call(name)",
+    ],
+    [
+      "runs in another process",
+      { "src/counts.ts": COUNTS, "src/main.ts": 'import { call } from "./call.ts";\nconsole.log(call(process.argv[2]!));\n' },
+      'import { execFileSync } from "node:child_process";',
+      'Number(execFileSync(process.execPath, ["src/main.ts", name], { encoding: "utf8" }))',
+    ],
+  ] as const)("ends each loop that goes on for good also when it %s", { timeout: 120_000 }, async ([, files, imports, count], { expect }) => {
+    using repo = new Repo({
+      ...files,
+      "vitest.config.ts": STARTS,
+      "src/call.ts": CALLS,
+      "src/counts.test.ts": testOf(imports, `test.each(["a", "b", "c", "d", "e", "f"])("counts %s", (name) => expect(${count}).toBe(3));`),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/counts.ts", "--sub-literal", "at < n", "--to", "true", "--", "vitest", "run"]);
+    expect(Object.values(changes(stdout))).toEqual(Array.from({ length: 6 }, () => "timeout"));
+    expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");
+  });
+
+  test("tries the changes in what a global setup makes of the code, apart from what runs in the setup itself", async ({ expect }) => {
+    using repo = new Repo({
+      ".gitignore": "dist\n",
+      "vitest.config.ts": STARTS.replace("{}", '{ test: { globalSetup: "test/setup.ts" } }'),
+      "src/size.ts": "export const double = (n: number) => n * 2;\nexport const half = (n: number) => n / 2;\nexport const most = (n: number) => Math.max(n, 9);\n",
+      // Nothing but the copy tells that the setup reads the file.
+      "test/setup.ts": `import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+export default () => {
+  fs.mkdirSync("dist", { recursive: true });
+  execFileSync("cp", ["src/size.ts", "dist/size.ts"]);
+  process.env.MOST = String(execFileSync(process.execPath, ["-e", "import('./src/size.ts').then(({ most }) => console.log(most(5)))"])).trim();
+};
+`,
+      "test/size.test.ts": testOf(
+        'import { double, half } from "../dist/size.ts";',
+        'test("doubles", () => expect(double(2)).toBe(4));\ntest("halves", () => expect(half(0)).toBe(0));\ntest("has the most", () => expect(process.env.MOST).toBe("9"));',
+      ),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/size.ts", "--sub-literal", "n * 2", "--to", "n * 3", "--sub-literal", "n / 2", "--to", "n / 3", "--sub-literal", "9", "--to", "8", "--", "vitest", "run"]);
+    expect(changes(stdout)).toEqual({ "1: n * 2 -> n * 3": "killed", "2: n / 2 -> n / 3": "survived", "3: 9 -> 8": "killed" });
+    expect(stderr).toContain("trying up to 1 of them by themselves");
+  });
+
+  test("does not wait for a test that has nothing left to wait for, unless it only seems so", async ({ expect }) => {
+    const names = ["a", "b", "c", "d", "e", "f"];
+    using repo = new Repo({
+      "src/wait.ts": names.map((name) => `export const ${name} = (done: () => void) => void setTimeout(done, 1);\n`).join("") + "export const pause = (ms: number) => ms * 1;\n",
+      "src/wait.test.ts": testOf(
+        'import * as wait from "./wait.ts";',
+        `test.each(${JSON.stringify(names)})("waits %s", (name) => new Promise<void>((resolve) => wait[name as "a"](resolve)));`,
+      ),
+      // Nothing in the list of what is active tells of a thread that waits.
+      "src/pause.test.ts": testOf(
+        'import { Worker } from "node:worker_threads";\nimport { pause } from "./wait.ts";',
+        `test("has a thread wait", async () => {
+  const thread = new Worker("Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, require('node:worker_threads').workerData)", { eval: true, workerData: pause(1) });
+  await new Promise((resolve) => thread.on("exit", resolve));
+});`,
+      ),
+    });
+    const subs = [["setTimeout(done, 1)", "0"], ["ms * 1", "ms * 700"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
+    const since = performance.now();
+    const { stdout } = await repo.run(["run", "--json", "src/wait.ts", ...subs], undefined, ONE_WORKER);
+    expect(Object.values(changes(stdout))).toEqual([...names.map(() => "killed"), "survived"]);
+    // Each would take two seconds otherwise.
+    expect(performance.now() - since).toBeLessThan(names.length * 2000);
+  });
+
+  test.for([
+    ["with a change", "change"],
+    ["without one", "!change"],
+  ] as const)("tries again when a process that a test waits for hangs once %s", { timeout: 60_000 }, async ([, when], { expect }) => {
+    using repo = new Repo({
+      "vitest.config.ts": STARTS,
+      "src/size.ts": "export const size = (n: number) => n * 1;\n",
+      "src/main.ts": `import fs from "node:fs";
+import { size } from "./size.ts";
+const [change] = JSON.parse(process.env.MAOMAO_RUN ?? "[[0]]")[0];
+const isFirst = () => {
+  try {
+    return fs.writeFileSync(process.env.TMPDIR + "/../../hung", "", { flag: "wx" }) === undefined;
+  } catch {
+    return false;
+  }
+};
+if (${when} && isFirst()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+console.log(size(3));
+`,
+      "src/main.test.ts": testOf('import { execFileSync } from "node:child_process";', 'test("prints", () => expect(String(execFileSync(process.execPath, ["src/main.ts"]))).toBe("3\\n"));'),
+    });
+    const subs = ["n / 1", "n + 1"].flatMap((to) => ["--sub-literal", "n * 1", "--to", to]);
+    const { stdout } = await repo.run(["run", "--json", "src/size.ts:1", ...subs, "--", "vitest", "run"]);
+    expect(fs.existsSync(path.join(repo.tmp, "../hung"))).toBe(true);
+    expect(changes(stdout)).toEqual({ "1: n * 1 -> n / 1": "survived", "1: n * 1 -> n + 1": "killed" });
+    expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");
+  });
+
+  test("goes on without a change that a test does not end with after many that it ends itself", async ({ expect }) => {
+    using repo = new Repo({
+      "src/counts.ts": `${COUNTS}export const most = () => 3;\nexport const last = () => 4;\n`,
+      "src/call.ts": `${CALLS}export const walk = (most: number) => {\n  let at = 0;\n  while (at !== most) at++;\n  return at;\n};\n`,
+      "src/counts.test.ts": testOf(
+        'import { call, walk } from "./call.ts";\nimport { last, most } from "./counts.ts";',
+        'test.each(["a", "b", "c", "d", "e", "f"])("counts %s", (name) => expect(call(name)).toBe(3));\ntest("walks", () => expect(walk(most())).toBe(3));\ntest("walks on", () => expect(walk(last())).toBe(4));',
+      ),
+    });
+    const subs = [["at < n", "true"], ["=> 3", "=> -1"], ["=> 4", "=> -1"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/counts.ts", ...subs], undefined, ONE_WORKER);
+    expect(Object.values(changes(stdout))).toEqual(Array.from({ length: 8 }, () => "timeout"));
     expect(stderr).not.toContain("with the tests that run them");
   });
 });

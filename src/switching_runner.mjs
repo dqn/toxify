@@ -73,11 +73,14 @@ const run = (globalThis.__maomao_run ??= {
   /** Called each time that a loop goes on. Nothing else can end one that waits for nothing. */
   go() {
     if (++this.rounds < this.next) return;
-    this.next = this.rounds + ROUNDS.look;
-    if (this.on.size === 0 || this.usual === undefined) return;
     const took = performance.now() - this.since;
+    // A round can take long by itself.
+    this.next = this.rounds + Math.min(Math.ceil((this.rounds / took) * ROUNDS.every), ROUNDS.look);
+    if (this.on.size === 0 || this.usual === undefined) return;
     const { times, rounds } = this.on.size > 1 ? SHARED : { times: PATIENCE.times, rounds: ROUNDS.times };
-    const isLong = took > this.usual.took * times + ROUNDS.ms && this.rounds > this.usual.rounds * rounds + ROUNDS.more;
+    // The longer it takes, the fewer rounds more there have to be.
+    const [late, more] = [took - this.usual.took * times, this.rounds - this.usual.rounds * rounds];
+    const isLong = late > ROUNDS.ms && more > 0 && late * more > ROUNDS.ms * ROUNDS.more;
     if (!this.isEndless && !isLong && took < this.usual.most) return;
     [this.isEndless, this.next] = [true, 0];
     throw new Error("maomao: a loop does not end");
@@ -123,12 +126,16 @@ function turnOn(ids) {
   run.on = new Map(ids.map((id) => [plan.places[id], id]));
   run.unsettle();
   run.left = ids.length > 1 ? SHARED.reached : MOST;
-  [run.rounds, run.next, run.since, run.isEndless] = [0, ROUNDS.look, performance.now(), false];
-  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn]);
+  [run.rounds, run.next, run.since, run.isEndless] = [0, 0, performance.now(), false];
+  const most = ids.length > 0 && run.usual !== undefined ? run.usual.took * PATIENCE.times + PATIENCE.more : Infinity;
+  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn, Number.isFinite(most) ? Date.now() + most : undefined]);
 }
 
 /** Whether what ran with the changes did not end by itself. */
 const isLate = () => run.isEndless;
+
+/** What a process notes that had to end a loop. */
+const ENDLESS = "endless";
 
 /** Where the processes that this worker starts note the places that they reach. */
 const apart = `${plan.log}-${worker}`;
@@ -142,7 +149,9 @@ function reachedApart() {
   const text = fs.readFileSync(apart, "latin1");
   const added = text.slice(run.read.size, text.lastIndexOf("\n") + 1);
   run.read.size += added.length;
-  const places = added.split("\n").filter(Boolean).map(Number);
+  const notes = added.split("\n").filter(Boolean);
+  if (notes.includes(ENDLESS)) run.isEndless = true;
+  const places = notes.filter((one) => one !== ENDLESS).map(Number);
   for (const place of places) if (whole.has(place)) note("outside", place);
   return places;
 }
@@ -269,11 +278,42 @@ const ROOM = { times: 2, more: 128, unknown: 512 };
 const roomFor = (usual) => (usual > 0 ? usual * ROOM.times + ROOM.more : ROOM.unknown);
 /** How often to look at the memory, in milliseconds. */
 const LOOK = 200;
+/** How often to look whether anything is left that a test can wait for, in milliseconds, for how long there has to be
+ *  nothing before that counts, which is more when it is to make sure, and the share of the time that may be spent on
+ *  computing meanwhile. What Node has other threads do does not always show otherwise. */
+const QUIET = { look: 50, first: 250, again: 1000, computing: 0.1 };
+
+/** Whether anything is there that can go on by itself, such as a timer or a connection, apart from what connects
+ *  this worker to Vitest, a timer of Vitest, and the output of this process. */
+function hasActive() {
+  const counts = { PipeWrap: 0, MessagePort: 0, Timeout: 0 };
+  for (const name of process.getActiveResourcesInfo?.() ?? ["unknown"]) {
+    if (!(name in counts)) return true;
+    counts[name]++;
+  }
+  const standard = (process._getActiveHandles?.() ?? []).filter(({ fd }) => fd === 0 || fd === 1 || fd === 2).length;
+  return counts.Timeout > 1 || counts.PipeWrap > standard + Number(Boolean(process.channel)) || counts.MessagePort > Number(threadId > 0);
+}
+
+/** Calls back once nothing was left to wait for that long. The function it returns stops looking. */
+function whenQuiet(ms, callback) {
+  let [since, used] = [performance.now(), process.cpuUsage()];
+  const look = () => {
+    const now = performance.now();
+    const { user, system } = process.cpuUsage(used);
+    const isComputing = (user + system) / 1000 > (now - since) * QUIET.computing + 5;
+    if (isComputing || hasActive()) [since, used] = [now, process.cpuUsage()];
+    else if (now - since >= ms) callback();
+  };
+  const timer = setInterval(look, QUIET.look);
+  timer.unref();
+  return () => clearInterval(timer);
+}
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const MOST = 1e6;
 /** How much more often than without a change the loops of a test may go on once it also takes longer, in
- *  milliseconds, and how often to look at the time. */
-const ROUNDS = { times: 10, more: 1e5, ms: 100, look: 1e4 };
+ *  milliseconds, and how often to look at the time: after so many rounds, or so many milliseconds. */
+const ROUNDS = { times: 10, more: 1e5, ms: 100, look: 1e4, every: 10 };
 /** Several changes at once can make a test take much longer than any of them does, and are then tried apart. So
  *  giving up too soon costs little. */
 const SHARED = { times: 1.5, rounds: 2, reached: 1e5 };
@@ -574,7 +614,9 @@ class SwitchingRunner extends Runner {
     // The test itself ends the loop.
     test.repeats = Number.MAX_SAFE_INTEGER;
     test.retry = 0;
-    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, tried: [], portions: new Map() };
+    // Nothing in here can end a process that the test waits for.
+    if (test.timeout > 0 && test.timeout < Infinity) note("begin", this.file, test.timeout);
+    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, wasHeld: false, tried: [], portions: new Map() };
   }
 
   /** Whether no other worker began with the test, or there is much left to help with. */
@@ -629,10 +671,18 @@ class SwitchingRunner extends Runner {
     };
     const measuring = setInterval(measure, LOOK);
     const timer = isChanged ? setTimeout(() => giveUp(`Test timed out in ${Math.round(own.limit)}ms.`), own.limit) : undefined;
+    for (const one of [measuring, timer]) one?.unref();
+    const quiet = Math.max(own.isOnceMore ? QUIET.again : QUIET.first, own.took * PATIENCE.times);
+    const giveUpQuiet = () => {
+      own.wasHeld = !staysInside();
+      giveUp(`Test timed out in ${Math.round(performance.now() - own.started)}ms, with nothing left to wait for.`);
+    };
+    const stopLooking = isChanged ? whenQuiet(quiet, giveUpQuiet) : () => {};
     try {
       return await Promise.race([body(), late]);
     } finally {
       isOver = true;
+      stopLooking();
       clearTimeout(timer);
       clearInterval(measuring);
     }
@@ -671,6 +721,12 @@ class SwitchingRunner extends Runner {
     const { user, system } = process.cpuUsage(own.usage);
     this.spent += took;
     this.used += (user + system) / 1000;
+    // What the test waited for had to be ended, which can be for the system's sake.
+    const isHeld = isFailed && !own.isCut && took > (own.limit ?? test.timeout);
+    if (own.step === "before" && isHeld && !own.wasHeld) {
+      own.wasHeld = true;
+      return;
+    }
     if (own.step === "before") {
       own.took = took;
       own.rounds = rounds;
@@ -690,7 +746,8 @@ class SwitchingRunner extends Runner {
       if (isFailed && own.isOnceMore) {
         this.tellNoticed(own);
       } else if (isFailed) {
-        own.failure = failureOf(test, this.uncaught ?? test.result.errors?.[0]);
+        own.failure = failureOf(test, isHeld ? new Error(`Test timed out in ${Math.round(own.limit)}ms.`) : (this.uncaught ?? test.result.errors?.[0]));
+        own.wasHeld ||= isHeld;
         own.step = "again";
         return;
       } else if (own.isOnceMore) {
@@ -700,14 +757,14 @@ class SwitchingRunner extends Runner {
       }
     } else if (isFailed) {
       return this.spoil(test, own);
-    } else if ((this.isShared || this.board?.has("joined")) && !staysInside()) {
+    } else if (own.wasHeld || ((this.isShared || this.board?.has("joined")) && !staysInside())) {
       // It can have failed for what another worker did just then.
       [own.step, own.isOnceMore] = ["change", true];
       return;
     } else {
       this.tellNoticed(own);
     }
-    own.isOnceMore = false;
+    [own.isOnceMore, own.wasHeld] = [false, false];
     while (own.queue.length > 0 && !this.isOver) {
       own.id = own.queue.shift();
       if (!isOpen(own.id) || !this.takes(test, own)) continue;

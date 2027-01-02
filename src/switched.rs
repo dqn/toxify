@@ -298,22 +298,35 @@ function {NAME}(place) {{
 }}
 function {NAME}_start() {{
   if (globalThis.{NAME}_run) return ({NAME}_own = globalThis.{NAME}_run);
-  // In a process that a test started, its environment tells which change is on, and where to note this.
+  // In a process that a test started, its environment tells which change is on, where to note this, and until
+  // when it may go on, which nothing else can end while the test waits for the process.
   const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
-  const [all, file] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
+  const [all, file, , until] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
   const on = new Map(all);
   const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
   const seen = new Set();
   const states = [];
   let left = 1e6;
+  let [rounds, next, isEndless] = [0, 0, false];
+  const since = Date.now();
+  const go = () => {{
+    if (!until || ++rounds < next) return;
+    const now = Date.now();
+    next = rounds + Math.min(Math.ceil((rounds / (now - since + 1)) * 10), 1e4);
+    if (now < until) return;
+    if (!isEndless) appendFileSync(file, "endless\n");
+    [isEndless, next] = [true, 0];
+    throw new Error("maomao: it does not end");
+  }};
   const reach = (place) => {{
     if (!seen.has(place)) note(place);
     seen.add(place);
     if (!on.has(place)) return (states[place] = 0);
+    go();
     if (left-- < 0) throw new Error("maomao: reached too often");
     return on.get(place);
   }};
-  return ({NAME}_own = globalThis.{NAME}_run = {{ values: new Map(), states, reach, go() {{}} }});
+  return ({NAME}_own = globalThis.{NAME}_run = {{ values: new Map(), states, reach, go }});
 }}
 function {NAME}_value(id, make) {{
   const {{ values }} = {NAME}_own;

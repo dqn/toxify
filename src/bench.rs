@@ -209,8 +209,9 @@ pub fn noticed_by(trial: &Trial) -> BTreeSet<String> {
 /// in a new one. That saves about half a second a run.
 const WORTH_KEEPING: f64 = 3000.0;
 
-/// How many times to start over without the changes with which a test does not end.
-const MOST_LATE: usize = 5;
+/// How many times to start over without the changes with which a test does not end. Each time takes some
+/// seconds, which is little next to trying all that is left by itself.
+const MOST_STARTS: usize = 20;
 
 /// With how many changes on a test file loads at most. With more of them, it is more likely to fail for how
 /// they go together.
@@ -401,8 +402,6 @@ pub struct Reloaded {
     passed: HashSet<(usize, String)>,
     /// What is usual for the files.
     usual: HashMap<String, Usual>,
-    /// The files that passed without a change while other workers ran them too.
-    beside: HashSet<String>,
 }
 
 /// What to load the test files for.
@@ -764,6 +763,7 @@ impl Bench {
         let Sweeping { plan, switching: switching @ Switching { places, whole, files }, trials, recalled } = sweeping;
         let root = &self.copy.dir;
         let mut late: HashSet<usize> = HashSet::new();
+        let mut starts = 0;
         let may_spread = !options.every_failure && options.workers.unwrap_or(*WORKERS) > 1;
         let waits = command.tests.as_deref().filter(|_| may_spread).map(|tests| self.waiting(tests)).unwrap_or_default();
         // The test files of the next run, which are all of them in the first one, and how it goes about them.
@@ -793,17 +793,18 @@ impl Bench {
             plan.write(root, &open, task)?;
             let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: 0, helps: matches!(way, Way::Together) };
             let ran = if command.tests.as_ref().is_some_and(Vec::is_empty) {
-                Ran::Done(Sweep { tests: Vec::new(), repeats: true })
+                Ran::Done(Sweep { tests: Vec::new(), repeats: true, is_outdated: false })
             } else {
                 self.run_sweep(state, plan, &pace, spread.as_ref(), &command, options)?
             };
             let known = std::mem::take(&mut noted);
             let logged = known.clone() + &plan.read();
             let notes = Notes::read(root, &logged);
-            let Sweep { tests, repeats } = match ran {
+            let Sweep { tests, repeats, .. } = match ran {
                 Ran::Done(sweep) => sweep,
                 // Only what had not ended by then is to run again.
-                Ran::Impossible if !notes.late.is_empty() && late.len() < MOST_LATE => {
+                Ran::Impossible if !notes.late.is_subset(&late) && starts < MOST_STARTS => {
+                    starts += 1;
                     late.extend(&notes.late);
                     let (command, again) = match notes.left(root, &logged).filter(|_| spread.is_none()) {
                         Some((again, kept)) => {
@@ -1074,8 +1075,6 @@ impl Bench {
             let first = counts.keys().map(|name| (Vec::new(), name.clone()));
             let beside = counts.iter().flat_map(|(name, pairs)| vec![(Vec::new(), name.clone()); pairs.len().min(workers).min(BESIDE) - 1]);
             let pairs: Vec<Pair> = first.chain(beside).chain(pairs.iter().cloned()).collect();
-            let wanted = group_by(pairs.iter().filter(|(ids, _)| ids.is_empty()), |(_, name)| name.clone());
-            let wanted: HashMap<String, usize> = wanted.into_iter().map(|(name, pairs)| (name, pairs.len())).collect();
             loading.plan.reloads.set(true);
             let ran = self.run_pairs(state, loading, workers, pairs);
             loading.plan.reloads.set(false);
@@ -1083,9 +1082,6 @@ impl Bench {
             let now = notes.add_reloaded(found);
             loading.reloaded.passed.extend(now.iter().map(|(index, name)| (address(&loading.trials[*index]), name.clone())));
             passed.extend(now);
-            let count = |name: &String| notes.unchanged.iter().filter(|one| *one == name).count();
-            let beside = wanted.iter().filter(|(name, wanted)| **wanted > 1 && count(name) == **wanted);
-            loading.reloaded.beside.extend(beside.map(|(name, _)| name.clone()));
             loading.reloaded.usual.extend(notes.usual);
             // A test that does not end with a change ends the run for the others too.
             if !matches!(ran, Ran::Impossible) || notes.late.is_empty() {
@@ -1099,9 +1095,6 @@ impl Bench {
     fn pass_beside(&self, state: &mut State, loading: &Loading, workers: usize, found: &[sweep::Noticed]) -> Result<bool> {
         let pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
         let names = distinct(pairs.iter().map(|(_, name)| name));
-        if names.iter().all(|name| loading.reloaded.beside.contains(name)) {
-            return Ok(true);
-        }
         let times = workers.min(BESIDE);
         if times < 2 || names.len() * times >= pairs.len() {
             return Ok(false);
@@ -1185,13 +1178,21 @@ impl Bench {
             return Ok(Ran::Impossible);
         }
         let changed: Vec<String> = state.written.drain(..).collect();
-        let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
-        let limits = Limits { time: options.timeout.map(duration), cpu: None, ..Limits::default() };
-        let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, pace, spread, limits)?;
+        let sweep = |state: &State| -> Result<Answer<Option<Sweep>>> {
+            let Some((_, vitest)) = &state.kept else { return Ok(Answer::Reply(None)) };
+            let limits = Limits { time: options.timeout.map(duration), cpu: None, ..Limits::default() };
+            vitest.sweep(&changed, command.tests.as_deref(), plan, pace, spread, limits)
+        };
+        let mut answer = sweep(state)?;
+        if matches!(&answer, Answer::Reply(Some(swept)) if swept.is_outdated) {
+            state.kept = None;
+            self.open(state, command)?;
+            answer = sweep(state)?;
+        }
         self.restore(state)?;
         Ok(match answer {
-            Answer::Reply(Some(sweep)) => Ran::Done(sweep),
-            Answer::Reply(None) => Ran::Impossible,
+            Answer::Reply(Some(sweep)) if !sweep.is_outdated => Ran::Done(sweep),
+            Answer::Reply(_) => Ran::Impossible,
             stopped => {
                 state.kept = None;
                 if matches!(stopped, Answer::Timeout) { Ran::TimedOut } else { Ran::Impossible }

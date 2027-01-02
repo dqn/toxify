@@ -1,5 +1,6 @@
 /** Runs Vitest in one process as often as maomao asks, over its file 3. */
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createRequire, registerHooks, syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
@@ -89,7 +90,51 @@ async function start(report, args, modules) {
   const small = [...process.execArgv, "--heap-growing-percent=20"];
   for (const { config } of projects) if (config.pool === "forks") config.execArgv = [...(config.execArgv ?? []), ...small];
   let found;
-  return { vitest, tests: () => (found ??= vitest.getRelevantTestSpecifications(filter)), bail: config.bail ?? 0, early };
+  return { vitest, tests: () => (found ??= vitest.getRelevantTestSpecifications(filter)), bail: config.bail ?? 0, early, setups: new Setups(projects) };
+}
+
+/** What the global setups of the projects saw, which only run once. */
+class Setups {
+  /** Whether each of them tells when it runs, and whether any ran. */
+  isKnown = true;
+  hasRun = false;
+  /** The files with changes that were in place, and the files that were read meanwhile, as far as that shows here.
+   *  What another process or a tool outside of JavaScript reads does not. */
+  texts = new Map();
+  files = new Set();
+  changed = [];
+
+  constructor(projects) {
+    const own = projects.filter(({ config }) => [config.globalSetup ?? []].flat().length > 0);
+    this.count = own.length;
+    for (const project of own) {
+      const { _initializeGlobalSetup: run } = project;
+      if (typeof run !== "function" || !("_globalSetups" in project)) this.isKnown = false;
+      else project._initializeGlobalSetup = async (...args) => (project._globalSetups ? undefined : this.during(() => run.apply(project, args)));
+    }
+  }
+
+  async during(run) {
+    if (!this.hasRun) this.texts = this.textsOf(this.changed);
+    this.hasRun = true;
+    const stop = noteReads(this.files);
+    try {
+      return await run();
+    } finally {
+      stop();
+    }
+  }
+
+  textsOf = (files) => new Map(files.map((file) => [file, fs.readFileSync(file, "utf8")]));
+
+  /** Whether they ran with other code than what the files have now. */
+  isOutdated(changed) {
+    this.changed = changed;
+    return this.isKnown && this.hasRun && [...this.textsOf(changed)].some(([file, text]) => this.texts.get(file) !== text);
+  }
+
+  /** Whether all that they can have made of the files does what the code there does. */
+  isFor = (changed) => this.count === 0 || (this.isKnown && !changed.some((file) => this.files.has(file)));
 }
 
 /** A message as text: what a test throws can have a list or an object for one. */
@@ -309,9 +354,50 @@ const SHARED = 20_000;
 /** How much longer a file may take without a change, in milliseconds, as that is to end by itself. */
 const UNCHANGED = 60_000;
 
+/** How often to end what a worker waits for before this process ends. */
+const MOST_ENDED = 5;
+
+/** End the processes that the last test of the worker started, and those that they did. One that hangs, which can
+ *  be for the system's sake, keeps a worker that waits for it from ending it itself. Returns whether there was any. */
+function endAwaited(log, worker) {
+  const mark = `${path.basename(log)}-${worker}",`;
+  const found = processes().map((one) => ({ ...one, turn: Number.parseInt(one.about.split(mark)[1] ?? "0", 10) }));
+  const last = Math.max(...found.map(({ turn }) => turn));
+  const ended = new Set(found.filter(({ pid, turn }) => turn > 0 && turn === last && `${pid}` !== worker.split("-")[0]).map(({ pid }) => pid));
+  for (let count = -1; count !== ended.size; ) {
+    count = ended.size;
+    for (const { pid, parent } of found) if (ended.has(parent)) ended.add(pid);
+  }
+  for (const pid of ended) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+  }
+  return ended.size > 0;
+}
+
+/** Each process with the one that started it, and what tells its environment as far as that is known. */
+function processes() {
+  if (!fs.existsSync("/proc/self/environ")) {
+    const { stdout } = spawnSync("ps", ["-AEwwo", "pid=,ppid=,command="], { encoding: "utf8", maxBuffer: 1e9 });
+    return (stdout ?? "").split("\n").flatMap((line) => {
+      const [, pid, parent, about] = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line) ?? [];
+      return pid ? [{ pid: Number(pid), parent: Number(parent), about }] : [];
+    });
+  }
+  return fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
+    try {
+      const parent = Number(/^PPid:\s*(\d+)/m.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"))?.[1]);
+      return [{ pid: Number(pid), parent, about: fs.readFileSync(`/proc/${pid}/environ`, "utf8") }];
+    } catch {
+      return [];
+    }
+  });
+}
+
 /** End this process once a test has gone on for too long with a change on, which nothing in its worker
- *  can end, and call `onOver` once nothing is left to do for the tests that workers share. The function
- *  it returns stops watching. */
+ *  can end, and call `onOver` once nothing is left to do for the tests that workers share. Before that, end
+ *  what the worker waits for. The function it returns stops watching. */
 function watch({ log, patience, spread }, onOver) {
   const files = new Map();
   /** How long each shared test takes, and which files are done. */
@@ -337,7 +423,7 @@ function watch({ log, patience, spread }, onOver) {
         // Several workers can run the same file then, each with another change.
         const file = patience ? `${name} ${number}` : `${name} ${entry.at(-1)}`;
         const before = files.get(file);
-        files.set(file, { kind, name, number, since: now, took: kind === "test" ? number : (before?.took ?? 0) });
+        files.set(file, { kind, name, number, worker: entry.at(-1), since: now, ended: 0, took: kind === "test" ? number : (before?.took ?? 0) });
       }
     }
     // One that has not ended without a change yet can take as long with it.
@@ -345,6 +431,12 @@ function watch({ log, patience, spread }, onOver) {
     const limitOf = ({ name, number, test, took }) =>
       test === undefined ? (patience ? patience + (isUnchanged(number) ? UNCHANGED : 0) : 5000 + 10 * took) : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
     const isLate = (one) => one.kind === "try" && now - one.since > limitOf(one);
+    // A test that begins without a change tells its own limit.
+    const mostOf = (one) => (one.kind === "begin" ? one.number * 1.5 : one.kind === "try" && one.test === undefined ? limitOf(one) / 2 : Infinity);
+    for (const one of files.values()) {
+      if (one.ended >= MOST_ENDED || now - one.since <= mostOf(one)) continue;
+      if (endAwaited(log, one.worker)) [one.since, one.ended] = [now, one.ended + 1];
+    }
     const late = [...files.values()].filter(isLate);
     // It is null for several changes at once, which are then tried one by one.
     for (const { name, number } of late) fs.appendFileSync(log, `${JSON.stringify(["late", name, Number(number)])}\n`);
@@ -463,7 +555,8 @@ class Helpers {
 const SPARE = 3;
 
 /** Run the tests with the runner of maomao, which turns on one change after another. */
-async function sweep({ vitest, tests, early }, request) {
+async function sweep({ vitest, tests, early, setups }, request) {
+  if (setups.isOutdated(request.changed)) return { tests: [], outdated: true };
   const isHidden = invalidate(vitest, request);
   const configs = [vitest.config, ...vitest.projects.map((project) => project.config)];
   const index = path.join(path.dirname(createRequire(path.join(process.cwd(), "-")).resolve("vitest/node")), "index.js");
@@ -519,7 +612,7 @@ async function sweep({ vitest, tests, early }, request) {
   }
   process.exitCode = undefined;
   if (isHidden()) return { tests: null };
-  return { tests: [...new Set(specs.map((spec) => spec.moduleId))], repeats: isForTests(vitest, specs, early, request.changed) };
+  return { tests: [...new Set(specs.map((spec) => spec.moduleId))], repeats: setups.isFor(request.changed) && !request.changed.some((file) => early.has(file)) };
 }
 
 /** The names of the tests in the files as they are, or null when it cannot tell. */

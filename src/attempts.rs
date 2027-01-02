@@ -62,6 +62,10 @@ const ALONE: f64 = 300.0;
 /// How long the tests have to go on for the type check to save more than it costs.
 const TAKES_LONG: Duration = Duration::from_secs(5);
 
+/// How many types to check before the next look at what the tests noticed, and how long to wait until then.
+const CHECKS: usize = 10;
+const CHECK_EACH: Duration = Duration::from_millis(50);
+
 /// Whether a command runs Vitest, as it does when there is none.
 pub fn runs_vitest(command: &[String]) -> bool {
     command.is_empty() || reporting_to("", command).is_some()
@@ -201,11 +205,12 @@ impl Attempts {
         let bench = self.first()?;
         let (over, has_ended) = (Mutex::new(false), Condvar::new());
         let swept = thread::scope(|scope| {
-            let checked = scope.spawn(|| self.leave_out_worse(&bench, each, (&over, &has_ended)));
+            let left_out = scope.spawn(|| self.leave_out_worse(&bench, each, (&over, &has_ended)));
+            let checked = scope.spawn(|| self.check_meanwhile(&bench, each, (&over, &has_ended)));
             let swept = bench.sweep(command, each, None, &self.sweeping(command));
             *over.lock().unwrap() = true;
             has_ended.notify_all();
-            join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()?;
+            join_all(vec![left_out, checked]).into_iter().collect::<Result<Vec<()>>>()?;
             swept
         })?;
         Ok(match swept {
@@ -233,6 +238,34 @@ impl Attempts {
         let loaded = bench.load(command, &lines, known, (&swept, &mut Reloaded::default()), Loads::Both, &options)?;
         found.extend(lines.iter().map(address).zip(loaded));
         Ok(Some((swept, found)))
+    }
+
+    /// Check the types of what no test noticed yet, which takes none of the cores that the tests run on. So there
+    /// is less to wait for after them. The parts of a line come once a test noticed it.
+    fn check_meanwhile(&self, bench: &Bench, each: Trials, (over, has_ended): (&Mutex<bool>, &Condvar)) -> Result<()> {
+        if self.options.every_failure {
+            return Ok(());
+        }
+        let index_of: HashMap<usize, usize> = each.iter().enumerate().map(|(index, trial)| (address(trial), index)).collect();
+        let parts: HashMap<usize, usize> = each
+            .iter()
+            .enumerate()
+            .flat_map(|(line, trial)| trial.variants.iter().filter_map(move |part| Some((address(part), line))))
+            .filter_map(|(part, line)| Some((*index_of.get(&part)?, line)))
+            .collect();
+        let mut checked: HashSet<usize> = HashSet::new();
+        // Most of what a test notices is noticed soon.
+        while !*has_ended.wait_timeout_while(over.lock().unwrap(), CHECK_EACH, |over| !*over).unwrap().0 {
+            let open: HashSet<usize> = unnoticed(&bench.copy.dir).into_iter().collect();
+            let is_due = |index: &usize| {
+                open.contains(index) && !checked.contains(index) && parts.get(index).is_none_or(|line| !open.contains(line))
+            };
+            let (lines, others): (Vec<_>, Vec<_>) = (0..each.len()).filter(is_due).partition(|index| !parts.contains_key(index));
+            let next: Vec<usize> = lines.into_iter().chain(others).take(CHECKS).collect();
+            self.pool.check_until(&next.iter().map(|index| Arc::clone(&each[*index])).collect::<Vec<_>>(), &AtomicBool::new(false))?;
+            checked.extend(next);
+        }
+        Ok(())
     }
 
     /// Once the tests take long, have them go on without what the type check finds wrong.
@@ -341,7 +374,12 @@ impl Attempts {
             // The lines, and then the parts of those that turned out to be noticed. What is left of both goes
             // into new workers at once, which takes as long as the longest of them.
             let mut staying: HashSet<usize> = HashSet::new();
-            loop {
+            for round in 0.. {
+                // What the type check finds wrong has parts to load. Each round for a few of them takes longer than
+                // to wait for all.
+                if round == 2 {
+                    self.pool.check_until(&passed(found), &AtomicBool::new(false))?;
+                }
                 to_load = self.to_load(trials, found);
                 to_load.retain(|trial| staying.insert(address(trial)));
                 if to_load.is_empty() {
