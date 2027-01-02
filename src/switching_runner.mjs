@@ -281,6 +281,9 @@ function endLeftovers({ all }) {
 
 /** How much longer than without a change a test may take, in milliseconds. */
 const PATIENCE = { times: 3, more: 2000 };
+/** How often in a row what a test waits for has to be ended for that to be the change's doing. On some systems, one in
+ *  a hundred processes that Node starts hangs by itself. */
+const MOST_HELD = 4;
 /** How much more memory its processes may take than without a change once it takes longer, in MiB, and how
  *  much when a test ended too soon to tell. */
 const ROOM = { times: 2, more: 128, unknown: 512 };
@@ -293,25 +296,29 @@ const LOOK = 200;
 const QUIET = { look: 50, first: 250, again: 1000, computing: 0.1 };
 
 /** Whether anything is there that can go on by itself, such as a timer or a connection, apart from what connects
- *  this worker to Vitest, a timer of Vitest, and the output of this process. */
+ *  this worker to Vitest, and the output of this process. The timers of Vitest for the limits do not count for Node. */
 function hasActive() {
-  const counts = { PipeWrap: 0, MessagePort: 0, Timeout: 0 };
+  const counts = { PipeWrap: 0, MessagePort: 0 };
   for (const name of process.getActiveResourcesInfo?.() ?? ["unknown"]) {
     if (!(name in counts)) return true;
     counts[name]++;
   }
   const standard = (process._getActiveHandles?.() ?? []).filter(({ fd }) => fd === 0 || fd === 1 || fd === 2).length;
-  return counts.Timeout > 1 || counts.PipeWrap > standard + Number(Boolean(process.channel)) || counts.MessagePort > Number(threadId > 0);
+  return counts.PipeWrap > standard + Number(Boolean(process.channel)) || counts.MessagePort > Number(threadId > 0);
 }
 
 /** Calls back once nothing was left to wait for that long. The function it returns stops looking. */
 function whenQuiet(ms, callback) {
   let [since, used] = [performance.now(), process.cpuUsage()];
+  let last = since;
   const look = () => {
     const now = performance.now();
+    // Something kept this from looking, and what comes after that has only begun.
+    const wasBlocked = now - last > QUIET.look * 4;
+    last = now;
     const { user, system } = process.cpuUsage(used);
     const isComputing = (user + system) / 1000 > (now - since) * QUIET.computing + 5;
-    if (isComputing || hasActive()) [since, used] = [now, process.cpuUsage()];
+    if (wasBlocked || isComputing || hasActive()) [since, used] = [now, process.cpuUsage()];
     else if (now - since >= ms) callback();
   };
   const timer = setInterval(look, QUIET.look);
@@ -625,7 +632,7 @@ class SwitchingRunner extends Runner {
     test.retry = 0;
     // Nothing in here can end a process that the test waits for.
     if (test.timeout > 0 && test.timeout < Infinity) note("begin", this.file, test.timeout);
-    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, wasHeld: false, tried: [], portions: new Map() };
+    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, wasHeld: false, held: 0, tried: [], portions: new Map() };
   }
 
   /** Whether no other worker began with the test, or there is much left to help with. */
@@ -753,7 +760,8 @@ class SwitchingRunner extends Runner {
       own.queue = within.filter((id) => seen.get(id) !== true);
       if (this.isShared && own.queue.length > 0) await this.learnDone(test);
     } else if (own.step === "change") {
-      if (isFailed && own.isOnceMore) {
+      if (isHeld) own.held++;
+      if (isFailed && own.isOnceMore && !(isHeld && own.held < MOST_HELD)) {
         this.tellNoticed(own);
       } else if (isFailed) {
         own.failure = failureOf(test, isHeld ? new Error(`Test timed out in ${Math.round(own.limit)}ms.`) : (this.uncaught ?? test.result.errors?.[0]));
@@ -774,7 +782,7 @@ class SwitchingRunner extends Runner {
     } else {
       this.tellNoticed(own);
     }
-    [own.isOnceMore, own.wasHeld] = [false, false];
+    [own.isOnceMore, own.wasHeld, own.held] = [false, false, 0];
     while (own.queue.length > 0 && !this.isOver) {
       own.id = own.queue.shift();
       if (!isOpen(own.id) || !this.takes(test, own)) continue;
@@ -947,8 +955,10 @@ class LoadedRunner extends Runner {
     const since = performance.now();
     let stopLooking;
     const quiet = new Promise((_, reject) => {
-      // Several changes are tried apart then, so that giving up too soon costs little.
-      stopLooking = whenQuiet(run.on.size > 1 ? QUIET.first : QUIET.again, () => reject(new Error(quietAfter(since))));
+      // Several changes are tried apart then, so that giving up too soon costs little. With one, what does not show
+      // may take as long as the whole file does without it.
+      const ms = run.on.size > 1 ? QUIET.first : Math.max(QUIET.again, run.usual.took * PATIENCE.times);
+      stopLooking = whenQuiet(ms, () => reject(new Error(quietAfter(since))));
     });
     try {
       return await Promise.race([body(), quiet]);
@@ -1029,10 +1039,13 @@ class LoadingRunner extends LoadedRunner {
   notice(test, error) {
     if (this.isOver) return;
     this.isNoticed = true;
-    if (!fs.existsSync(this.held) && wasEnded()) {
-      this.isOver = true;
-      fs.writeFileSync(this.held, JSON.stringify({ claim: this.claimed, file: this.file, project: this.config.name ?? "" }));
-      return;
+    if (wasEnded()) {
+      const times = 1 + (fs.existsSync(this.held) ? JSON.parse(fs.readFileSync(this.held, "utf8")).times : 0);
+      if (times < MOST_HELD) {
+        this.isOver = true;
+        fs.writeFileSync(this.held, JSON.stringify({ claim: this.claimed, file: this.file, project: this.config.name ?? "", times }));
+        return;
+      }
     }
     this.isOver = !plan.every;
     const [id, ...others] = this.ids;
@@ -1334,8 +1347,9 @@ class ReloadingRunner extends Runner {
 
   async load(file, options) {
     wasEnded();
-    const found = await this.loadOnce(file, options);
-    return found.failure && wasEnded() ? this.loadOnce(file, options) : found;
+    let found = await this.loadOnce(file, options);
+    for (let held = 1; held < MOST_HELD && found.failure && wasEnded(); held++) found = await this.loadOnce(file, options);
+    return found;
   }
 
   async loadOnce(file, { ids, spare, usual, patience, most = Infinity }) {

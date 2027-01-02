@@ -719,6 +719,20 @@ export default () => {
     expect(performance.now() - since).toBeLessThan(names.length * 2000);
   });
 
+  test.for([
+    ["a timer", "await new Promise((resolve) => setTimeout(resolve, pause(1)));"],
+    ["what blocks it, and then a timer", "await 0;\n  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause(1));\n  await new Promise((resolve) => setTimeout(resolve, 20));"],
+  ] as const)("waits for %s that only takes longer with a change", async ([, waits], { expect }) => {
+    using repo = new Repo({
+      "src/pause.ts": "export const pause = (ms: number) => ms * 1;\n",
+      "src/pause.test.ts": testOf('import { pause } from "./pause.ts";', `test("waits", async () => {\n  ${waits}\n});`),
+    });
+    for (const command of [[], ["--", "vitest", "run"]]) {
+      const { stdout } = await repo.run(["run", "--json", "src/pause.ts", "--sub-literal", "ms * 1", "--to", "ms * 1700", ...command]);
+      expect(Object.values(changes(stdout))).toEqual(["survived"]);
+    }
+  });
+
   test.for([4, 24])("does not wait for that either when it loads the file with each of %i changes", async (count, { expect }) => {
     const names = Array.from({ length: count }, (_, at) => `n${at}`);
     using repo = new Repo({
@@ -728,39 +742,40 @@ export default () => {
         `test.each(${JSON.stringify(names)})("waits %s", (name) => new Promise<void>((resolve) => wait(name as "n0", resolve)));`,
       ),
     });
-    const since = performance.now();
     const { stdout } = await repo.run(["run", "--json", `src/wait.ts:2-${count + 1}`, "--sub-literal", ": 1", "--to", ": 2", "--", "vitest", "run", "--bail", "1"]);
     expect(Object.values(changes(stdout))).toEqual(names.map(() => "killed"));
-    // It took more than three times as long when each waited for its five seconds.
-    expect(performance.now() - since).toBeLessThan(15_000);
+    // Each waited for its five seconds before.
+    expect(stdout.match(/with nothing left to wait for/g)?.length).toBeGreaterThanOrEqual(count);
+    expect(stdout).not.toMatch(/timed out in 5000ms/);
   });
 
   test.for([
-    ["with a change", "change"],
-    ["without one", "!change"],
-    ["with a change that the file loads with", 'change && JSON.parse(fs.readFileSync(".git/maomao-plan.json", "utf8")).pairs.length > 0'],
-  ] as const)("tries again when a process that a test waits for hangs once %s", { timeout: 60_000 }, async ([, when], { expect }) => {
+    ["once with a change", 1, "change && size(3) === 3"],
+    ["twice in a row with a change", 2, "change && size(3) === 3"],
+    ["once without one", 1, "!change"],
+    ["once with a change that the file loads with", 1, 'change && size(3) === 3 && JSON.parse(fs.readFileSync(".git/maomao-plan.json", "utf8")).pairs.length > 0'],
+  ] as const)("tries again when a process that a test waits for hangs %s", { timeout: 60_000 }, async ([, times, when], { expect }) => {
     using repo = new Repo({
       "vitest.config.ts": STARTS,
       "src/size.ts": "export const size = (n: number) => n * 1;\n",
       "src/main.ts": `import fs from "node:fs";
 import { size } from "./size.ts";
 const [change] = JSON.parse(process.env.MAOMAO_RUN ?? "[[0]]")[0];
-const isFirst = () => {
+const isNew = (_, at) => {
   try {
-    return fs.writeFileSync(process.env.TMPDIR + "/../../hung", "", { flag: "wx" }) === undefined;
+    return fs.writeFileSync(process.env.TMPDIR + "/../../hung" + (at + 1), "", { flag: "wx" }) === undefined;
   } catch {
     return false;
   }
 };
-if ((${when}) && isFirst()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+if ((${when}) && Array.from({ length: ${times} }).some(isNew)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 console.log(size(3));
 `,
       "src/main.test.ts": testOf('import { execFileSync } from "node:child_process";', 'test("prints", () => expect(String(execFileSync(process.execPath, ["src/main.ts"]))).toBe("3\\n"));'),
     });
     const subs = ["n / 1", "n + 1"].flatMap((to) => ["--sub-literal", "n * 1", "--to", to]);
     const { stdout, stderr } = await repo.run(["run", "--json", "src/size.ts:1", ...subs, "--", "vitest", "run"]);
-    expect(fs.existsSync(path.join(repo.tmp, "../hung"))).toBe(true);
+    expect(fs.existsSync(path.join(repo.tmp, `../hung${times}`))).toBe(true);
     expect(changes(stdout)).toEqual({ "1: n * 1 -> n / 1": "survived", "1: n * 1 -> n + 1": "killed" });
     expect(stderr).not.toContain("by themselves");
     expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");

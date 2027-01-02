@@ -620,11 +620,18 @@ async function sweep({ vitest, tests, early, setups }, request) {
     await vitest.runTestSpecifications(specs);
     await helpers?.end();
     // What a worker waited for had to be ended, which can be for the system's sake. Those loads are free again.
-    const held = fs.readdirSync(request.claims).filter((name) => name.startsWith("held-"));
-    const again = held.map((name) => JSON.parse(fs.readFileSync(path.join(request.claims, name), "utf8")));
-    for (const { claim } of again) fs.rmSync(claim);
     const specOf = ({ file, project }) => specs.find((spec) => spec.moduleId === file && (spec.project.config.name ?? "") === project);
-    if (again.length > 0) await vitest.runTestSpecifications(again.map(specOf));
+    const done = new Map();
+    while (true) {
+      const held = fs.readdirSync(request.claims).filter((name) => name.startsWith("held-"));
+      const again = held.map((name) => JSON.parse(fs.readFileSync(path.join(request.claims, name), "utf8"))).filter(({ claim, times }) => done.get(claim) !== times);
+      if (again.length === 0) break;
+      for (const { claim, times } of again) {
+        done.set(claim, times);
+        fs.rmSync(claim);
+      }
+      await vitest.runTestSpecifications(again.map(specOf));
+    }
   } finally {
     stop();
     helpers?.stop();
