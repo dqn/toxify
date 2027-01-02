@@ -818,6 +818,22 @@ console.log(size(3));
     expect(stderr).not.toContain("with the tests that run them");
   });
 
+  test.for([
+    ["a parameter that is a property too", "constructor(public readonly size: number) {"],
+    ["a property", "size = 3;\n  constructor(size: number) {"],
+  ] as const)("has a class work without a change that sets %s after it calls that of its parent", async ([, start], { expect }) => {
+    using repo = new Repo({
+      "tsconfig.json": '{"compilerOptions":{"target":"ES2021","useDefineForClassFields":false,"strict":true}}\n',
+      "src/large.ts": `export class Large extends Error {\n  ${start}\n    const text = "has " + size;\n    super(text);\n  }\n}\n`,
+      "src/large.test.ts": testOf('import { Large } from "./large.ts";', 'test("tells its size", () => expect([new Large(3).size, new Large(3).message]).toEqual([3, "has 3"]));'),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/large.ts"]);
+    expect(stderr).not.toMatch(/failing without a change|with the tests that run them/);
+    const found = changes(stdout);
+    expect(found).toMatchObject({ [`${start.startsWith("size") ? 4 : 3}: "has " -> ""`]: "killed" });
+    expect(Object.values(found)).not.toContain("survived");
+  });
+
   test("does not take a loop for one without an end when something else keeps it from going on", async ({ expect }) => {
     using repo = new Repo({
       "src/walk.ts": "export const walk = (wait: () => void) => {\n  let steps = 0;\n  for (let at = 0; at < 300000; at += 300000) if (++steps === 150000) wait();\n  return steps > 0;\n};\n",

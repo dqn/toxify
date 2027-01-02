@@ -386,6 +386,31 @@ struct Finder {
     of_module: HashSet<u32>,
 }
 
+/// Where the constructor of a class is, and the statement in it that calls that of the parent, if something is to
+/// follow on that. What makes JavaScript of the class puts the properties there, but at the start when the call stands
+/// in another statement.
+fn call_of_parent(class: &Class) -> Option<(Span, Span)> {
+    let constructor = class.body.body.iter().find_map(|element| match element {
+        ClassElement::MethodDefinition(method) if method.kind == MethodDefinitionKind::Constructor => Some(&method.value),
+        _ => None,
+    })?;
+    let has_properties = class.body.body.iter().any(|element| match element {
+        ClassElement::PropertyDefinition(property) => !property.r#static && !property.declare,
+        ClassElement::AccessorProperty(property) => !property.r#static,
+        _ => false,
+    });
+    if !has_properties && !constructor.params.items.iter().any(FormalParameter::has_modifier) {
+        return None;
+    }
+    let calls_parent = |statement: &&Statement| match statement {
+        Statement::ExpressionStatement(statement) => {
+            matches!(&statement.expression, Expression::CallExpression(call) if matches!(call.callee, Expression::Super(_)))
+        }
+        _ => false,
+    };
+    Some((constructor.span, constructor.body.as_ref()?.statements.iter().find(calls_parent)?.span()))
+}
+
 fn functions_of(program: &Program) -> HashSet<u32> {
     let functions = program.body.iter().filter_map(|statement| match statement {
         Statement::FunctionDeclaration(function) => Some(function.span.start),
@@ -595,6 +620,13 @@ impl<'a> Visit<'a> for Finder {
             }
         }
         walk::walk_function(self, node, flags);
+    }
+
+    fn visit_class(&mut self, node: &Class<'a>) {
+        walk::walk_class(self, node);
+        if let Some((constructor, call)) = call_of_parent(node) {
+            self.places.retain(|Place { span, .. }| !(constructor.contains_inclusive(*span) && span.contains_inclusive(call)));
+        }
     }
 
     fn visit_arrow_function_expression(&mut self, node: &ArrowFunctionExpression<'a>) {
