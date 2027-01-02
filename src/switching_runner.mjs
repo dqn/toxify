@@ -147,6 +147,33 @@ function reachedApart() {
   return places;
 }
 
+/** The modules of Node that reach nothing outside of a process, those that this one loads, and what in the code of
+ *  others can reach something there. */
+const INNER = /^(node:)?(assert|buffer|events|path|punycode|querystring|string_decoder|url|util)(\/|$)/;
+const OWN = ["child_process", "fs", "os", "worker_threads"];
+const OUTER = new RegExp(`\\b(fetch|WebSocket|EventSource|XMLHttpRequest)\\b|["'\`](node:)?(${OWN.join("|")})["'\`/]`);
+/** What is known of the modules, each of which gets new details when it loads again. */
+const inner = new WeakMap();
+
+/** Whether nothing that the tests loaded so far can reach what other workers do, such as files or ports. */
+function staysInside() {
+  const modules = globalThis.__vitest_worker__?.evaluatedModules?.idToModuleMap;
+  const isInner = ({ id, meta }) => {
+    if (OWN.includes(id) || id.endsWith("/maomao-runner.mjs")) return true;
+    if (meta?.externalize) return meta.type === "builtin" ? INNER.test(meta.externalize) : meta.externalize.endsWith("/vitest/dist/index.js");
+    if (typeof meta?.code !== "string") return false;
+    // The code for the changes has one itself.
+    const [code, ...more] = meta.code.split(/getBuiltinModule\("node:fs"\)/);
+    const others = [code, ...more].join("");
+    return more.length <= Number(code.includes("function __maomao_start(")) && !others.includes("getBuiltinModule") && !OUTER.test(others);
+  };
+  return modules !== undefined && [...modules.values()].every((module) => {
+    if (!module.meta) return isInner(module);
+    if (!inner.has(module.meta)) inner.set(module.meta, isInner(module));
+    return inner.get(module.meta);
+  });
+}
+
 const hasOthers = Symbol("maomao");
 
 /** Have another file load in place of one that the change that is on is for as a whole. */
@@ -546,7 +573,7 @@ class SwitchingRunner extends Runner {
     // The test itself ends the loop.
     test.repeats = Number.MAX_SAFE_INTEGER;
     test.retry = 0;
-    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, tried: [], portions: new Map() };
+    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, tried: [], portions: new Map() };
   }
 
   /** Whether no other worker began with the test, or there is much left to help with. */
@@ -659,18 +686,25 @@ class SwitchingRunner extends Runner {
       own.queue = within.filter((id) => seen.get(id) !== true);
       if (this.isShared && own.queue.length > 0) await this.learnDone(test);
     } else if (own.step === "change") {
-      if (isFailed) {
+      if (isFailed && own.isOnceMore) {
+        this.tellNoticed(own);
+      } else if (isFailed) {
         own.failure = failureOf(test, this.uncaught ?? test.result.errors?.[0]);
         own.step = "again";
         return;
+      } else if (own.isOnceMore) {
+        note("untried", this.file, [own.id]);
       }
     } else if (isFailed) {
       return this.spoil(test, own);
+    } else if ((this.isShared || this.board?.has("joined")) && !staysInside()) {
+      // It can have failed for what another worker did just then.
+      [own.step, own.isOnceMore] = ["change", true];
+      return;
     } else {
-      note("noticed", this.file, own.id, own.failure);
-      fs.writeSync(noticed, Buffer.from([1]), 0, 1, own.id);
-      this.noticed.push({ id: own.id, at: Date.now() });
+      this.tellNoticed(own);
     }
+    own.isOnceMore = false;
     while (own.queue.length > 0 && !this.isOver) {
       own.id = own.queue.shift();
       if (!isOpen(own.id) || !this.takes(test, own)) continue;
@@ -680,6 +714,12 @@ class SwitchingRunner extends Runner {
     }
     own.step = "over";
     if (!this.isOver) this.finish(test);
+  }
+
+  tellNoticed({ id, failure }) {
+    note("noticed", this.file, id, failure);
+    fs.writeSync(noticed, Buffer.from([1]), 0, 1, id);
+    this.noticed.push({ id, at: Date.now() });
   }
 
   /** Leave the file to workers that share its tests. */
@@ -1089,8 +1129,7 @@ class ReloadingRunner extends Runner {
     const { failure, isUncaught, ran, reached, rounds, isEndless, tests } = await this.load(file, {
       ids: id === undefined ? [] : [id],
       spare,
-      usual: usual && { ...usual, most: usual.took * 10 + 15_000 },
-      patience: id === undefined ? 60_000 : usual.took * PATIENCE.times,
+      ...this.within(id === undefined ? undefined : usual),
     });
     note("loaded", file, label);
     if (id === undefined) return this.learn(file, failure, usual ?? { ...usualWith(tests, performance.now() - started, rounds), reached: [...reached], fits: roomForMore() });
@@ -1105,6 +1144,9 @@ class ReloadingRunner extends Runner {
     unsettled.push({ id, failure, ran, spare });
     if (unsettled.length >= UNSETTLED) await this.settle(file);
   }
+
+  /** How long a load may take, which is known from the usual for a change. */
+  within = (usual) => ({ usual: usual && { ...usual, most: usual.took * 10 + 15_000 }, patience: usual ? usual.took * PATIENCE.times : 60_000 });
 
   /** Tell the others how the file does as it is. */
   learn(file, failure, usual) {
@@ -1132,8 +1174,10 @@ class ReloadingRunner extends Runner {
     for (const since = performance.now(); count() < wanted && performance.now() - since < OTHERS.most; ) await pause(OTHERS.look);
     const isSure = !failure && !this.isFailing(file) && count() >= wanted;
     if (failure) this.isSpoilt = true;
-    for (const { id, failure } of found) {
-      if (isSure) note("noticed", file, id, failure);
+    for (const { id, failure, spare } of found) {
+      // It can have failed for what another worker did just then.
+      const comesAgain = async () => staysInside() || (await this.load(file, { ids: [id], spare, ...this.within(this.usualOf(file)) })).failure;
+      if (isSure && (await comesAgain())) note("noticed", file, id, failure);
       else fs.writeSync(noticed, Buffer.from([0]), 0, 1, id);
     }
   }

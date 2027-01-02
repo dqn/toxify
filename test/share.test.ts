@@ -55,6 +55,57 @@ describe.concurrent("maomao with a test file that takes long with the changes", 
     expect(changes(stdout)).toEqual(noticed(13, 14, 15, 16));
   });
 
+  test("does not take it for noticing one that the file fails with once, as others run it", async ({ expect }) => {
+    using repo = new Repo({ "src/sums.ts": ADDS });
+    const at = `${repo.dir}-at`;
+    fs.mkdirSync(at);
+    repo.write({
+      "src/sums.test.ts": testOf(
+        'import { mkdirSync, readdirSync, rmdirSync } from "node:fs";\nimport { sums } from "./sums.ts";',
+        `test("adds", async () => {
+  const [change] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]")[0];
+  mkdirSync(${JSON.stringify(at)} + "/by-" + process.pid);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const others = readdirSync(${JSON.stringify(at)}).filter((name) => name.startsWith("by-")).length - 1;
+  rmdirSync(${JSON.stringify(at)} + "/by-" + process.pid);
+  // Only the first time, which is what two runs that seldom meet look like.
+  if (change && others > 0) expect(() => mkdirSync(${JSON.stringify(at)} + "/met-" + change[1])).toThrow();
+  expect(sums(10).slice(0, 12)).toEqual(${sums}.slice(0, 12));
+});`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/sums.ts", ...TAKES]);
+    expect(changes(stdout)).toEqual(noticed(13, 14, 15, 16));
+    expect(fs.readdirSync(at).some((name) => name.startsWith("met-"))).toBe(WORKERS > 1);
+  });
+
+  test("does not take it for noticing one that the file fails to load with once, as others load it", async ({ expect }) => {
+    // So many that the same workers load the file with one after another.
+    const by = Array.from({ length: 2 * WORKERS + 8 }, (_, index) => index + 1);
+    using repo = new Repo({ "src/sums.ts": `export const sums = (n: number) => [\n${by.map((by) => `  n + ${by},\n`).join("")}];\n` });
+    const at = `${repo.dir}-at`;
+    fs.mkdirSync(at);
+    repo.write({
+      "src/sums.test.ts": testOf(
+        'import { mkdirSync } from "node:fs";\nimport { sums } from "./sums.ts";',
+        `const all = sums(10);
+const [change] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]")[0];
+const meets = () => {
+  try {
+    mkdirSync(${JSON.stringify(at)} + "/met-" + change[1]);
+    return true;
+  } catch {
+    return false;
+  }
+};
+if (change && meets()) throw new Error("in the way");
+test("adds", () => expect(all.slice(0, 12)).toEqual(${JSON.stringify(by.slice(0, 12).map((by) => 10 + by))}));`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/sums.ts", ...TAKES]);
+    expect(changes(stdout)).toEqual(Object.fromEntries(by.map((by) => [`${by + 1}: + -> -`, by > 12 ? "survived" : "killed"])));
+  });
+
   test("goes on in another worker after one that spoils what follows", async ({ expect }) => {
     using repo = new Repo({
       "src/sums.ts": ADDS,
