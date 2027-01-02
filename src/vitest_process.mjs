@@ -86,11 +86,19 @@ async function start(report, args, modules) {
   const { config, projects } = vitest;
   if (config.shard || config.standalone || config.mergeReports || config.coverage.enabled) return undefined;
   if (projects.some((project) => project.config.browser.enabled)) return undefined;
+  for (const { vite } of [vitest, ...projects]) serveRunner(vite.config);
   // Workers take most of the memory. A thread does not take such options, and shares those of its process.
   const small = [...process.execArgv, "--heap-growing-percent=20"];
   for (const { config } of projects) if (config.pool === "forks") config.execArgv = [...(config.execArgv ?? []), ...small];
   let found;
   return { vitest, tests: () => (found ??= vitest.getRelevantTestSpecifications(filter)), bail: config.bail ?? 0, early, setups: new Setups(projects) };
+}
+
+/** Have Vite load the runner of maomao for tests in an environment like a browser too, such as jsdom. What is in
+ *  `.git` is not for browsers otherwise. */
+function serveRunner(config) {
+  const { fsDenyGlob: isDenied } = config;
+  if (typeof isDenied === "function") config.fsDenyGlob = (file, ...rest) => !file.endsWith("/.git/maomao-runner.mjs") && isDenied(file, ...rest);
 }
 
 /** What the global setups of the projects saw, which only run once. */
@@ -580,7 +588,7 @@ async function sweep({ vitest, tests, early, setups }, request) {
   if (!TestRunner?.getTestFn || configs.some((config) => config.runner || /^vm/.test(String(config.pool)))) return { tests: null };
   const browser = path.join(path.dirname(index), "browser.js");
   const source = fs.readFileSync(request.sweep, "utf8");
-  if (source.includes('"VITEST"')) fs.writeFileSync(request.sweep, source.replace('"VITEST"', JSON.stringify(index)).replace('"BROWSER"', JSON.stringify(browser)));
+  if (source.includes('"VITEST"')) fs.writeFileSync(request.sweep, source.replaceAll('"VITEST"', JSON.stringify(index)).replaceAll('"BROWSER"', JSON.stringify(browser)));
   let specs = request.tests ? await specsOf(vitest, request.tests) : await tests();
   if (request.reloads) {
     if (!(await import(pathToFileURL(browser).href).catch(() => undefined))?.startTests) return { tests: null };

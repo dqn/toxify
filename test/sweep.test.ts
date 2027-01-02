@@ -804,6 +804,20 @@ console.log(size(3));
     expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");
   });
 
+  test("tries one change after another where Vite loads the files as for a browser", async ({ expect }) => {
+    using repo = new Repo({
+      // As that of jsdom does.
+      "environment.mjs": 'export default { name: "page", viteEnvironment: "client", setup: () => ({ teardown() {} }) };\n',
+      "vitest.config.ts": 'export default { test: { environment: "./environment.mjs" } };\n',
+      "src/size.ts": "export const size = (n: number) => n * 1;\n",
+      "src/size.test.ts": testOf('import { size } from "./size.ts";', 'test("knows sizes", () => expect(size(3)).toBe(3));'),
+    });
+    const subs = ["n / 1", "n + 1"].flatMap((to) => ["--sub-literal", "n * 1", "--to", to]);
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/size.ts", ...subs]);
+    expect(changes(stdout)).toEqual({ "1: n * 1 -> n / 1": "survived", "1: n * 1 -> n + 1": "killed" });
+    expect(stderr).not.toContain("with the tests that run them");
+  });
+
   test("does not take a loop for one without an end when something else keeps it from going on", async ({ expect }) => {
     using repo = new Repo({
       "src/walk.ts": "export const walk = (wait: () => void) => {\n  let steps = 0;\n  for (let at = 0; at < 300000; at += 300000) if (++steps === 150000) wait();\n  return steps > 0;\n};\n",
