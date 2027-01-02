@@ -33,6 +33,20 @@ describe.concurrent("maomao where the tests try one change after another", () =>
     expect(far.stderr).not.toContain("not tried");
   });
 
+  test("begins with the test file that is named after the code", async ({ expect }) => {
+    using repo = new Repo({ "src/one.ts": "export const one = (n: number) => n + 1;\n" });
+    const log = `${repo.dir}-log`;
+    const noting = (name: string, more = "") =>
+      testOf('import { appendFileSync } from "node:fs";\nimport { one } from "./one.ts";', `test("adds", () => {\n  appendFileSync(${JSON.stringify(log)}, "${name}\\n");\n  expect(one(1)).toBe(2);\n});\n${more}`);
+    // Vitest itself begins with the largest one, unless it finds how long they took before.
+    repo.write({ "vitest.config.ts": `export default { cacheDir: ${JSON.stringify(`${repo.dir}-cache`)} };\n` });
+    repo.write({ "src/a.test.ts": noting("a", "// Long.\n".repeat(100)), "src/one.test.ts": noting("one"), "src/z.test.ts": noting("z", "// Long.\n".repeat(50)) });
+    const { stdout } = await repo.run(["run", "--json", "src/one.ts"], undefined, ONE_WORKER);
+    expect(changes(stdout)).toEqual({ "1: + -> -": "killed", "1: 1 -> 2": "killed" });
+    // It tries both changes, so that each of the others runs once until the files load again.
+    expect(fs.readFileSync(log, "utf8")).toMatch(/^(one\n){5}a\nz\n/);
+  });
+
   test("tries what survives with the tests far from the code too when the change edits no tests", async ({ expect }) => {
     using repo = new Repo(FAR);
     repo.commit({ "src/one.ts": "export const one = (n: number) => {\n  if (n > 99) {\n    return 7;\n  }\n  return n + 1;\n};\n" });

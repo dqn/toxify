@@ -200,6 +200,15 @@ function workersOf(config, { workers }) {
   return workers === undefined ? own : Math.min(own ?? workers, workers);
 }
 
+/** The test files with those first that are named after a changed file. They notice most of the changes, which the
+ *  others then need not try. */
+function ownFirst(specs, changed) {
+  const nameOf = (file) => path.basename(file).replace(/(\.(test|spec))?\.[cm]?[jt]sx?$/, "");
+  const names = new Set(changed.map(nameOf));
+  const isOwn = (spec) => names.has(nameOf(spec.moduleId));
+  return [...specs.filter(isOwn), ...specs.filter((spec) => !isOwn(spec))];
+}
+
 /** Whether nothing but the test files can have loaded the changed files. */
 function isForTests(vitest, specs, early, changed) {
   const hasSetup = [vitest.config, ...specs.map((spec) => spec.project.config)].some((config) => [config.globalSetup ?? []].flat().length > 0);
@@ -486,7 +495,16 @@ async function sweep({ vitest, tests, early }, request) {
   // With a change on from the start, each test file is the first one in its worker.
   if (request.patience || isSpread) for (const config of configs) config.isolate = true;
   // The order of the files is that in which they most likely notice something.
-  if (request.patience || isSpread) vitest.getSequencer = () => ({ sort: async (files) => files, shard: async (files) => files });
+  const { sequence } = vitest.config;
+  const { sequencer } = sequence;
+  const own = new sequencer(vitest);
+  const isInOrder = request.patience || isSpread;
+  sequence.sequencer = class {
+    sort = async (files) => (isInOrder ? files : ownFirst(await own.sort(files), request.changed));
+    shard = async (files) => files;
+  };
+  // Vitest 5 keeps the one that it made first.
+  vitest.getSequencer = () => new sequence.sequencer();
   const stop = watch(request, () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}));
   const helpers = request.helps ? new Helpers(vitest, specs, request) : undefined;
   try {
@@ -495,6 +513,7 @@ async function sweep({ vitest, tests, early }, request) {
   } finally {
     stop();
     helpers?.stop();
+    sequence.sequencer = sequencer;
     delete vitest.getSequencer;
     configs.forEach((config, at) => Object.assign(config, before[at]));
   }
