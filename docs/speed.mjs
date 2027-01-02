@@ -4,19 +4,19 @@ import fs from "node:fs";
 /** The median seconds of three runs, or how long a run went on that was stopped. */
 const STOPPED = { mootant: { pathe: 290 } };
 const SECONDS = {
-  defu: { maomao: 0.94, StrykerJS: 2.73, mutator: 2.81, mootant: 3.58 },
-  scule: { maomao: 2.15, StrykerJS: 2.79, mutator: 5.26, mootant: 7.93 },
-  "cookie-es": { maomao: 3.59, StrykerJS: 9.37, mutator: 11.35, mootant: 16.94 },
-  ufo: { maomao: 11.01, StrykerJS: 15.38, mutator: 26.83, mootant: 29.45 },
-  pathe: { maomao: 56.52, StrykerJS: 62.88, mutator: 63.7 },
+  defu: { "@dqn/maomao": 0.94, "@stryker-mutator/core": 2.73, "@mizchi/mutator": 2.81, mootant: 3.58 },
+  scule: { "@dqn/maomao": 2.15, "@stryker-mutator/core": 2.79, "@mizchi/mutator": 5.26, mootant: 7.93 },
+  "cookie-es": { "@dqn/maomao": 3.59, "@stryker-mutator/core": 9.37, "@mizchi/mutator": 11.35, mootant: 16.94 },
+  ufo: { "@dqn/maomao": 11.01, "@stryker-mutator/core": 15.38, "@mizchi/mutator": 26.83, mootant: 29.45 },
+  pathe: { "@dqn/maomao": 56.52, "@stryker-mutator/core": 62.88, "@mizchi/mutator": 63.7 },
 };
-const TOOLS = ["maomao", "StrykerJS", "mutator", "mootant"];
+const TOOLS = ["@dqn/maomao", "@stryker-mutator/core", "@mizchi/mutator", "mootant"];
 const THEMES = {
   light: { surface: "#ffffff", text: "#191919", muted: "#666666", axis: "#c2c2c2", own: "#257de0", other: "#b4b4b4" },
   dark: { surface: "#191919", text: "#efefef", muted: "#9c9c9c", axis: "#474747", own: "#338ced", other: "#6a6a6a" },
 };
 const WIDTH = 720;
-const BAR = { height: 14, step: 20, from: 190, most: 430 };
+const BAR = { height: 14, step: 20, from: 262, most: 376 };
 const TOP = 76;
 const GROUP = TOOLS.length * BAR.step + 22;
 const height = TOP + Object.keys(SECONDS).length * GROUP;
@@ -33,7 +33,7 @@ const draw = ({ surface, text, muted, axis, own, other }) => {
     const of = (tool) => STOPPED[tool]?.[library] ?? seconds[tool];
     const longest = Math.max(...TOOLS.map(of));
     const rows = TOOLS.map((tool, row) => {
-      const [y, isOwn] = [top + row * BAR.step, tool === "maomao"];
+      const [y, isOwn] = [top + row * BAR.step, tool === "@dqn/maomao"];
       const width = Number(((of(tool) / longest) * BAR.most).toFixed(1));
       const label = STOPPED[tool]?.[library] ? `&gt; ${of(tool)} s` : `${(Math.round(of(tool) * 10) / 10).toFixed(1)} s`;
       const [fill, weight] = isOwn ? [text, 600] : [muted, 400];

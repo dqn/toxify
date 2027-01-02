@@ -8,8 +8,9 @@ Mutation testing for a whole project, or for the lines you change.
 pass without. In JavaScript and TypeScript it also changes one part of a line at a time, such as a
 condition, an argument, or an `await`. What no test notices is where a test is missing.
 
-- **Fast**: the tests load once and try one change after another, each test only those that it reaches.
-  Most changes need no new start of Vitest.
+- **Fastest of the four tools compared**: on all five libraries [measured](#speed), `@dqn/maomao` takes less
+  time than `@stryker-mutator/core`, `@mizchi/mutator`, and `mootant`. The tests load once and try one change
+  after another, each test only those that it reaches, so most changes need no new start of Vitest.
 - **Light on memory**: most runs need one Vitest in one copy of the code, with small heaps.
 
 ```sh
@@ -23,12 +24,12 @@ other command. To run it with `npx`, use `npx @dqn/maomao`: on npm, `maomao` is 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/dqn/maomao/main/docs/speed-dark.svg">
-  <img src="https://raw.githubusercontent.com/dqn/maomao/main/docs/speed-light.svg" width="720" alt="Bar chart of the seconds in the table below: maomao takes the least for each of the five libraries.">
+  <img src="https://raw.githubusercontent.com/dqn/maomao/main/docs/speed-light.svg" width="720" alt="Bar chart of the seconds in the table below: @dqn/maomao takes the least for each of the five libraries.">
 </picture>
 
 Seconds to test the whole `src` of a library without a cache, and in parentheses how many changes that tries:
 
-|  | maomao | [StrykerJS](https://stryker-mutator.io) | [mutator](https://github.com/mizchi/mutator) | [mootant](https://github.com/mootantjs/mootant) |
+|  | `@dqn/maomao` | [`@stryker-mutator/core`](https://stryker-mutator.io) | [`@mizchi/mutator`](https://github.com/mizchi/mutator) | [`mootant`](https://github.com/mootantjs/mootant) |
 | --- | --- | --- | --- | --- |
 | [defu](https://github.com/unjs/defu) | **0.9 s** (108) | 2.7 s (103) | 2.8 s (107) | 3.6 s (59) |
 | [scule](https://github.com/unjs/scule) | **2.2 s** (193) | 2.8 s (81) | 5.3 s (154) | 7.9 s (126) |
@@ -37,10 +38,11 @@ Seconds to test the whole `src` of a library without a cache, and in parentheses
 | [pathe](https://github.com/unjs/pathe) | **56.5 s** (1,312) | 62.9 s (957) | 63.7 s (1,026) | stopped after 290 s |
 
 Each is the median of three runs with the default options, one tool after another: `maomao run`,
-`stryker run` with its Vitest runner on `src/**/*.ts`, `mutator`, and `mootant run src --no-cache`. They ran
-in January 2027 with maomao 0.2.1, StrykerJS 10.3.0, mutator 0.5.15, mootant 0.7.0, Vitest 5.1.2, and Node 26
-on an Apple M3 Pro with 12 cores. The tools do not make the same changes, so the times compare whole runs, not
-single changes. mootant ran only once on pathe. Other projects can turn out otherwise.
+`stryker run` with `@stryker-mutator/vitest-runner` on `src/**/*.ts`, `mutator`, and
+`mootant run src --no-cache`, which ran only once on pathe. They ran in January 2027 with `@dqn/maomao` 0.2.1,
+`@stryker-mutator/core` 10.3.0, `@mizchi/mutator` 0.5.15, `mootant` 0.7.0, Vitest 5.1.2, and Node 26 on an
+Apple M3 Pro with 12 cores. The tools do not make the same changes, so the times compare whole runs, not
+single changes. Other projects can turn out otherwise.
 
 ## Usage
 
