@@ -4,6 +4,7 @@ import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { threadId } from "node:worker_threads";
 import * as vitest from "VITEST";
 
 const { performance, setImmediate, setTimeout, clearTimeout, setInterval, clearInterval, process } = globalThis;
@@ -13,7 +14,9 @@ const log = fs.openSync(plan.log, "a");
 /** A byte for each change, which is 1 once a test noticed it, and 2 when it is not to be tried. */
 const noticed = fs.openSync(plan.noticed, "r+");
 
-const note = (...entry) => fs.writeSync(log, `${JSON.stringify(entry)}\n`);
+/** Each line ends with what tells the worker, as several can run the same file. */
+const worker = `${process.pid}-${threadId}`;
+const note = (...entry) => fs.writeSync(log, `${JSON.stringify([...entry, worker])}\n`);
 const byte = Buffer.alloc(1);
 const stateOf = (id) => (fs.readSync(noticed, byte, 0, 1, id) === 1 ? byte[0] : 0);
 const isOpen = (id) => stateOf(id) === 0 || (stateOf(id) === 1 && plan.every);
@@ -60,6 +63,8 @@ const run = (globalThis.__maomao_run ??= {
   usual: undefined,
   /** Whether a loop had to be ended. */
   isEndless: false,
+  /** Whether something that a change left behind made a test fail here. */
+  isSpoilt: false,
   /** Called each time that a loop goes on. Nothing else can end one that waits for nothing. */
   go() {
     if (++this.rounds < this.next) return;
@@ -112,7 +117,7 @@ function turnOn(ids) {
 const isLate = () => run.isEndless;
 
 /** Where the processes that this worker starts note the places that they reach. */
-const apart = `${plan.log}-${process.pid}-${process.env.VITEST_WORKER_ID ?? 0}`;
+const apart = `${plan.log}-${worker}`;
 
 /** The places that they reached since the last call. */
 function reachedApart() {
@@ -217,43 +222,302 @@ function nameOf(test) {
   return names.join(" ");
 }
 
+/** Where the workers that share the tests of a file tell each other what they do, by files of a directory. */
+class Board {
+  known = new Map();
+
+  /** `own` is what all of its names start with. */
+  constructor(own) {
+    this.own = own;
+  }
+
+  has(name) {
+    return fs.existsSync(`${plan.claims}/${this.own}${name}`);
+  }
+
+  names() {
+    const at = this.own.lastIndexOf("/") + 1;
+    const [directory, start] = [this.own.slice(0, at), this.own.slice(at)];
+    const names = fs.readdirSync(`${plan.claims}/${directory}`).filter((name) => name.startsWith(start) && !name.includes("+"));
+    return new Set(names.map((name) => name.slice(start.length)));
+  }
+
+  /** Whether this worker is the first to take something. */
+  take(name) {
+    try {
+      fs.closeSync(fs.openSync(`${plan.claims}/${this.own}${name}`, "wx"));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Others find the value whole, or not at all. With `isFirst`, one that is there already stays. */
+  put(name, value = 0, { isFirst = false } = {}) {
+    const file = `${plan.claims}/${this.own}${name}`;
+    fs.writeFileSync(`${file}+${worker}`, JSON.stringify(value));
+    if (!isFirst) return fs.renameSync(`${file}+${worker}`, file);
+    try {
+      fs.linkSync(`${file}+${worker}`, file);
+    } catch {}
+    fs.rmSync(`${file}+${worker}`);
+  }
+
+  /** The value as it is now, or undefined. */
+  look(name) {
+    return this.has(name) ? JSON.parse(fs.readFileSync(`${plan.claims}/${this.own}${name}`, "utf8")) : undefined;
+  }
+
+  /** The same for one that stays as it is. */
+  get(name) {
+    const value = this.known.get(name) ?? this.look(name);
+    if (value !== undefined) this.known.set(name, value);
+    return value;
+  }
+}
+
 /** An error that nothing catches comes up only then. */
 const settled = () => new Promise((resolve) => setImmediate(resolve));
 
+/** How long a worker waits for others, and how often it looks at what they do, in milliseconds. */
+const IDLE = 30_000;
+const LOOK_AROUND = 20;
+/** How long what a worker takes at once for itself should last, in milliseconds. */
+const PORTION = 10;
+/** A worker helps another one with the same test when what is left takes so many times as long as the test. */
+const JOINING = 2;
+/** About how long it takes until a new worker can begin to load a file, in milliseconds. */
+const STARTING = 300;
+/** How many changes may leave something behind that a test fails for, until the test counts as one that passes
+ *  only once. */
+const SPOILT = 3;
+/** From when on many workers are to share the tests of a file that starts processes, in milliseconds: for one
+ *  test, and for all of them. */
+const WAITS = { test: 1000, file: 10_000 };
+/** For how many files at most. They load with each change for that. */
+const MOST_WAITING = 2;
+/** Where the workers of each test file tell each other what they do, by the project and the file, and how many
+ *  workers there are at most, if several may run the same one. */
+const sharing = fs.existsSync(`${plan.claims}/sharing`) ? JSON.parse(fs.readFileSync(`${plan.claims}/sharing`, "utf8")) : undefined;
+
+/** Whether one more file may be left to workers that share its tests. */
+function mayWait() {
+  const board = new Board("waits-");
+  return Array.from({ length: MOST_WAITING }, (_, at) => at).some((at) => board.take(at));
+}
+
+/** Which tests of a file some worker began with, and which of them are over, as they tell each other in a file. */
+class Progress {
+  begun = new Set();
+  over = new Set();
+  size = 0;
+
+  constructor(file) {
+    this.file = file;
+  }
+
+  /** Each line is an ID after what came of the test: "+" when a worker began with it, "-" when it is over, and "!"
+   *  when that worker had to stop. "*" alone is for all of them, as no worker is left. */
+  add(...lines) {
+    if (lines.length > 0) fs.appendFileSync(this.file, lines.map((line) => `${line}\n`).join(""));
+  }
+
+  read() {
+    if (!fs.existsSync(this.file)) return this;
+    const text = fs.statSync(this.file).size > this.size ? fs.readFileSync(this.file, "latin1") : "";
+    const added = text.slice(this.size, text.lastIndexOf("\n") + 1);
+    this.size += added.length;
+    for (const line of added.split("\n")) {
+      const [sign, id] = [line[0], line.slice(1)];
+      if (sign === "+") this.begun.add(id);
+      if (sign === "-") this.over.add(id);
+      if (sign === "!") this.begun.delete(id);
+      if (sign === "*") this.begun.clear();
+    }
+    return this;
+  }
+}
+
+/** Put the tests in an order that begins with the one that has this number, and with the first ones after the last. */
+function beginWith(files, numbers, first) {
+  const rank = (task) => (task.tasks ? Math.min(Infinity, ...task.tasks.map(rank)) : ((numbers.get(task) ?? 0) - first + numbers.size) % numbers.size);
+  const sort = ({ tasks }) => tasks?.sort((one, other) => rank(one) - rank(other)).forEach(sort);
+  files.forEach(sort);
+}
+
+/** Runs each test of a file without a change, and then with one after another that it reaches. Other workers can
+ *  join: each begins with tests that no other one began with, and then helps with those that have much left. */
 class SwitchingRunner extends Runner {
   file = "";
   /** What an error that no test caught says. */
   uncaught;
-  /** Set once a test failed without a change after it had passed. */
-  isSpoilt = false;
+  /** Set once nothing more is to run here, such as after a test failed without a change that had passed. */
+  isOver = false;
   /** Whether a process that a test started reached a place. */
   hasChildren = false;
+  /** The tests that are to run, with the number of each. */
+  numbers = new Map();
+  /** Where the workers that run the file tell each other what they do, if others may join, and how many were
+   *  there before this one. */
+  board;
+  progress;
+  before = 0;
+  /** Whether this one tells the others which tests it runs, and takes what it tries. */
+  isShared = false;
+  /** Whether no more workers are to join, as one failed beside the others, or without the tests before. */
+  isAlone = false;
+  /** Whether tests were left out here that come before others. */
+  hasSkipped = false;
+  /** What the first one tried before others joined, which are changes with the test that ran then. */
+  done;
+  finished = [];
+  /** The changes that were noticed here, with when that was. */
+  noticed = [];
+  /** How long the file took to load, how long tests ran since, and how much of the processor this process used
+   *  for that, in milliseconds. */
+  cost = 0;
+  spent = 0;
+  used = 0;
+  begun = 0;
+  /** When it last looked what others do, and told how much is left. */
+  looked = 0;
+  told = 0;
+
+  onBeforeCollect(paths) {
+    // Without isolation, one can have a file after another.
+    Object.assign(this, { isOver: false, numbers: new Map(), before: 0, isShared: false, isAlone: false, hasSkipped: false, done: undefined });
+    Object.assign(this, { finished: [], noticed: [], cost: -performance.now(), spent: 0, used: 0, begun: 0 });
+    this.file = paths[0];
+    const own = sharing?.boards[`${this.config.name ?? ""} ${this.file}`];
+    if (own !== undefined) {
+      this.board = new Board(`${own}/`);
+      this.progress = new Progress(`${plan.claims}/${own}/progress`);
+      while (!this.board.take(`session-${this.before}`)) this.before++;
+      this.isShared = this.before > 0;
+      this.isAlone = this.board.has("alone");
+      if (this.isShared) this.keepApart();
+      else new Board("pool-").take(process.env.VITEST_POOL_ID);
+    }
+    note("enters", this.file);
+    return super.onBeforeCollect?.(paths);
+  }
+
+  /** Have what tests name by their worker, and their temporary files, differ from those of the others. */
+  keepApart() {
+    const numbers = Array.from({ length: sharing.most }, (_, at) => String(sharing.most - at));
+    process.env.VITEST_POOL_ID = numbers.find((number) => new Board("pool-").take(number)) ?? process.env.VITEST_POOL_ID;
+    process.env.VITEST_WORKER_ID = `${process.env.VITEST_POOL_ID}0${this.before}`;
+    process.env.TMPDIR = fs.mkdtempSync(path.join(os.tmpdir(), "k"));
+    // It can be ended while it loads the file, once the others are done with it.
+    process.once("SIGTERM", () => {
+      if (hasChildren()) endLeftovers({ all: true });
+      process.exit(0);
+    });
+  }
+
+  /** It fails without a change. That is so always, or for what another worker does or an earlier file left, or for
+   *  want of the tests before. */
+  failBefore(test) {
+    this.isOver = true;
+    const isJoined = this.board?.has("joined");
+    if (!isJoined && !this.hasSkipped && !(this.board && run.isSpoilt)) {
+      note("failing", this.file);
+      this.board?.put("over");
+    } else if (this.before === 0 && isJoined) {
+      note("beside", this.file);
+      for (const name of ["alone", "over"]) this.board.put(name);
+    } else if (this.before > 0) {
+      if (test) this.progress.add(`!${test.id}`);
+      this.board.put(isJoined ? "alone" : "over");
+      this.doubt(0);
+    }
+  }
+
+  /** Have changes that were noticed since then be tried in another way, as that can have been for what other workers
+   *  did. */
+  doubt(since) {
+    for (const { id, at } of this.noticed) {
+      if (at < since) continue;
+      note("doubted", this.file, id);
+      fs.writeSync(noticed, Buffer.from([0]), 0, 1, id);
+    }
+  }
+
+  leave() {
+    note("leaves", this.file, [...run.outside]);
+    this.board?.put(`out-${this.before}`);
+    if (this.before > 0) fs.rmSync(`${plan.claims}/pool-${process.env.VITEST_POOL_ID}`, { force: true });
+  }
 
   onCollected(files) {
     const inOrder = (task) => {
       task.concurrent = false;
+      if (task.type === "test" && (task.mode === "run" || task.mode === "queued") && !plan.spare.includes(task.id)) this.numbers.set(task, this.numbers.size);
       task.tasks?.forEach(inOrder);
     };
     files.forEach(inOrder);
-    for (const { filepath, result } of files) note(result?.state === "fail" ? "failing" : "start", filepath, run.rounds);
+    this.cost += performance.now();
+    this.board?.put(`in-${this.before}`);
+    if (files.some(({ result }) => result?.state === "fail")) {
+      this.failBefore();
+      this.leave();
+    } else if (this.before === 0) {
+      note("start", this.file, run.rounds, this.config.name ?? "");
+    } else {
+      this.board.put("ready");
+      const first = this.choose();
+      this.hasSkipped = first > 0;
+      beginWith(files, this.numbers, first);
+    }
     const caught = (error) => void (this.uncaught ??= error ?? new Error("rejected"));
     process.on("unhandledRejection", caught).on("uncaughtException", caught);
     return super.onCollected?.(files);
   }
 
+  /** The number of the test to begin with, which is in the middle of the most that no worker began with. */
+  choose() {
+    const { begun, over } = this.progress.read();
+    const isOpen = [...this.numbers.keys()].map((test) => !begun.has(test.id) && !over.has(test.id));
+    // The first one may not have told yet, which runs them in order.
+    if (!this.done && !this.board.has("done")) isOpen.fill(false, 0, this.board.look("busy")?.begun ?? 0);
+    for (;;) {
+      const taken = new Set([...this.board.names()].filter((name) => name.startsWith("from-")).map((name) => Number(name.slice(5))));
+      let [most, size, from] = [0, 0, 0];
+      for (let at = 0; at <= isOpen.length; at++) {
+        if (isOpen[at] && !taken.has(at)) continue;
+        if (at - from > size) [most, size] = [from, at - from];
+        from = at + (isOpen[at] ? 0 : 1);
+      }
+      if (size < 2) return size === 1 ? most : 0;
+      const first = this.board.has("joined") ? most + Math.floor(size / 2) : most;
+      if (first === most || this.board.take(`from-${first}`)) return first;
+    }
+  }
+
   async onBeforeRunTask(test) {
     await super.onBeforeRunTask(test);
-    // A worker can have several files at once.
-    this.file = test.file.filepath;
     if (test.mode !== "run" && test.mode !== "queued") return;
-    if (this.isSpoilt || plan.spare.includes(test.id)) {
+    this.look();
+    if (this.isShared && this.board.has("over")) this.isOver = true;
+    if (this.isOver || !this.numbers.has(test) || (this.isShared && !this.isFor(test))) {
+      this.hasSkipped = true;
       test.mode = "skip";
       return;
     }
+    this.begun++;
+    if (this.isShared) this.progress.add(`+${test.id}`);
     // The test itself ends the loop.
     test.repeats = Number.MAX_SAFE_INTEGER;
     test.retry = 0;
-    this.test = { step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false };
+    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, tried: [], portions: new Map() };
+  }
+
+  /** Whether no other worker began with the test, or there is much left to help with. */
+  isFor(test) {
+    const { begun, over } = this.progress.read();
+    if (over.has(test.id) || !begun.has(test.id)) return !over.has(test.id);
+    const { left = 0, took = 0 } = this.board.look(`c/left-${test.id}`) ?? {};
+    return left > took * JOINING + PORTION;
   }
 
   onBeforeTryTask(test, options) {
@@ -271,6 +535,7 @@ class SwitchingRunner extends Runner {
     run.usual = { took: this.test.took, rounds: this.test.rounds, most: this.test.limit };
     turnOn(step === "change" ? [id] : []);
     this.test.isCut = false;
+    this.test.usage = process.cpuUsage();
     this.test.started = performance.now();
   }
 
@@ -330,26 +595,32 @@ class SwitchingRunner extends Runner {
     const { result } = test;
     if (result.pending || result.state === "skip") return;
     const isFailed = this.uncaught !== undefined || (result.state === "fail") !== Boolean(test.fails);
-    this.next(test, isFailed, { reached, seen, rounds });
+    await this.next(test, isFailed, { reached, seen, rounds });
     if (this.test.step === "over") result.pending = true;
   }
 
   /** Go on after a run of the test. */
-  next(test, isFailed, { reached, seen, rounds }) {
+  async next(test, isFailed, { reached, seen, rounds }) {
     const own = this.test;
+    const took = performance.now() - own.started;
+    const { user, system } = process.cpuUsage(own.usage);
+    this.spent += took;
+    this.used += (user + system) / 1000;
     if (own.step === "before") {
-      own.took = performance.now() - own.started;
+      own.took = took;
       own.rounds = rounds;
       own.limit = own.took * PATIENCE.times + PATIENCE.more;
       note("test", this.file, Math.round(own.took), [...reached], test.id, rounds);
       if (isFailed) {
-        note("failing", this.file);
+        this.failBefore(test);
         own.step = "over";
         return;
       }
+      if (plan.waits.includes(this.file) && (own.took > WAITS.test || this.spent > WAITS.file) && mayWait()) return this.leaveToOthers(own);
       const within = [...reached].filter((place) => !run.outside.has(place)).flatMap((place) => plan.changes[place] ?? []);
       // With one that gives the same values, the test would run as it just did.
       own.queue = within.filter((id) => seen.get(id) !== true);
+      if (this.isShared && own.queue.length > 0) await this.learnDone(test);
     } else if (own.step === "change") {
       if (isFailed) {
         own.failure = failureOf(test, this.uncaught ?? test.result.errors?.[0]);
@@ -357,31 +628,137 @@ class SwitchingRunner extends Runner {
         return;
       }
     } else if (isFailed) {
-      // What the change did is still there, or the test passes only once.
-      this.isSpoilt = true;
-      note("spoilt", this.file, own.id);
-      own.step = "over";
-      return;
+      return this.spoil(test, own);
     } else {
       note("noticed", this.file, own.id, own.failure);
       fs.writeSync(noticed, Buffer.from([1]), 0, 1, own.id);
+      this.noticed.push({ id: own.id, at: Date.now() });
     }
-    while (own.queue.length > 0) {
+    while (own.queue.length > 0 && !this.isOver) {
       own.id = own.queue.shift();
-      if (!isOpen(own.id)) continue;
+      if (!isOpen(own.id) || !this.takes(test, own)) continue;
       note("try", this.file, own.id);
       own.step = "change";
       return;
     }
     own.step = "over";
+    if (!this.isOver) this.finish(test);
+  }
+
+  /** Leave the file to workers that share its tests. */
+  leaveToOthers(own) {
+    note("waits", this.file);
+    this.board?.put("over");
+    own.step = "over";
+    this.isOver = true;
+  }
+
+  finish(test) {
+    this.finished.push(test.id);
+    if (this.isShared) this.progress.add(`-${test.id}`);
+  }
+
+  /** What the change did is still there, or the test passes only once. Another worker can go on. */
+  spoil(test, own) {
+    note("spoilt", this.file, own.id);
+    Object.assign(test.result, { state: "pass", errors: undefined });
+    own.step = "over";
+    this.isOver = run.isSpoilt = true;
+    if (!this.board) return;
+    this.board.put(`c/bad-${own.id}`);
+    if (!this.isShared) this.share(test, own);
+    else this.returnTaken(own);
+    let count = 1;
+    while (count < SPOILT && !this.board.take(`c/spoilt-${test.id}-${count}`)) count++;
+    if (count < SPOILT) return this.progress.add(`!${test.id}`);
+    note("untried", this.file, own.queue);
+    this.finish(test);
+  }
+
+  /** What this worker took and did not try is not tried with the test. */
+  returnTaken(own) {
+    note("untried", this.file, own.queue.filter((id) => own.portions.get(Math.floor(id / own.size))));
+  }
+
+  /** Tell the others what this one did by itself, and take what it tries from now on. */
+  share(test, own) {
+    this.isShared = true;
+    this.done = { test: test?.id, ids: own?.tried ?? [] };
+    this.progress.add(...this.finished.map((id) => `-${id}`), ...(test ? [`+${test.id}`] : []));
+    this.board.put("done", this.done);
+  }
+
+  /** Learn what the first worker tried by itself. It tells soon if it is at the same test. */
+  async learnDone(test) {
+    for (const since = performance.now(); !this.done && performance.now() - since < IDLE; await pause(LOOK_AROUND)) {
+      this.done = this.board.look("done");
+      if (this.board.look("busy")?.test !== test.id || this.board.has("over")) return;
+    }
+  }
+
+  /** See now and then what the others do, and tell them how much is left. */
+  look(test, own) {
+    const now = performance.now();
+    if (!this.board || this.isOver || now - this.looked < LOOK_AROUND) return;
+    this.looked = now;
+    if (!this.isShared && this.board.has("ready")) this.share(test, own);
+    if (!this.isAlone && this.board.has("alone")) {
+      this.isAlone = true;
+      // The first one goes on by itself. What it noticed beside the others can have been for what they did.
+      this.doubt(this.before === 0 ? fs.statSync(`${plan.claims}/${this.board.own}joined`).mtimeMs : 0);
+      if (this.before > 0) {
+        this.isOver = true;
+        if (own) this.returnTaken(own);
+        if (test) this.progress.add(`!${test.id}`);
+        return;
+      }
+    }
+    if (now - this.told < LOOK_AROUND * 5) return;
+    this.told = now;
+    const left = own ? own.queue.length * own.took : 0;
+    if (this.isShared && own) this.board.put(`c/left-${test.id}`, { left, took: own.took });
+    if (this.begun === 0) return;
+    // The tests that no worker began with are as long as those before.
+    const { begun, over } = this.progress.read();
+    const open = this.isShared ? [...this.numbers.keys()].filter(({ id }) => !begun.has(id) && !over.has(id)).length : this.numbers.size - this.begun;
+    const isApart = this.hasChildren || plan.waits.includes(this.file);
+    const share = Math.max(this.used / this.spent, isApart ? 1 : 0);
+    const about = { begun: this.before === 0 ? this.begun : 0, test: this.before === 0 ? test?.id : undefined };
+    this.board.put("busy", { ...about, spent: this.spent, cost: this.cost + STARTING, left: left + (this.spent * open) / this.begun, share, fits: roomForMore() });
+  }
+
+  /** Whether it is for this worker to try the change with the test. */
+  takes(test, own) {
+    if (!this.board) return true;
+    this.look(test, own);
+    if (this.isOver) return false;
+    const { id } = own;
+    if (!this.isShared) {
+      own.tried.push(id);
+      return true;
+    }
+    if ((this.done?.test === test.id && this.done.ids.includes(id)) || this.board.has(`c/bad-${id}`)) return false;
+    if (own.size === undefined) {
+      this.board.put(`c/size-${test.id}`, Math.ceil(Math.min(PORTION / own.took, 64)), { isFirst: true });
+      own.size = this.board.get(`c/size-${test.id}`);
+    }
+    const portion = Math.floor(id / own.size);
+    if (!own.portions.has(portion)) own.portions.set(portion, this.board.take(`c/${test.id}-${portion}`));
+    return own.portions.get(portion);
   }
 
   async onAfterRunSuite(suite) {
     if ("filepath" in suite) {
-      if (suite.result?.state === "fail") note("failing", suite.filepath);
+      if (suite.result?.state === "fail") this.failBefore();
       for (const place of reachedApart()) run.outside.add(place);
       if (this.hasChildren) endLeftovers({ all: false });
-      note("end", suite.filepath, [...run.outside]);
+      // One that had to stop can have been the last one with something to do.
+      const isDone = this.isShared ? [...this.numbers.keys()].every(({ id }) => this.progress.read().over.has(id)) : !this.isOver;
+      if (isDone && !this.board?.has("over")) {
+        note("end", this.file, [...run.outside], this.config.name ?? "");
+        this.board?.put("over");
+      }
+      this.leave();
     }
     return super.onAfterRunSuite(suite);
   }
@@ -666,7 +1043,7 @@ class ReloadingRunner extends Runner {
 
   async try({ id, file, spare: notReaching, usual }) {
     this.waitedSince = undefined;
-    const label = id === undefined ? `-${process.pid}-${process.env.VITEST_WORKER_ID}` : String(id);
+    const label = id === undefined ? `-${worker}` : String(id);
     note("try", file, label);
     const started = performance.now();
     const spare = [...notReaching, ...(usual?.slow ?? [])];
@@ -693,8 +1070,8 @@ class ReloadingRunner extends Runner {
   /** Tell the others how the file does as it is. */
   learn(file, failure, usual) {
     const name = this.nameOf(failure ? "fails" : "usual", file);
-    fs.writeFileSync(`${name}+${process.pid}-${process.env.VITEST_WORKER_ID}`, JSON.stringify({ ...usual, reached: [...usual.reached] }));
-    fs.renameSync(`${name}+${process.pid}-${process.env.VITEST_WORKER_ID}`, name);
+    fs.writeFileSync(`${name}+${worker}`, JSON.stringify({ ...usual, reached: [...usual.reached] }));
+    fs.renameSync(`${name}+${worker}`, name);
     fs.appendFileSync(this.nameOf("done", file), ".");
     if (!failure) note("unchanged", file, usual.whole.took, usual.whole.rounds, usual.fits);
   }
@@ -706,7 +1083,7 @@ class ReloadingRunner extends Runner {
     if (found.length === 0) return;
     const most = Math.max(...found.map(({ ran }) => ran));
     const spare = found[0].spare.filter((id) => found.every((one) => one.spare.includes(id)));
-    const label = `-${process.pid}-${process.env.VITEST_WORKER_ID}`;
+    const label = `-${worker}`;
     note("try", file, label);
     const { failure } = await this.load(file, { ids: [], spare, most, patience: 60_000 });
     note("loaded", file, label);
@@ -761,56 +1138,6 @@ class ReloadingRunner extends Runner {
   }
 }
 
-/** Where the workers that share the tests of a file tell each other what they do, by files of a directory. */
-class Board {
-  known = new Map();
-
-  /** `own` is what all of its names start with. */
-  constructor(own) {
-    this.own = own;
-  }
-
-  has(name) {
-    return fs.existsSync(`${plan.claims}/${this.own}${name}`);
-  }
-
-  names() {
-    const names = fs.readdirSync(plan.claims).filter((name) => name.startsWith(this.own) && !name.includes("+"));
-    return new Set(names.map((name) => name.slice(this.own.length)));
-  }
-
-  /** Whether this worker is the first to take something. */
-  take(name) {
-    try {
-      fs.closeSync(fs.openSync(`${plan.claims}/${this.own}${name}`, "wx"));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Others find the value whole, or not at all. */
-  put(name, value = 0) {
-    const file = `${plan.claims}/${this.own}${name}`;
-    fs.writeFileSync(`${file}+${process.pid}`, JSON.stringify(value));
-    fs.renameSync(`${file}+${process.pid}`, file);
-  }
-
-  /** The value as it is now, or undefined. */
-  look(name) {
-    return this.has(name) ? JSON.parse(fs.readFileSync(`${plan.claims}/${this.own}${name}`, "utf8")) : undefined;
-  }
-
-  /** The same for one that stays as it is. */
-  get(name) {
-    const value = this.known.get(name) ?? this.look(name);
-    if (value !== undefined) this.known.set(name, value);
-    return value;
-  }
-}
-
-/** How long a worker waits for others, in milliseconds. */
-const IDLE = 30_000;
 /** A test that takes less than this shares its worker with others. */
 const QUICK = 500;
 /** Running a test that takes less than this once more costs less than waiting for another worker to. */
@@ -853,11 +1180,13 @@ class SpreadRunner extends Runner {
   loaded = new Set();
 
   async onBeforeCollect(paths) {
-    this.file = paths[0];
-    this.board = new Board(`${plan.spread.files.indexOf(this.file)}-`);
-    if (!(await this.choose())) {
-      note("over", this.file);
-      throw new Error("maomao: nothing to try");
+    if (!this.role) {
+      const found = await this.choose(paths[0]);
+      if (found?.file !== paths[0]) {
+        if (found) await this.runOther(found);
+        throw new Error("maomao: nothing to try");
+      }
+      Object.assign(this, found);
     }
     // Tests that name their temporary files themselves do not meet there.
     process.env.TMPDIR = fs.mkdtempSync(path.join(os.tmpdir(), "k"));
@@ -871,23 +1200,39 @@ class SpreadRunner extends Runner {
     return super.onBeforeCollect?.(paths);
   }
 
-  /** Take what is needed most, and wait while others can still leave something. */
-  async choose() {
+  /** Take what is needed most, for the file of this worker if there is something, and wait while others can
+   *  still leave something. */
+  async choose(own) {
+    const files = [own, ...plan.spread.files.filter((file) => file !== own)];
+    const boards = files.map((file) => new Board(`${plan.spread.files.indexOf(file)}-`));
+    const over = new Set();
     for (let [since, count] = [performance.now(), 0]; performance.now() - since < IDLE; await pause(50)) {
-      const names = this.board.names();
-      if (names.has("failing")) return false;
-      this.isLate = false;
-      const found = this.nextRole(names);
-      if (found) {
-        Object.assign(this, found);
-        return true;
+      const all = boards.map((board) => board.names());
+      for (const [at, names] of all.entries()) {
+        if (over.has(at)) continue;
+        [this.board, this.isLate] = [boards[at], false];
+        const found = names.has("failing") ? undefined : this.nextRole(names);
+        if (found) return { ...found, file: files[at], board: boards[at] };
+        // What a worker took is what it does until it says that it ended.
+        const isGoingOn = (name) => /^(before|run|redo|again|lead)-/.test(name) && !names.has(`ended-${name}`);
+        if (!names.has("failing") && (this.isLate || [...names].some(isGoingOn))) continue;
+        over.add(at);
+        note("over", files[at]);
       }
-      // What a worker took is what it does until it says that it ended.
-      const isGoingOn = (name) => /^(before|run|redo|again|lead)-/.test(name) && !names.has(`ended-${name}`);
-      if (!this.isLate && ![...names].some(isGoingOn)) return false;
-      if (names.size !== count) [since, count] = [performance.now(), names.size];
+      if (over.size === files.length) return undefined;
+      const now = all.reduce((sum, names) => sum + names.size, 0);
+      if (now !== count) [since, count] = [performance.now(), now];
     }
-    return false;
+    return undefined;
+  }
+
+  /** Each worker can run any of the files. */
+  async runOther(found) {
+    const { startTests } = await import("BROWSER");
+    const runner = Object.assign(new SpreadRunner(this.config), found, { _otel: this._otel });
+    Object.defineProperty(runner, "moduleRunner", { value: this.moduleRunner });
+    runner.onTestAnnotate ??= (_, annotation) => annotation;
+    await startTests([found.file], runner);
   }
 
   nextRole(names) {
@@ -1021,9 +1366,7 @@ class SpreadRunner extends Runner {
       this.board.put("tests", count);
       note("tests", this.file, 0, count);
       // Each worker begins with others.
-      const rank = (task) => (task.tasks ? Math.min(Infinity, ...task.tasks.map(rank)) : ((this.numbers.get(task) ?? 0) - Math.floor(this.from * count) + count) % count);
-      const sort = ({ tasks }) => tasks?.sort((one, other) => rank(one) - rank(other)).forEach(sort);
-      files.forEach(sort);
+      beginWith(files, this.numbers, Math.floor(this.from * count));
     }
     return super.onCollected?.(files);
   }

@@ -42,6 +42,17 @@ struct RelatedRequest {
     part: (usize, usize),
 }
 
+/// How the workers go about a run with one change after another.
+#[derive(Clone, Copy, Debug)]
+pub struct Pace {
+    /// How many test files to run at the same time at most.
+    pub workers: usize,
+    /// How long a test file may take with a change on, in milliseconds, or 0 to go by what it took.
+    pub patience: usize,
+    /// Whether those that have nothing left to do may join others on their test files.
+    pub helps: bool,
+}
+
 /// Asks to run the tests with one change after another turned on, by a runner of its own.
 #[derive(Serialize)]
 struct SweepRequest {
@@ -61,6 +72,8 @@ struct SweepRequest {
     waits: bool,
     /// Whether each worker loads the test files again and again.
     reloads: bool,
+    /// Whether workers that have nothing left to do may join others on their test files.
+    helps: bool,
     /// Where the workers note what they take.
     claims: PathBuf,
 }
@@ -239,7 +252,7 @@ impl KeptVitest {
         changed: &[String],
         tests: Option<&[String]>,
         plan: &Plan,
-        (workers, patience): (usize, usize),
+        pace: &Pace,
         spread: Option<&Spread>,
         limits: Limits,
     ) -> Result<Answer<Option<Sweep>>> {
@@ -248,8 +261,9 @@ impl KeptVitest {
             tests: tests.map(|tests| self.absolute(tests)),
             sweep: plan.runner.clone(),
             log: plan.log().to_owned(),
-            workers,
-            patience,
+            workers: pace.workers,
+            patience: pace.patience,
+            helps: pace.helps,
             spread: spread.map_or_else(Vec::new, |spread| self.absolute(&spread.names)),
             copies: spread.map_or(0, Spread::most),
             waits: spread.is_some() || plan.is_shared,

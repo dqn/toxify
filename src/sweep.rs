@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use serde::Serialize;
 
 use crate::errors::Result;
@@ -153,6 +154,22 @@ pub struct Load {
 /// loops go on.
 type PlannedLoad<'a> = (&'a [usize], PathBuf, &'a HashSet<String>, f64, Option<u64>);
 
+/// What a run is for.
+#[derive(Default)]
+pub struct Task<'a> {
+    /// Whether to go on with a change that a test noticed.
+    pub every: bool,
+    /// With any, each run of a test file has the changes on from the start.
+    pub loads: &'a [Load],
+    pub spread: Option<&'a Spread>,
+    /// The tests to leave out when each test tries one change after another.
+    pub spare: HashSet<&'a String>,
+    /// The test files to leave to workers that share their tests, as soon as those take long.
+    pub waits: &'a [String],
+    /// Set to go on with what the run before noticed, apart from these changes, which are counted from 1.
+    pub doubted: Option<Vec<usize>>,
+}
+
 /// What the runner reads.
 #[derive(Serialize)]
 struct Contents<'a> {
@@ -170,8 +187,8 @@ struct Contents<'a> {
     reloads: bool,
     claims: &'a Path,
     spread: Option<&'a Spread>,
-    /// The tests to leave out when each test tries one change after another.
     spare: HashSet<&'a String>,
+    waits: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -196,31 +213,25 @@ impl Plan {
         &self.log
     }
 
-    /// Get ready for a run. `places` has the place of each change. With `loads`, each run of a test file
-    /// has the change on from the start. `spare` are tests to leave out otherwise.
-    pub fn write<'a>(
-        &self,
-        root: &Path,
-        places: &[Option<usize>],
-        every: bool,
-        loads: &'a [Load],
-        spread: Option<&Spread>,
-        spare: impl IntoIterator<Item = &'a String>,
-    ) -> Result<()> {
+    /// Get ready for a run. `places` has the place of each change.
+    pub fn write<'a>(&self, root: &Path, places: &[Option<usize>], task: Task<'a>) -> Result<()> {
+        let Task { every, loads, spread, spare, waits, doubted } = task;
         let most = places.iter().flatten().max().copied().unwrap_or(0);
         let mut changes = vec![Vec::new(); most + 1];
         for (index, place) in places.iter().enumerate() {
             place.iter().for_each(|place| changes[*place].push(index + 1));
         }
         let places = [None].into_iter().chain(places.iter().copied()).collect::<Vec<_>>();
-        if !(self.is_shared && self.noticed.exists()) {
+        if let Some(doubted) = doubted {
+            let noticed = OpenOptions::new().write(true).open(&self.noticed)?;
+            doubted.iter().try_for_each(|id| noticed.write_all_at(&[0], *id as u64))?;
+        } else if !(self.is_shared && self.noticed.exists()) {
             fs::write(&self.noticed, vec![0; places.len()])?;
         }
         fs::write(&self.log, "")?;
         let _ = fs::remove_dir_all(&self.claims);
         fs::create_dir(&self.claims)?;
-        let spare = spare.into_iter().collect();
-        let pair = |Load { pair: (ids, name), spare, took, rounds }: &'a Load| (ids.as_slice(), root.join(name), spare, *took, *rounds);
+        let pair = |load: &'a Load| (load.pair.0.as_slice(), root.join(&load.pair.1), &load.spare, load.took, load.rounds);
         let pairs = loads.iter().map(pair).collect();
         let contents = Contents {
             log: &self.log,
@@ -233,6 +244,7 @@ impl Plan {
             claims: &self.claims,
             spread,
             spare,
+            waits: waits.iter().map(|name| root.join(name)).collect(),
         };
         fs::write(&self.plan, serde_json::to_vec(&contents).expect("the plan is JSON"))?;
         Ok(())
@@ -246,6 +258,8 @@ impl Plan {
 /// What the notes of the workers say, where `places` has the place of each change.
 #[derive(Default)]
 pub struct Notes {
+    /// The test files that were to run, unless they run in several projects.
+    pub all: Option<Vec<String>>,
     files: HashMap<String, FileNotes>,
     /// The places that something other than a test reached, apart from the loading of test files.
     apart: HashSet<usize>,
@@ -303,40 +317,59 @@ impl SpreadNotes {
 
 /// A test that ran without a change.
 struct TestNotes {
-    id: String,
     took: f64,
     reached: HashSet<usize>,
 }
 
+/// What the workers say that ran a test file, each of which runs every test of it until it has to stop.
 #[derive(Default)]
 struct FileNotes {
-    tests: Vec<TestNotes>,
+    /// By the ID of each.
+    tests: IndexMap<String, TestNotes>,
     took: f64,
     rounds: u64,
-    ran: usize,
-    has_ended: bool,
+    /// The projects that it began in, and those in which a worker got to its end.
+    started: HashSet<String>,
+    ended: HashSet<String>,
     is_failing: bool,
+    /// Whether it is to run once more, by one worker: it fails beside itself.
+    is_beside: bool,
+    /// Whether it is left to workers that share its tests.
+    waits: bool,
     reached: HashSet<usize>,
     outside: HashSet<usize>,
     noticed: HashMap<usize, Vec<Failure>>,
-    /// Whether a test failed without a change after it had passed.
-    spoilt: bool,
+    /// The changes that not every test that reaches them was tried with.
+    untried: HashSet<usize>,
 }
 
 impl FileNotes {
-    fn add(&mut self, id: &str, took: f64, reached: Vec<usize>) {
-        self.took += took;
-        self.ran += 1;
+    fn add(&mut self, id: &str, took: f64, rounds: u64, reached: Vec<usize>) {
         self.reached.extend(&reached);
-        self.tests.push(TestNotes { id: id.to_owned(), took, reached: reached.into_iter().collect() });
+        if let Some(test) = self.tests.get_mut(id) {
+            test.reached.extend(reached);
+            return;
+        }
+        self.took += took;
+        self.rounds += rounds;
+        self.tests.insert(id.to_owned(), TestNotes { took, reached: reached.into_iter().collect() });
+    }
+
+    fn has_ended(&self) -> bool {
+        !self.ended.is_empty() && self.started.is_subset(&self.ended) && !self.is_beside && !self.waits
+    }
+
+    /// Whether each test that reaches the change, which is at the place, was tried with it.
+    fn has_tried(&self, id: usize, place: usize) -> bool {
+        self.has_ended() && !self.untried.contains(&id) && !self.outside.contains(&place)
     }
 
     /// The tests to leave out when the file loads again with a change at the place.
     fn spare(&self, place: usize) -> HashSet<String> {
-        if !self.has_ended || self.spoilt || self.is_failing || self.outside.contains(&place) || !self.reached.contains(&place) {
+        if !self.has_ended() || self.is_failing || self.outside.contains(&place) || !self.reached.contains(&place) {
             return HashSet::new();
         }
-        spare(self.tests.iter().filter(|test| !test.reached.contains(&place)).map(|test| (test.id.as_str(), test.took)).collect())
+        spare(self.tests.iter().filter(|(_, test)| !test.reached.contains(&place)).map(|(id, test)| (id.as_str(), test.took)).collect())
     }
 }
 
@@ -391,20 +424,32 @@ impl Notes {
             let number = |at: usize| entry[at].as_u64().map(|number| number as usize);
             let numbers =
                 |at: usize| entry[at].as_array().into_iter().flatten().filter_map(|one| Some(one.as_u64()? as usize)).collect::<Vec<_>>();
+            let project = |at: usize| entry[at].as_str().unwrap_or_default().to_owned();
             let kind = entry[0].as_str().unwrap_or_default();
             if kind == "outside" {
                 own.apart.extend(number(1));
+                continue;
+            }
+            if kind == "all" {
+                let names = entry[1].as_array().into_iter().flatten().filter_map(|name| Some(name_in(root, name.as_str()?)));
+                own.all = Some(names.collect());
                 continue;
             }
             let name = name_in(root, entry[1].as_str().unwrap_or_default());
             let spread = own.spread.entry(name.clone()).or_default();
             let notes = own.files.entry(name.clone()).or_default();
             match kind {
-                "start" => notes.rounds += entry[2].as_u64().unwrap_or(0),
-                "test" => {
-                    notes.add(entry[4].as_str().unwrap_or_default(), entry[2].as_f64().unwrap_or(0.0), numbers(3));
-                    notes.rounds += entry[5].as_u64().unwrap_or(0);
+                "start" => {
+                    notes.rounds += entry[2].as_u64().unwrap_or(0);
+                    notes.started.insert(project(3));
                 }
+                "test" => {
+                    let rounds = entry[5].as_u64().unwrap_or(0);
+                    notes.add(entry[4].as_str().unwrap_or_default(), entry[2].as_f64().unwrap_or(0.0), rounds, numbers(3));
+                }
+                "beside" => notes.is_beside = true,
+                "waits" => notes.waits = true,
+                "untried" => notes.untried.extend(numbers(2)),
                 "failing" => notes.is_failing = true,
                 "late" => own.late.extend(number(2)),
                 // One that the file does not reach then says nothing.
@@ -415,10 +460,14 @@ impl Notes {
                     let usual = entry[2].as_f64().zip(entry[3].as_u64()).zip(number(4));
                     own.usual.extend(usual.map(|((took, rounds), fits)| (name, Usual { took, rounds, fits })));
                 }
-                "spoilt" => notes.spoilt = true,
+                "spoilt" => notes.untried.extend(number(2)),
+                "doubted" => {
+                    notes.untried.extend(number(2));
+                    number(2).iter().for_each(|id| drop(notes.noticed.remove(id)));
+                }
                 "tests" => spread.tests = number(3),
                 "before" => {
-                    notes.add(entry[6].as_str().unwrap_or_default(), entry[4].as_f64().unwrap_or(0.0), numbers(5));
+                    notes.add(entry[6].as_str().unwrap_or_default(), entry[4].as_f64().unwrap_or(0.0), 0, numbers(5));
                     spread.before.extend(number(3).map(|test| (test, numbers(5).into_iter().collect())));
                 }
                 "again" => spread.again.extend([entry[3].to_string()]),
@@ -443,8 +492,9 @@ impl Notes {
                         notes.noticed.entry(id).or_default().push(failure);
                     }
                 }
+                "leaves" => notes.outside.extend(numbers(2)),
                 "end" => {
-                    notes.has_ended = true;
+                    notes.ended.insert(project(3));
                     notes.outside.extend(numbers(2));
                 }
                 _ => {}
@@ -511,9 +561,51 @@ impl Notes {
         }
     }
 
-    /// Whether all tests of the file passed without a change, also after they had run with one.
+    /// Whether all tests of the file passed without a change.
     pub fn is_sure(&self, name: &str) -> bool {
-        self.files.get(name).is_some_and(|notes| notes.has_ended && !notes.spoilt && !notes.is_failing)
+        self.files.get(name).is_some_and(|notes| notes.has_ended() && !notes.is_failing)
+    }
+
+    /// The test files that any worker said something of.
+    pub fn names(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+
+    /// The test files that fail beside themselves, which one worker is to run again.
+    pub fn beside(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.files.iter().filter(|(_, notes)| notes.is_beside).map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// The changes, counted from 1, that none but these files noticed.
+    pub fn noticed_by(&self, tests: &[String]) -> Vec<usize> {
+        let spread = self.spread.iter().flat_map(|(name, notes)| notes.noticed.keys().map(move |id| (name, *id)));
+        let all = self.files.iter().flat_map(|(name, notes)| notes.noticed.keys().map(move |id| (name, *id))).chain(spread);
+        let (own, others): (Vec<_>, Vec<_>) = all.partition(|(name, _)| tests.contains(name));
+        let others: HashSet<usize> = others.into_iter().map(|(_, id)| id).collect();
+        own.into_iter().map(|(_, id)| id).filter(|id| !others.contains(id)).collect::<HashSet<_>>().into_iter().collect()
+    }
+
+    /// What is left to run when this run was ended before all was done, with what the workers noted of the other
+    /// files. None when that cannot be told.
+    pub fn left(&self, root: &Path, log: &str) -> Option<(Vec<String>, String)> {
+        let has_ended = |name: &String| self.files.get(name).is_some_and(FileNotes::has_ended);
+        let (ended, left): (Vec<_>, Vec<_>) = self.all.clone()?.into_iter().partition(has_ended);
+        let is_kept = |line: &&str| {
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+            let is_over = |name: &str| !left.contains(&name_in(root, name));
+            entry[0] == "outside" || (entry[0] != "late" && entry[1].as_str().is_some_and(is_over))
+        };
+        let kept = log.lines().filter(is_kept).map(|line| format!("{line}\n")).collect();
+        (!ended.is_empty() && !left.is_empty()).then_some((left, kept))
+    }
+
+    /// The test files that are left to workers that share their tests.
+    pub fn waiting(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.files.iter().filter(|(_, notes)| notes.waits && !notes.is_beside).map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names
     }
 
     /// What the tests of these files reach, for later runs. `changes` has the name of each change, and where
@@ -528,7 +620,7 @@ impl Notes {
             let shared = self.spread.get(name).filter(|shared| shared.is_complete() && !notes.is_failing);
             let outside = shared.and_then(|shared| shared.whole.get(&0)).or_else(|| self.is_sure(name).then_some(&notes.outside))?;
             let known = changes.iter().map(|(name, _)| name.clone()).collect();
-            let test = |test: &TestNotes| KnownTest { id: test.id.clone(), took: test.took, reached: at(&test.reached) };
+            let test = |(id, test): (&String, &TestNotes)| KnownTest { id: id.clone(), took: test.took, reached: at(&test.reached) };
             let own = KnownFile { known, outside: at(outside), tests: notes.tests.iter().map(test).collect(), ..KnownFile::default() };
             Some((name.clone(), own))
         };
@@ -562,14 +654,14 @@ impl Notes {
         Some(places.iter().enumerate().map(of).collect())
     }
 
-    /// What it all says of the changes. `tests` are the files that were to run, and `repeats` tells
-    /// whether nothing else loads the changed files.
+    /// What it all says of the changes. `tests` are the files that were to run, apart from those that another
+    /// run goes on with, and `repeats` tells whether nothing else loads the changed files.
     pub fn sum_up(&self, places: &[Option<usize>], tests: &[String], repeats: bool) -> Swept {
         let failing = |name: &String| self.files.get(name).is_some_and(|notes| notes.is_failing);
         let used: Vec<&String> = tests.iter().filter(|name| !failing(name)).collect();
         let of = |(index, place): (usize, &Option<usize>)| {
             let id = index + 1;
-            let noticed = used.iter().filter_map(|name| self.files.get(*name)?.noticed.get(&id));
+            let noticed = self.files.values().filter(|notes| !notes.is_failing && !notes.is_beside).filter_map(|notes| notes.noticed.get(&id));
             let failures: Vec<Failure> = noticed.flatten().cloned().collect();
             if self.late.contains(&id) {
                 return Noticed::Late;
@@ -579,7 +671,7 @@ impl Notes {
             let Some(place) = place.filter(|place| repeats && !self.apart.contains(place)) else {
                 return Noticed::Alone(used.iter().map(|name| (*name).clone()).collect());
             };
-            let has_tried = |notes: &FileNotes| notes.has_ended && !notes.spoilt && !notes.outside.contains(&place);
+            let has_tried = |notes: &FileNotes| notes.has_tried(id, place);
             let reaches = |name: &&String| self.files.get(*name).is_none_or(|notes| !has_tried(notes) || notes.reached.contains(&place));
             let reaching: Vec<&String> = used.iter().copied().filter(reaches).collect();
             if reaching.is_empty() {
@@ -593,9 +685,9 @@ impl Notes {
             Noticed::Unsure(reaching.into_iter().filter(is_wanted).cloned().collect())
         };
         let mut passed = HashSet::new();
-        for (name, notes) in self.files.iter().filter(|(_, notes)| notes.has_ended && !notes.spoilt) {
-            let is_tried = |place: &usize| notes.reached.contains(place) && !notes.outside.contains(place);
-            let tried = places.iter().enumerate().filter(|(_, place)| place.as_ref().is_some_and(is_tried));
+        for (name, notes) in self.files.iter().filter(|(_, notes)| notes.has_ended()) {
+            let is_tried = |id: usize, place: usize| notes.reached.contains(&place) && notes.has_tried(id, place);
+            let tried = places.iter().enumerate().filter(|(index, place)| place.is_some_and(|place| is_tried(index + 1, place)));
             passed.extend(tried.filter(|(index, _)| !notes.noticed.contains_key(&(index + 1))).map(|(index, _)| (index, name.clone())));
         }
         let mut spare = HashMap::new();
@@ -611,7 +703,7 @@ impl Notes {
             rounds: self.files.iter().filter(|(name, _)| self.is_sure(name)).map(|(name, notes)| (name.clone(), notes.rounds)).collect(),
             failing: tests.iter().filter(|name| failing(name)).cloned().collect(),
             reached: self.files.iter().map(|(name, notes)| (name.clone(), notes.reached.len())).collect(),
-            ran: self.files.values().map(|notes| notes.ran).sum(),
+            ran: self.files.values().map(|notes| notes.tests.len()).sum(),
         }
     }
 }
@@ -693,7 +785,7 @@ mod tests {
 ["test","/copy/one.test.ts",1500,[2]]
 ["end","/copy/one.test.ts",[1]]
 ["test","/copy/quick.test.ts",1500,[2]]
-["spoilt","/copy/quick.test.ts",9]
+["spoilt","/copy/quick.test.ts",1]
 ["end","/copy/quick.test.ts",[]]
 "#;
         let found = swept(log, &[Some(1)]);

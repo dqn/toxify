@@ -343,12 +343,10 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     repo.commit(waiting("", noted));
     const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD", "--exclude", "src/main.ts"]);
     expect(linesOf(stdout)).toMatchObject(said);
-    expect(stderr).toContain("over many workers");
     const waits = fs.readFileSync(noted, "utf8").trim().split("\n").map((line) => line.split(" ").map(Number) as [number, number]);
-    // Spread, some tests wait at the same moment. With one worker the program says that it spreads them too, and
-    // runs them one after another.
+    // Spread, some tests wait at the same moment. One worker runs them one after another.
     const atOnce = Math.max(...waits.map(([from]) => waits.filter(([other, until]) => other <= from && from < until).length));
-    expect(atOnce > 1).toBe(WORKERS > 1);
+    expect([atOnce > 1, stderr.includes("over many workers")]).toEqual([WORKERS > 1, WORKERS > 1]);
   });
 
   // Its tests wait for more than 30 seconds one after another, which leaves little of the usual time while other tests run.

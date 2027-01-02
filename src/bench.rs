@@ -16,11 +16,11 @@ use crate::copy::Copy;
 use crate::describe::{short, summary};
 use crate::directories::temporary_in;
 use crate::errors::{Result, log};
-use crate::kept_vitest::{KeptVitest, Reply, RunRequest, Start, Sweep, vitest_arguments};
+use crate::kept_vitest::{KeptVitest, Pace, Reply, RunRequest, Start, Sweep, vitest_arguments};
 use crate::memory::{Memory, Recalled};
 use crate::paths::{directory_in, find_up, name_in, text};
 use crate::probe::{Probe, probed};
-use crate::sweep::{self, Load, Notes, Pair, Plan, Spread, Swept, Usual};
+use crate::sweep::{self, Load, Notes, Pair, Plan, Spread, Swept, Task, Usual, together};
 use crate::switched::switched;
 use crate::syntax::is_parsed;
 use crate::text::{distinct, group_by};
@@ -209,9 +209,6 @@ pub fn noticed_by(trial: &Trial) -> BTreeSet<String> {
 /// in a new one. That saves about half a second a run.
 const WORTH_KEEPING: f64 = 3000.0;
 
-/// The tests of how many files many workers share at most.
-const MOST_SPREAD: usize = 2;
-
 /// How many times to start over without the changes with which a test does not end.
 const MOST_LATE: usize = 5;
 
@@ -298,6 +295,17 @@ struct SwitchedFile {
 fn placed(trials: &[Arc<Trial>], places: &[Option<usize>]) -> Vec<(String, usize)> {
     let of = |(trial, place): (&Arc<Trial>, &Option<usize>)| Some((format!("{}:{}", trial.line.file, trial.line.id), (*place)?));
     trials.iter().zip(places).filter_map(of).collect()
+}
+
+/// How the workers of a run go about its test files.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// Those that have nothing left to do join others.
+    Together,
+    /// One runs each.
+    Apart,
+    /// Many share the tests of each, where each of them loads the file with a change on from the start.
+    Spread,
 }
 
 /// The changes to try one after another, and what need not run for that.
@@ -620,13 +628,7 @@ impl Bench {
         for recalled in [&recalled, &Recalled::default()] {
             let without = command.without(&recalled.idle);
             let sweeping = Sweeping { plan: &plan, switching: &switching, trials, recalled };
-            let spread = self.spread(&without, trials, &switching.places).filter(|_| !options.every_failure);
-            if let Some(spread) = &spread {
-                swept = self.sweep_switched(&mut state, &sweeping, Some(spread), &without, options)?;
-            }
-            if matches!(swept, Ran::Impossible) {
-                swept = self.sweep_switched(&mut state, &sweeping, None, &without, options)?;
-            }
+            swept = self.sweep_switched(&mut state, &sweeping, &without, options)?;
             if !matches!(swept, Ran::Impossible) || (recalled.idle.is_empty() && recalled.spare.is_empty()) {
                 break;
             }
@@ -681,21 +683,19 @@ impl Bench {
         recalled
     }
 
-    /// The test files whose tests mostly wait for other processes, which many workers can share. For that
-    /// they load the files with each trial, so only a few are.
+    /// The test files whose tests mostly wait for other processes, which many workers can share.
     pub fn waiting(&self, tests: &[String]) -> Vec<String> {
         let modules = self.modules.lock().unwrap();
         let Some(Modules { uses, .. }) = &*modules else { return Vec::new() };
-        tests.iter().filter(|name| uses.starts_processes(name)).take(MOST_SPREAD).cloned().collect()
+        tests.iter().filter(|name| uses.starts_processes(name)).cloned().collect()
     }
 
-    /// How many workers share the tests of those files.
-    fn spread(&self, command: &Command, trials: &[Arc<Trial>], places: &[Option<usize>]) -> Option<Spread> {
-        let names = self.waiting(command.tests.as_deref()?);
+    /// How many workers share the tests of these files.
+    fn spread(&self, names: Vec<String>, trials: &[Arc<Trial>], places: &[Option<usize>]) -> Spread {
         let parts = trials.iter().enumerate().flat_map(|(index, trial)| trial.variants.iter().map(move |part| (address(part), index)));
         let line_of: HashMap<usize, usize> = parts.collect();
         let lines: Vec<_> = trials.iter().map(|trial| line_of.get(&address(trial)).copied()).collect();
-        (!names.is_empty() && places.iter().any(Option::is_some)).then(|| Spread::new(&self.copy.dir, names, places, &lines))
+        Spread::new(&self.copy.dir, names, places, &lines)
     }
 
     /// Put the code of each trial beside that of its file.
@@ -722,54 +722,126 @@ impl Bench {
         switching.files.iter().try_for_each(|SwitchedFile { file, text, .. }| self.write(state, file, text))
     }
 
-    fn sweep_switched(
-        &self,
-        state: &mut State,
-        Sweeping { plan, switching: Switching { places, files }, trials, recalled }: &Sweeping,
-        spread: Option<&Spread>,
-        command: &Command,
-        options: &RunOptions,
-    ) -> Result<Ran<Swept>> {
+    /// Have each test try the changes that it reaches one after another. What that does not do for some of the
+    /// files is left to further runs with only those.
+    fn sweep_switched(&self, state: &mut State, sweeping: &Sweeping, command: &Command, options: &RunOptions) -> Result<Ran<Swept>> {
+        let Sweeping { plan, switching: Switching { places, files }, trials, recalled } = sweeping;
         let root = &self.copy.dir;
         let mut late: HashSet<usize> = HashSet::new();
-        loop {
+        let may_spread = !options.every_failure && options.workers.unwrap_or(*WORKERS) > 1;
+        let waits = command.tests.as_deref().filter(|_| may_spread).map(|tests| self.waiting(tests)).unwrap_or_default();
+        // The test files of the next run, which are all of them in the first one, and how it goes about them.
+        let mut left = vec![(command.clone(), Way::Together)];
+        let is_chosen = command.tests.is_some();
+        // What the workers said of files that need not run again, and the changes to try although one of the others
+        // seemed to notice them.
+        let mut noted = recalled.notes.clone();
+        let mut idle = recalled.idle.clone();
+        let mut doubted: Option<Vec<usize>> = None;
+        let mut all: Option<Swept> = None;
+        while let Some((command, way)) = left.pop() {
             let open: Vec<_> = places.iter().enumerate().map(|(index, place)| place.filter(|_| !late.contains(&(index + 1)))).collect();
-            plan.write(root, &open, options.every_failure, &[], spread, recalled.spare.values().flatten())?;
+            let names = command.tests.clone().unwrap_or_default();
+            let spread = matches!(way, Way::Spread).then(|| self.spread(names.clone(), trials, &open));
+            let task = Task {
+                every: options.every_failure,
+                spread: spread.as_ref(),
+                spare: recalled.spare.values().flatten().collect(),
+                waits: if matches!(way, Way::Together) { &waits } else { &[] },
+                doubted: doubted.clone(),
+                ..Task::default()
+            };
+            plan.write(root, &open, task)?;
+            let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: 0, helps: matches!(way, Way::Together) };
             let ran = if command.tests.as_ref().is_some_and(Vec::is_empty) {
                 Ran::Done(Sweep { tests: Vec::new(), repeats: true })
             } else {
-                self.run_sweep(state, plan, 0, spread, command, options)?
+                self.run_sweep(state, plan, &pace, spread.as_ref(), &command, options)?
             };
-            let notes = Notes::read(root, &(recalled.notes.clone() + &plan.read()));
-            match ran {
-                Ran::Done(Sweep { tests, repeats }) => {
-                    let names = spread.map_or(&[][..], |spread| &spread.names);
-                    let others: Vec<String> = tests.into_iter().filter(|name| !names.contains(name)).collect();
-                    // One can need a test that was left out.
-                    if !recalled.spare.keys().all(|name| notes.is_sure(name)) {
-                        return Ok(Ran::Impossible);
+            let known = std::mem::take(&mut noted);
+            let logged = known.clone() + &plan.read();
+            let notes = Notes::read(root, &logged);
+            let Sweep { tests, repeats } = match ran {
+                Ran::Done(sweep) => sweep,
+                // Only what had not ended by then is to run again.
+                Ran::Impossible if !notes.late.is_empty() && late.len() < MOST_LATE => {
+                    late.extend(&notes.late);
+                    let (command, again) = match notes.left(root, &logged).filter(|_| spread.is_none()) {
+                        Some((again, kept)) => {
+                            idle.extend(notes.all.iter().flatten().filter(|name| !again.contains(name)).cloned());
+                            noted = kept;
+                            doubted.get_or_insert_default();
+                            (Command { tests: Some(again.clone()), ..command }, again)
+                        }
+                        None => {
+                            noted = known;
+                            (command, notes.names())
+                        }
+                    };
+                    if let Some(doubted) = &mut doubted {
+                        doubted.extend(notes.noticed_by(&again));
                     }
-                    if let Some(memory) = self.memory().filter(|_| repeats && command.tests.is_some()) {
-                        memory.note(notes.known(&[&others, names].concat(), &placed(trials, &open)));
-                    }
-                    let others = [others, recalled.idle.clone()].concat();
-                    let mut swept = notes.sum_up(&open, &others, repeats);
-                    if spread.is_some() {
-                        // Those that write to the files of the repository could get in each other's way.
-                        let shared =
-                            notes.sum_up_spread(&open, names).filter(|_| repeats && state.written.iter().all(|name| is_config(name)));
-                        let Some(shared) = shared else { return Ok(Ran::Impossible) };
-                        swept.changes.iter_mut().zip(shared).for_each(|(one, other)| *one = sweep::together(Some(one), other));
-                    }
-                    self.learn(files, &notes, &swept, repeats);
-                    late.iter().for_each(|id| swept.changes[id - 1] = sweep::Noticed::Late);
-                    return Ok(Ran::Done(swept));
+                    left.push((command, way));
+                    continue;
                 }
-                Ran::Impossible if !notes.late.is_empty() && late.len() < MOST_LATE => late.extend(&notes.late),
+                Ran::Impossible if spread.is_some() => {
+                    left.push((command, Way::Apart));
+                    continue;
+                }
                 Ran::Impossible => return Ok(Ran::Impossible),
                 Ran::TimedOut => return Ok(Ran::TimedOut),
+            };
+            // Those that write to the files of the repository could get in each other's way.
+            let has_written = !state.written.iter().all(|name| is_config(name));
+            let with_tests = |tests: Vec<String>| Command { tests: Some(tests), ..command.clone() };
+            let (mut swept, done): (_, Vec<String>) = if spread.is_some() {
+                let shared = |name: &String| notes.sum_up_spread(&open, std::slice::from_ref(name)).filter(|_| repeats && !has_written);
+                let (done, apart): (Vec<_>, Vec<_>) = tests.iter().map(|name| (name, shared(name))).partition(|(_, shared)| shared.is_some());
+                if !apart.is_empty() {
+                    left.push((with_tests(apart.into_iter().map(|(name, _)| name.clone()).collect()), Way::Apart));
+                }
+                let mut swept = notes.sum_up(&open, &[], repeats);
+                for changes in done.iter().filter_map(|(_, shared)| shared.as_ref()) {
+                    swept.changes.iter_mut().zip(changes).for_each(|(one, other)| *one = together(Some(one), other.clone()));
+                }
+                (swept, done.into_iter().map(|(name, _)| name.clone()).collect())
+            } else {
+                let beside = notes.beside();
+                let waiting = notes.waiting();
+                doubted = Some(notes.noticed_by(&beside));
+                let mut done = tests;
+                done.retain(|name| !beside.contains(name) && !waiting.contains(name));
+                // One can need a test that was left out.
+                if !recalled.spare.keys().filter(|name| done.contains(name)).all(|name| notes.is_sure(name)) {
+                    return Ok(Ran::Impossible);
+                }
+                if !waiting.is_empty() {
+                    log(format!("spreading the tests of {} over many workers, as they wait for processes", waiting.join(", ")));
+                    left.push((with_tests(waiting), Way::Spread));
+                }
+                if !beside.is_empty() {
+                    left.push((with_tests(beside), Way::Apart));
+                }
+                done.append(&mut idle);
+                (notes.sum_up(&open, &done, repeats), done)
+            };
+            if let Some(memory) = self.memory().filter(|_| repeats && is_chosen) {
+                memory.note(notes.known(&done, &placed(trials, &open)));
             }
+            self.learn(files, &notes, done.into_iter().filter(|name| !swept.failing.contains(name)), repeats);
+            if let Some(before) = all.take() {
+                swept.changes = before.changes.iter().zip(&swept.changes).map(|(one, other)| together(Some(one), other.clone())).collect();
+                let changes = std::mem::take(&mut swept.changes);
+                let mut sum = Swept { changes, ..before };
+                sum.add(swept);
+                swept = sum;
+            }
+            doubted = doubted.or(Some(Vec::new()));
+            all = Some(swept);
         }
+        let mut swept = all.expect("the first run is always there");
+        late.iter().for_each(|id| swept.changes[id - 1] = sweep::Noticed::Late);
+        Ok(Ran::Done(swept))
     }
 
     /// Load the test files that `swept` is not sure of again with each trial on from the start, each in a
@@ -923,21 +995,22 @@ impl Bench {
             Load { spare: loading.spare(&pair.0, &pair.1), took, rounds, pair }
         };
         let loads: Vec<Load> = pairs.into_iter().map(load).collect();
-        plan.write(&self.copy.dir, places, options.every_failure, &loads, None, [])?;
+        plan.write(&self.copy.dir, places, Task { every: options.every_failure, loads: &loads, ..Task::default() })?;
         let took = loads.iter().map(|load| load.took).fold(0.0, f64::max);
         let names: Vec<String> = loads.into_iter().map(|load| load.pair.1).collect();
         let names = if plan.reloads.get() { distinct(&names) } else { names };
         let fits = names.iter().filter_map(|name| loading.usual.get(name)).map(|usual| usual.fits).min();
         let command = Command { tests: Some(names), ..(*command).clone() };
         let options = RunOptions { workers: Some(workers.min(fits.unwrap_or(workers))), ..(*options).clone() };
-        let ran = self.run_sweep(state, plan, (took * 10.0) as usize + 15_000, None, &command, &options)?;
+        let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: (took * 10.0) as usize + 15_000, helps: false };
+        let ran = self.run_sweep(state, plan, &pace, None, &command, &options)?;
         Ok((Notes::read(&self.copy.dir, &plan.read()), ran))
     }
 
     /// Note what the run of the tests without a change tells for later ones.
-    fn learn(&self, files: &[SwitchedFile], notes: &Notes, swept: &Swept, repeats: bool) {
+    fn learn(&self, files: &[SwitchedFile], notes: &Notes, passing: impl Iterator<Item = String>, repeats: bool) {
         let mut known = self.shared.known.lock().unwrap();
-        known.passing.extend(swept.took.keys().filter(|name| !swept.failing.contains(name)).cloned());
+        known.passing.extend(passing);
         if repeats {
             let seen = files.iter().filter(|file| file.places.iter().any(|place| notes.reaches(*place)));
             known.sure.extend(seen.map(|file| file.file.clone()));
@@ -960,13 +1033,11 @@ impl Bench {
         Ok(())
     }
 
-    /// `patience` is how long a test file may take with a change on, in milliseconds, or 0 to go by what
-    /// it took.
     fn run_sweep(
         &self,
         state: &mut State,
         plan: &Plan,
-        patience: usize,
+        pace: &Pace,
         spread: Option<&Spread>,
         command: &Command,
         options: &RunOptions,
@@ -977,8 +1048,7 @@ impl Bench {
         let changed: Vec<String> = state.written.drain(..).collect();
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let limits = Limits { time: options.timeout.map(duration), cpu: None };
-        let workers = options.workers.unwrap_or(*WORKERS);
-        let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, (workers, patience), spread, limits)?;
+        let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, pace, spread, limits)?;
         self.restore(state)?;
         Ok(match answer {
             Answer::Reply(Some(sweep)) => Ran::Done(sweep),

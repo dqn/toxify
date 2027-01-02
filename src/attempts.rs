@@ -549,9 +549,6 @@ impl Attempts {
         let more = if tests.is_empty() || others == 0 { String::new() } else { format!(", {others} of them for using the code") };
         log(format!("trying {} with {} test file(s){more}", count(trials), first.len()));
         let waiting = if self.options.every_failure { Vec::new() } else { self.first()?.waiting(&first) };
-        if !waiting.is_empty() {
-            log(format!("spreading the tests of {} over many workers, as they start processes", waiting.join(", ")));
-        }
         let command = self.vitest(Some(first.clone()));
         // Tests that wait leave time for the others.
         let is_beside = !is_at_once && !waiting.is_empty() && !using.near.is_empty() && self.options.budget.is_none() && self.jobs() > 1;
