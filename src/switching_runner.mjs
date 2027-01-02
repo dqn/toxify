@@ -21,6 +21,9 @@ const byte = Buffer.alloc(1);
 const stateOf = (id) => (fs.readSync(noticed, byte, 0, 1, id) === 1 ? byte[0] : 0);
 const isOpen = (id) => stateOf(id) === 0 || (stateOf(id) === 1 && plan.every);
 
+/** The places that are each for a file as a whole, with that file. The changes there are in what loads instead of it. */
+const whole = new Map(plan.whole);
+
 /** What the code of the files with changes asks, at each place that it reaches. */
 const run = (globalThis.__maomao_run ??= {
   /** The changes that are on, by their places. */
@@ -78,6 +81,7 @@ const run = (globalThis.__maomao_run ??= {
     throw new Error("maomao: a loop does not end");
   },
   reach(place) {
+    if (whole.has(place)) return this.load(place);
     if (this.noted === undefined) this.outside.add(place);
     else this.noted.add(place);
     const on = this.on.get(place);
@@ -88,6 +92,14 @@ const run = (globalThis.__maomao_run ??= {
     }
     if (this.left-- < 0) this.endUnlessUsual();
     return on;
+  },
+  /** Note that a file loads, which counts as outside of the tests, as it does so once. */
+  load(place, { isReplaced = false } = {}) {
+    this.outside.add(place);
+    this.noted?.add(place);
+    // Something else than Vitest loads the file, without the change.
+    if (this.on.has(place) && !isReplaced) note("outside", place);
+    return 0;
   },
   /** End what reaches the change so often that only a test that takes long as it is can. */
   endUnlessUsual() {
@@ -124,7 +136,26 @@ function reachedApart() {
   if (!fs.existsSync(apart)) return [];
   // One can note more meanwhile.
   fs.renameSync(apart, `${apart}-read`);
-  return fs.readFileSync(`${apart}-read`, "utf8").split("\n").filter(Boolean).map(Number);
+  const places = fs.readFileSync(`${apart}-read`, "utf8").split("\n").filter(Boolean).map(Number);
+  for (const place of places) if (whole.has(place)) note("outside", place);
+  return places;
+}
+
+const hasOthers = Symbol("maomao");
+
+/** Have another file load in place of one that the change that is on is for as a whole. */
+function loadOthers({ moduleRunner, config }) {
+  const evaluator = moduleRunner?.evaluator;
+  if (whole.size === 0 || !evaluator || evaluator[hasOthers]) return;
+  const { runInlinedModule } = evaluator;
+  evaluator[hasOthers] = true;
+  evaluator.runInlinedModule = function (context, code, module, ...more) {
+    const place = [...run.on.keys()].find((place) => whole.get(place) === module.file && !module.id.includes("?"));
+    const other = `${plan.others}/${run.on.get(place)}-${encodeURIComponent(config.name ?? "")}`;
+    if (place === undefined || !fs.existsSync(other)) return runInlinedModule.call(this, context, code, module, ...more);
+    run.load(place, { isReplaced: true });
+    return runInlinedModule.call(this, context, fs.readFileSync(other, "utf8"), module, ...more);
+  };
 }
 /** Each process with the one that started it, and what tells its environment as far as that is known. */
 function processes() {
@@ -798,6 +829,7 @@ class LoadingRunner extends Runner {
     process.on("unhandledRejection", caught).on("uncaughtException", caught);
     run.reached = new Set();
     run.usual = this.usual;
+    loadOthers(this);
     if (this.usual.took < Infinity) this.config = withPatience(this.config, this.usual.took * (this.ids.length > 1 ? 10 : PATIENCE.times));
     turnOn(this.ids);
     return super.onBeforeCollect?.(paths);
@@ -987,6 +1019,7 @@ class ReloadingRunner extends Runner {
   async onBeforeCollect(paths) {
     ({ startTests: this.startTests } = await import("BROWSER"));
     this.surroundings = new Surroundings();
+    loadOthers(this);
     const only = fs.existsSync(`${plan.claims}/one-project`) ? undefined : paths[0];
     for (let next; !this.isSpoilt && (next = this.claim(only)); ) await (next === "wait" ? pause(OTHERS.look) : this.try(next));
     for (const file of this.unsettled.keys()) await this.settle(file);

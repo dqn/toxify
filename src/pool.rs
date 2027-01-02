@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -78,6 +79,18 @@ impl Pool {
             }
             let known = trials.iter().zip(found).filter_map(|(trial, is_worse)| Some((address(trial), is_worse?)));
             self.worse.lock().unwrap().extend(known);
+        }
+        Ok(())
+    }
+
+    /// Check the trials for types one after another until `is_over`, where a TypeScript stays for that.
+    pub fn check_until(&self, trials: Trials, is_over: &AtomicBool) -> Result<()> {
+        let Some(types) = self.types.get() else { return Ok(()) };
+        for trial in trials.iter().filter(|trial| types.stays_for(&trial.line.file)) {
+            if is_over.load(Ordering::SeqCst) {
+                break;
+            }
+            self.is_worse(trial)?;
         }
         Ok(())
     }

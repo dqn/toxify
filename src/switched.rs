@@ -20,8 +20,11 @@ const NAME: &str = "__maomao";
 /// A file that has the code of every change in it, of which a run turns on one or none.
 pub struct Switched {
     pub text: String,
-    /// The place each edit is in, or None for one that nothing can turn on, such as an import.
-    pub places: Vec<Option<usize>>,
+    /// The place each edit is in.
+    pub places: Vec<usize>,
+    /// The place for the file as a whole, which is that of the edits that nothing can turn on in it, such as one to
+    /// an import. To load it, the file has to be another one.
+    pub whole: Option<usize>,
 }
 
 /// What of a file there can be several of, one of which runs.
@@ -72,7 +75,8 @@ pub fn switched(file: &str, text: &str, edits: &[&Edit], ids: &[usize], first: u
     loop {
         let looks = looks(file, text, &finder.places, (edits, ids), &within, &watches);
         let inserts = [guards.clone(), looks].concat();
-        let result = put(text, &finder.places, (&codes, ids), &within, inserts, first, out);
+        let start = program.body.first().map_or(0, |statement| statement.span().start as usize);
+        let result = put((text, start), &finder.places, (&codes, ids), &within, inserts, first, out);
         if parse(&Allocator::default(), file, &result.text).is_some() {
             return Some(result);
         }
@@ -212,8 +216,9 @@ fn looks(
     found.into_values().map(of).collect()
 }
 
+/// `start` is where the first statement of the text does.
 fn put(
-    text: &str,
+    (text, start): (&str, usize),
     places: &[Place],
     (codes, ids): (&[String], &[usize]),
     within: &[Option<usize>],
@@ -269,10 +274,15 @@ fn put(
             }
         }
     }
+    let whole = within.contains(&None).then_some(first + held.len());
     let mut result = with_inserts(text, 0, inserts);
+    if let Some(place) = whole {
+        result.insert_str(start, &format!("{NAME}({place});"));
+    }
     result.push_str(&format!("\n{functions}{}\n", switch(out)));
     let numbers = held.keys().enumerate().map(|(number, place)| (*place, first + number)).collect::<IndexMap<_, _>>();
-    Switched { text: result, places: within.iter().map(|place| place.map(|place| numbers[&place])).collect() }
+    let place_of = |place: &Option<usize>| place.map(|place| numbers[&place]).or(whole).expect("the file has a place for the others");
+    Switched { text: result, places: within.iter().map(place_of).collect(), whole }
 }
 
 /// Declarations, which can be called above where they stand. The first tells whether a place is to run
@@ -788,9 +798,10 @@ export { SHARED as shared };
         let edits: Vec<&Edit> = trials.iter().map(|trial| &trial.edit).collect();
         let ids: Vec<usize> = (1..=edits.len()).collect();
         let found = switched("m.ts", CODE, &edits, &ids, 1, Path::new("out")).unwrap();
-        PLACES.set([None].into_iter().chain(found.places.iter().copied()).collect());
+        PLACES.set([None].into_iter().chain(found.places.iter().map(|place| Some(*place))).collect());
 
-        let on: Vec<usize> = (1..=edits.len()).filter(|id| found.places[id - 1].is_some()).collect();
+        let is_whole = |id: &usize| Some(found.places[id - 1]) == found.whole;
+        let on: Vec<usize> = (1..=edits.len()).filter(|id| !is_whole(id)).collect();
         let switched: Vec<_> = [0].iter().chain(&on).map(|id| (found.text.clone(), *id)).collect();
         let direct: Vec<_> =
             [CODE.to_owned()].into_iter().chain(on.iter().map(|id| trials[id - 1].mutated())).map(|text| (text, 0)).collect();
@@ -801,11 +812,13 @@ export { SHARED as shared };
             assert_eq!(one, other, "{name:?}");
         }
         // Only the lines without which a name is not there.
-        let left_out: Vec<_> =
-            trials.iter().zip(&found.places).filter(|(_, place)| place.is_none()).map(|(trial, _)| &trial.line).collect();
+        let left_out: Vec<_> = (1..=edits.len()).filter(is_whole).map(|id| &trials[id - 1].line).collect();
         assert!(left_out.iter().all(|line| line.change.is_none()));
         assert_eq!(left_out.iter().map(|line| line.line).collect::<Lines>(), Lines::from([2, 3, 4, 5, 6, 7, 8, 9, 10, 70]));
         assert!(on.len() > 60);
+        // That the file loads is known without any of its places.
+        let reached = run(&[(found.text.clone(), 0)], "JSON.stringify([...reached])");
+        assert!(serde_json::from_str::<Vec<usize>>(&reached[0]).unwrap().contains(&found.whole.unwrap()));
         let changing = direct.iter().filter(|one| **one != direct[0]).count();
         assert!(changing > 40, "{changing} of {}", on.len());
     }

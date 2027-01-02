@@ -251,6 +251,28 @@ async function readsOf({ vitest }, { reads: file, texts }) {
   return Promise.all(texts.map((text) => codesOf(containers, text, file).then(() => true, () => false)));
 }
 
+/** Write what a worker gets to run of each text as that of the file, for each project that loaded it. Tells which of
+ *  them some project can run. */
+async function putAll({ vitest }, { put: file, texts }) {
+  const can = texts.map(() => false);
+  for (const { vite, config } of vitest.projects) {
+    const environments = [vite.environments.ssr, ...Object.values(vite.environments)];
+    const { pluginContainer } = environments.find((environment) => environment?.moduleGraph.getModuleById(file)) ?? {};
+    // One that reads the file by itself does not get to see the text here.
+    if (!pluginContainer || !vite.ssrTransform || (await pluginContainer.load(file).catch(() => true))) continue;
+    for (const [at, [name, text]] of texts.entries()) {
+      try {
+        const { code, map } = await pluginContainer.transform(text, file);
+        fs.writeFileSync(`${name}-${encodeURIComponent(config.name ?? "")}`, (await vite.ssrTransform(code, map, file, text)).code);
+        can[at] = true;
+      } catch {}
+    }
+    // What the file imports is as it was again.
+    await pluginContainer.transform(read(file), file).catch(() => {});
+  }
+  return can;
+}
+
 /** Whether the plugins make the same code of each text as of the one that the file has. */
 async function alikeOf({ vitest }, { alike: file, text, texts }) {
   const containers = containersOf(vitest);
@@ -519,6 +541,7 @@ async function answer(request) {
   if ("related" in request) return related(vitest, request);
   if ("sweep" in request) return sweep(vitest, request);
   if ("resolve" in request) return resolveAll(vitest, request);
+  if ("put" in request) return putAll(vitest, request);
   if ("alike" in request) return alikeOf(vitest, request);
   if ("reads" in request) return readsOf(vitest, request);
   if ("among" in request) return testsAmong(vitest, request);

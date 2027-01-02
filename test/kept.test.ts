@@ -181,23 +181,25 @@ const load = (id) => {
   });
 
   test("adds a copy for a long run, unless told how many to use", async ({ expect }) => {
-    const names = Array.from({ length: 36 }, (_, index) => `n${index}`);
+    const names = Array.from({ length: 18 }, (_, index) => `n${index}`);
     const source = names.map((name, index) => `export const ${name} = ${index};\n`).join("");
-    const slow = `import { expect, test } from "vitest";
-import * as all from "./a.ts";
+    // What another process loads has to be tried by itself.
+    const slow = `import { execFileSync } from "node:child_process";
+import { expect, test } from "vitest";
 test("all", async () => {
   await new Promise((resolve) => setTimeout(resolve, 600));
-  expect(Object.keys(all).length).toBe(36);
+  expect(String(execFileSync(process.execPath, ["src/count.ts"]))).toBe("18\\n");
 });
 `;
-    using repo = new Repo({ ...files, "src/a.ts": source, "src/a.test.ts": slow });
+    const count = 'import * as all from "./a.ts";\nconsole.log(Object.keys(all).length);\n';
+    using repo = new Repo({ ...files, "src/a.ts": source, "src/count.ts": count, "src/a.test.ts": slow });
     const run = async (...options: string[]) => {
-      const { stdout } = await repo.run(["run", "--json", "--whole-lines", ...options, "src/a.ts:1-36", "--", "vitest", "run", "src/a.test.ts"]);
+      const { stdout } = await repo.run(["run", "--json", "--whole-lines", ...options, "src/a.ts:1-18", "--", "vitest", "run", "src/a.test.ts"]);
       return { found: new Set(linesOf(stdout).map(([, verdict]) => verdict)), starts: starts(repo) };
     };
     // A second copy takes a worker of its own.
     expect(await run()).toEqual({ found: new Set(["killed"]), starts: Math.min(WORKERS, 2) });
-    expect(await run("--concurrency", "1", "--exclude", "src/a.ts:6-36")).toEqual({ found: new Set(["killed"]), starts: 1 });
+    expect(await run("--concurrency", "1", "--exclude", "src/a.ts:4-18")).toEqual({ found: new Set(["killed"]), starts: 1 });
   });
 
   test("leaves no process when it is stopped", async ({ expect }) => {

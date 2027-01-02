@@ -317,6 +317,13 @@ impl Attempts {
                 .flat_map(|trial| is_whole(trial, found).then(|| Arc::clone(trial)).into_iter().chain(parts_in(trial, found)))
                 .collect::<Vec<_>>()
         };
+        // What the tests passed with is sure to need a type check, and what they load again with most often does.
+        let passed = |found: &Found| {
+            let is_passed = |trial: &Arc<Trial>| matches!(found[&address(trial)], Noticed::Not { .. });
+            let is_unsure = |trial: &Arc<Trial>| matches!(found[&address(trial)], Noticed::Unsure(_));
+            let (passed, others): (Vec<_>, Vec<_>) = each(found).into_iter().partition(is_passed);
+            passed.into_iter().chain(others.into_iter().filter(is_unsure)).collect::<Vec<_>>()
+        };
         let mut to_check = each(found);
         to_check.retain(|trial| !matches!(found[&address(trial)], Noticed::By(_) | Noticed::Late));
         let mut to_load = self.to_load(trials, found);
@@ -325,16 +332,16 @@ impl Attempts {
         if pairs.sum::<usize>() <= *WORKERS {
             thread::scope(|scope| {
                 let checked = scope.spawn(|| self.pool.check_at_once(&to_check));
-                self.load(command, &to_load, found, swept)?;
+                self.load(command, (&to_load, &passed(found)), found, swept)?;
                 join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()
             })?;
         } else {
             self.pool.check_at_once(&to_check)?;
             to_load = self.to_load(trials, found);
-            self.load(command, &to_load, found, swept)?;
+            self.load(command, (&to_load, &passed(found)), found, swept)?;
         }
         // The parts of the lines that turned out to be noticed.
-        self.load(command, &self.to_load(trials, found), found, swept)
+        self.load(command, (&self.to_load(trials, found), &passed(found)), found, swept)
     }
 
     /// What the tests have to load again with: the parts of a line only once something noticed the line.
@@ -351,13 +358,21 @@ impl Attempts {
         trials.iter().flat_map(of).filter(is_unsure).collect()
     }
 
-    fn load(&self, command: &Command, trials: Trials, found: &mut Found, swept: &Swept) -> Result<()> {
+    /// Load the tests again with the trials, and check the types of those in `passed` meanwhile.
+    fn load(&self, command: &Command, (trials, passed): (Trials, Trials), found: &mut Found, swept: &Swept) -> Result<()> {
         if trials.is_empty() {
             return Ok(());
         }
         log(format!("making sure of {} of them, with test files that load again", trials.len()));
         let known = trials.iter().map(|trial| found[&address(trial)].clone()).collect();
-        let loaded = self.first()?.load(command, trials, known, swept, &self.sweeping(command))?;
+        let (bench, is_over) = (self.first()?, AtomicBool::new(false));
+        let loaded = thread::scope(|scope| {
+            let checked = scope.spawn(|| self.pool.check_until(passed, &is_over));
+            let loaded = bench.load(command, trials, known, swept, &self.sweeping(command));
+            is_over.store(true, Ordering::SeqCst);
+            join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()?;
+            loaded
+        })?;
         found.extend(trials.iter().map(address).zip(loaded));
         Ok(())
     }

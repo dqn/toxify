@@ -114,6 +114,11 @@ impl Types {
         Ok(errors.iter().any(|error| !is_known(error)))
     }
 
+    /// Whether a TypeScript that stays checks the file, which takes little for each text.
+    pub fn stays_for(&self, file: &str) -> bool {
+        is_typed(file) && stays_near(&self.copy.dir.join(file))
+    }
+
     /// The same for several texts of the file at once, or None for each that has to be checked by itself.
     pub fn worse_among(&self, file: &str, texts: &[&str]) -> Result<Vec<Option<bool>>> {
         let (unknown, none) = (|| Ok(vec![None; texts.len()]), || Ok(vec![Some(false); texts.len()]));

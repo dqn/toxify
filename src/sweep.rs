@@ -94,6 +94,8 @@ pub struct Plan {
     /// Whether that is the file of a run in another copy.
     pub is_shared: bool,
     pub claims: PathBuf,
+    /// Where the files are that are to load instead of others.
+    pub others: PathBuf,
     /// Whether each worker goes on with other loads after the first one.
     pub reloads: Cell<bool>,
 }
@@ -164,6 +166,8 @@ pub struct Task<'a> {
     pub spread: Option<&'a Spread>,
     /// The tests to leave out when each test tries one change after another.
     pub spare: HashSet<&'a String>,
+    /// The places that are each for a file as a whole, with that file.
+    pub whole: &'a [(usize, String)],
     /// The test files to leave to workers that share their tests, as soon as those take long.
     pub waits: &'a [String],
     /// Set to go on with what the run before noticed, apart from these changes, which are counted from 1.
@@ -179,6 +183,10 @@ struct Contents<'a> {
     places: Vec<Option<usize>>,
     /// The changes of each place, which are counted from 1 too.
     changes: Vec<Vec<usize>>,
+    /// The places that are each for a file as a whole, with that file. A worker loads what is in the directory
+    /// `others` instead, by the number of the change.
+    whole: Vec<(usize, PathBuf)>,
+    others: &'a Path,
     /// Whether to go on with a change that a test noticed.
     every: bool,
     /// When there are any, each worker takes one, of which it notes that in the directory `claims`. Each has
@@ -202,6 +210,7 @@ impl Plan {
             is_shared: noticed.is_some(),
             noticed: noticed.unwrap_or_else(|| noticed_in(root)),
             claims: file("maomao-claims"),
+            others: file("maomao-others"),
             reloads: Cell::new(false),
         };
         fs::write(&own.runner, RUNNER.replace("\"PLAN\"", &serde_json::to_string(&own.plan).expect("a path is JSON")))?;
@@ -215,7 +224,7 @@ impl Plan {
 
     /// Get ready for a run. `places` has the place of each change.
     pub fn write<'a>(&self, root: &Path, places: &[Option<usize>], task: Task<'a>) -> Result<()> {
-        let Task { every, loads, spread, spare, waits, doubted } = task;
+        let Task { every, loads, spread, spare, whole, waits, doubted } = task;
         let most = places.iter().flatten().max().copied().unwrap_or(0);
         let mut changes = vec![Vec::new(); most + 1];
         for (index, place) in places.iter().enumerate() {
@@ -238,6 +247,8 @@ impl Plan {
             noticed: &self.noticed,
             places,
             changes,
+            whole: whole.iter().map(|(place, name)| (*place, root.join(name))).collect(),
+            others: &self.others,
             every,
             pairs,
             reloads: self.reloads.get(),
@@ -267,8 +278,8 @@ pub struct Notes {
     passed: HashSet<(usize, String)>,
     /// The changes that a test file does not reach when it loads without one.
     unreached: HashSet<(usize, String)>,
-    /// How many times a test file passed when it was loaded without a change.
-    pub unchanged: usize,
+    /// The test files that passed when they were loaded without a change, each as often as it did.
+    pub unchanged: Vec<String>,
     /// What those files did then.
     pub usual: HashMap<String, Usual>,
     /// The changes with which a test does not end.
@@ -456,7 +467,7 @@ impl Notes {
                 "passed" if entry[3] == true => own.passed.extend(number(2).map(|id| (id, name))),
                 "unreached" => own.unreached.extend(number(2).map(|id| (id, name))),
                 "unchanged" => {
-                    own.unchanged += 1;
+                    own.unchanged.push(name.clone());
                     let usual = entry[2].as_f64().zip(entry[3].as_u64()).zip(number(4));
                     own.usual.extend(usual.map(|((took, rounds), fits)| (name, Usual { took, rounds, fits })));
                 }

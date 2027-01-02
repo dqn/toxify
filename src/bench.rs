@@ -281,7 +281,16 @@ struct Probing<'a> {
 /// The files that have the code of every trial in them, with the place of each trial.
 struct Switching {
     places: Vec<Option<usize>>,
+    /// The places that are each for a file as a whole, with that file.
+    whole: Vec<(usize, String)>,
     files: Vec<SwitchedFile>,
+}
+
+impl Switching {
+    /// Whether nothing can turn on the trial, counted from 0, in the file that has the code of all of them.
+    fn is_whole(&self, index: usize) -> bool {
+        self.places[index].is_some_and(|place| self.whole.iter().any(|(whole, _)| *whole == place))
+    }
 }
 
 struct SwitchedFile {
@@ -320,8 +329,7 @@ struct Sweeping<'a> {
 struct Loading<'a> {
     plan: Plan,
     trials: &'a [Arc<Trial>],
-    /// The place of each trial.
-    places: &'a [Option<usize>],
+    switching: &'a Switching,
     command: &'a Command,
     swept: &'a Swept,
     options: &'a RunOptions,
@@ -643,7 +651,7 @@ impl Bench {
         if let Ran::Done(swept) = &mut swept {
             swept.passed = swept.passed.drain().map(|(index, name)| (address(&trials[index]), name)).collect();
             swept.spare = swept.spare.drain().map(|((index, name), tests)| ((address(&trials[index]), name), tests)).collect();
-            self.find_alike(&state, trials, &switching.places, swept)?;
+            self.find_alike(&state, trials, &switching, swept)?;
         }
         Ok((swept, is_all_read))
     }
@@ -657,11 +665,11 @@ impl Bench {
             if vitest.reads(file, &[self.copy.read(file)?])?[0] {
                 continue;
             }
-            let own: Vec<_> =
-                trials.iter().zip(&switching.places).filter(|(trial, place)| place.is_some() && trial.line.file == *file).collect();
-            let texts: Vec<String> = own.iter().map(|(trial, _)| trial.mutated()).collect();
+            let is_own = |index: &usize| switching.places[*index].is_some() && !switching.is_whole(*index) && trials[*index].line.file == *file;
+            let own: Vec<&Arc<Trial>> = (0..trials.len()).filter(is_own).map(|index| &trials[index]).collect();
+            let texts: Vec<String> = own.iter().map(|trial| trial.mutated()).collect();
             let reads = vitest.reads(file, &texts)?;
-            let unread: Vec<usize> = own.iter().zip(reads).filter(|(_, reads)| !reads).map(|((trial, _), _)| address(trial)).collect();
+            let unread: Vec<usize> = own.iter().zip(reads).filter(|(_, reads)| !reads).map(|(trial, _)| address(trial)).collect();
             is_all &= unread.is_empty();
             self.shared.known.lock().unwrap().unread.extend(unread);
         }
@@ -700,7 +708,7 @@ impl Bench {
 
     /// Put the code of each trial beside that of its file.
     fn switch(&self, state: &mut State, plan: &Plan, trials: &[Arc<Trial>]) -> Result<Switching> {
-        let mut switching = Switching { places: vec![None; trials.len()], files: Vec::new() };
+        let mut switching = Switching { places: vec![None; trials.len()], whole: Vec::new(), files: Vec::new() };
         let unread = self.shared.known.lock().unwrap().unread.clone();
         let numbered: Vec<(usize, &Arc<Trial>)> =
             trials.iter().enumerate().filter(|(_, trial)| !unread.contains(&address(trial))).collect();
@@ -710,9 +718,10 @@ impl Bench {
             let ids: Vec<usize> = trials.iter().map(|(index, _)| index + 1).collect();
             let first = switching.places.iter().flatten().max().copied().unwrap_or(0) + 1;
             if let Some(found) = switched(&file, &text, &edits, &ids, first, plan.log()) {
-                trials.iter().zip(&found.places).for_each(|((index, _), place)| switching.places[*index] = *place);
+                trials.iter().zip(&found.places).for_each(|((index, _), place)| switching.places[*index] = Some(*place));
+                switching.whole.extend(found.whole.map(|place| (place, file.clone())));
                 self.write(state, &file, &found.text)?;
-                switching.files.push(SwitchedFile { file, text, places: found.places.into_iter().flatten().collect() });
+                switching.files.push(SwitchedFile { file, text, places: found.places });
             }
         }
         Ok(switching)
@@ -725,7 +734,7 @@ impl Bench {
     /// Have each test try the changes that it reaches one after another. What that does not do for some of the
     /// files is left to further runs with only those.
     fn sweep_switched(&self, state: &mut State, sweeping: &Sweeping, command: &Command, options: &RunOptions) -> Result<Ran<Swept>> {
-        let Sweeping { plan, switching: Switching { places, files }, trials, recalled } = sweeping;
+        let Sweeping { plan, switching: switching @ Switching { places, whole, files }, trials, recalled } = sweeping;
         let root = &self.copy.dir;
         let mut late: HashSet<usize> = HashSet::new();
         let may_spread = !options.every_failure && options.workers.unwrap_or(*WORKERS) > 1;
@@ -742,11 +751,14 @@ impl Bench {
         while let Some((command, way)) = left.pop() {
             let open: Vec<_> = places.iter().enumerate().map(|(index, place)| place.filter(|_| !late.contains(&(index + 1)))).collect();
             let names = command.tests.clone().unwrap_or_default();
-            let spread = matches!(way, Way::Spread).then(|| self.spread(names.clone(), trials, &open));
+            // Each of those loads with a change that can be turned on.
+            let turned: Vec<_> = open.iter().enumerate().map(|(index, place)| place.filter(|_| !switching.is_whole(index))).collect();
+            let spread = matches!(way, Way::Spread).then(|| self.spread(names.clone(), trials, &turned));
             let task = Task {
                 every: options.every_failure,
                 spread: spread.as_ref(),
                 spare: recalled.spare.values().flatten().collect(),
+                whole,
                 waits: if matches!(way, Way::Together) { &waits } else { &[] },
                 doubted: doubted.clone(),
                 ..Task::default()
@@ -863,7 +875,8 @@ impl Bench {
             })
             .collect();
         let mut loading =
-            Loading { plan, trials, places: &switching.places, command, swept, options, passed, usual: HashMap::new(), is_whole: false };
+            Loading { plan, trials, switching: &switching, command, swept, options, passed, usual: HashMap::new(), is_whole: false };
+        self.put_others(&state, &loading, &mut found)?;
         let workers = options.workers.unwrap_or(*WORKERS);
         self.load_shared(&mut state, &loading, &mut found)?;
         (loading.passed, loading.usual) = self.reload(&mut state, &loading, workers, &mut found)?;
@@ -894,24 +907,55 @@ impl Bench {
         };
         let mut again: Vec<_> = unsure.iter().zip(&found).map(failed).collect();
         let doubtful: Vec<usize> = (0..again.len()).filter(|index| matches!(again[*index], sweep::Noticed::Unsure(_))).collect();
-        let workers = if self.pass_beside(&mut state, &loading, workers, &again)? { workers } else { 1 };
-        self.load_with(&mut state, &loading, workers, &mut again)?;
-        for index in doubtful {
-            found[index] = match (&again[index], &unsure[index]) {
-                (sweep::Noticed::Unsure(_) | sweep::Noticed::Alone(_) | sweep::Noticed::Not { .. }, sweep::Noticed::Unsure(tests)) => {
-                    sweep::Noticed::Alone(tests.clone())
-                }
-                (sure, _) => sure.clone(),
+        if !doubtful.is_empty() {
+            let mut pairs = pairs_of(&again, &switching.places, &swept.reached, &|_, _| false);
+            // Or for having run before in the same Vitest, when it does so without a change too.
+            let names = if self.pass_beside(&mut state, &loading, workers, &again)? {
+                HashSet::new()
+            } else {
+                pairs.iter().map(|(_, name)| name.clone()).collect()
             };
+            pairs.extend(names.iter().map(|name| (Vec::new(), name.clone())));
+            let (loaded, ran) = self.run_pairs(&mut state, &loading, if names.is_empty() { workers } else { 1 }, pairs)?;
+            loaded.add_loaded(&mut again, &switching.places, matches!(ran, Ran::Done(_)));
+            let is_sure = |failure: &Failure| !names.contains(&failure.file) || loaded.unchanged.contains(&failure.file);
+            for index in doubtful {
+                found[index] = match (&again[index], &unsure[index]) {
+                    (sweep::Noticed::By(failures), _) if failures.iter().any(is_sure) => again[index].clone(),
+                    (sweep::Noticed::Late, _) => sweep::Noticed::Late,
+                    (_, sweep::Noticed::Unsure(tests)) => sweep::Noticed::Alone(tests.clone()),
+                    (_, known) => known.clone(),
+                };
+            }
         }
         self.switch_back(&mut state, &switching)?;
         Ok(found)
     }
 
+    /// Write what is to load instead of a file with each change that nothing can turn on in it. Those that this
+    /// Vitest cannot read are to be tried by themselves.
+    fn put_others(&self, state: &State, loading: &Loading, found: &mut [sweep::Noticed]) -> Result<()> {
+        let Loading { plan, trials, switching, .. } = loading;
+        let Some((_, vitest)) = &state.kept else { return Ok(()) };
+        let _ = fs::remove_dir_all(&plan.others);
+        fs::create_dir(&plan.others)?;
+        let whole = (0..trials.len()).filter(|index| switching.is_whole(*index) && matches!(found[*index], sweep::Noticed::Unsure(_)));
+        for (file, indexes) in group_by(whole, |index| trials[*index].line.file.clone()) {
+            let texts: Vec<(PathBuf, String)> =
+                indexes.iter().map(|index| (plan.others.join((index + 1).to_string()), trials[*index].mutated())).collect();
+            for (index, can_load) in indexes.iter().zip(vitest.put(&file, &texts)?) {
+                if let (false, sweep::Noticed::Unsure(tests)) = (can_load, &found[*index]) {
+                    found[*index] = sweep::Noticed::Alone(tests.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Load the test files with all changes on at once that they passed with one by one, which seldom fails.
     /// One that keeps another from being reached is to be tried without that.
     fn load_shared(&self, state: &mut State, loading: &Loading, found: &mut [sweep::Noticed]) -> Result<()> {
-        let Loading { places, swept, options, .. } = loading;
+        let Loading { switching: Switching { places, .. }, swept, options, .. } = loading;
         let may_share = |index: usize, name: &str| loading.passed.contains(&(index, name.to_owned()));
         let mut pairs = pairs_of(found, places, &swept.reached, &may_share);
         loop {
@@ -936,7 +980,7 @@ impl Bench {
     fn reload(&self, state: &mut State, loading: &Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<Reloaded> {
         let (mut passed, mut usual) = Reloaded::default();
         loop {
-            let mut pairs = pairs_of(found, loading.places, &loading.swept.reached, &|_, _| false);
+            let mut pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
             pairs.retain(|(ids, name)| !passed.contains(&(ids[0] - 1, name.clone())));
             if loading.options.every_failure || pairs.len() < 2 * workers {
                 return Ok((passed, usual));
@@ -962,7 +1006,7 @@ impl Bench {
     /// Whether the test files that `found` is not sure of pass without a change while several workers load
     /// the same one. This only looks when it takes fewer loads than there are to do after it.
     fn pass_beside(&self, state: &mut State, loading: &Loading, workers: usize, found: &[sweep::Noticed]) -> Result<bool> {
-        let pairs = pairs_of(found, loading.places, &loading.swept.reached, &|_, _| false);
+        let pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
         let names = distinct(pairs.iter().map(|(_, name)| name));
         let times = workers.min(BESIDE);
         if times < 2 || names.len() * times >= pairs.len() {
@@ -971,23 +1015,23 @@ impl Bench {
         let unchanged: Vec<Pair> = names.into_iter().flat_map(|name| vec![(Vec::new(), name); times]).collect();
         let wanted = unchanged.len();
         let (notes, ran) = self.run_pairs(state, loading, workers, unchanged)?;
-        Ok(matches!(ran, Ran::Done(_)) && notes.unchanged == wanted)
+        Ok(matches!(ran, Ran::Done(_)) && notes.unchanged.len() == wanted)
     }
 
     /// Load the test files that `found` is not sure of, and note there what comes of it. Returns whether
     /// to do so again, without a trial that a test does not end with.
     fn load_with(&self, state: &mut State, loading: &Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<bool> {
-        let pairs = pairs_of(found, loading.places, &loading.swept.reached, &|_, _| false);
+        let pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
         if pairs.is_empty() {
             return Ok(false);
         }
         let (loaded, ran) = self.run_pairs(state, loading, workers, pairs)?;
-        loaded.add_loaded(found, loading.places, matches!(ran, Ran::Done(_)));
+        loaded.add_loaded(found, &loading.switching.places, matches!(ran, Ran::Done(_)));
         Ok(matches!(ran, Ran::Impossible) && !loaded.late.is_empty())
     }
 
     fn run_pairs(&self, state: &mut State, loading: &Loading, workers: usize, pairs: Vec<Pair>) -> Result<(Notes, Ran<Sweep>)> {
-        let Loading { plan, places, command, swept, options, .. } = loading;
+        let Loading { plan, switching: Switching { places, whole, .. }, command, swept, options, .. } = loading;
         let load = |pair: Pair| {
             let known = loading.usual.get(&pair.1).map(|usual| (usual.took, Some(usual.rounds)));
             let (took, rounds) =
@@ -995,7 +1039,7 @@ impl Bench {
             Load { spare: loading.spare(&pair.0, &pair.1), took, rounds, pair }
         };
         let loads: Vec<Load> = pairs.into_iter().map(load).collect();
-        plan.write(&self.copy.dir, places, Task { every: options.every_failure, loads: &loads, ..Task::default() })?;
+        plan.write(&self.copy.dir, places, Task { every: options.every_failure, loads: &loads, whole, ..Task::default() })?;
         let took = loads.iter().map(|load| load.took).fold(0.0, f64::max);
         let names: Vec<String> = loads.into_iter().map(|load| load.pair.1).collect();
         let names = if plan.reloads.get() { distinct(&names) } else { names };
@@ -1018,14 +1062,15 @@ impl Bench {
     }
 
     /// No test can tell a change that leaves the code as it is, such as one to a type.
-    fn find_alike(&self, state: &State, trials: &[Arc<Trial>], places: &[Option<usize>], swept: &mut Swept) -> Result<()> {
+    fn find_alike(&self, state: &State, trials: &[Arc<Trial>], switching: &Switching, swept: &mut Swept) -> Result<()> {
         let Some((_, vitest)) = &state.kept else { return Ok(()) };
-        let without_place: Vec<(usize, &Arc<Trial>)> = trials.iter().enumerate().filter(|(index, _)| places[*index].is_none()).collect();
+        let is_apart = |index: usize| switching.places[index].is_none() || switching.is_whole(index);
+        let without_place: Vec<(usize, &Arc<Trial>)> = trials.iter().enumerate().filter(|(index, _)| is_apart(*index)).collect();
         for (file, trials) in group_by(without_place, |(_, trial)| trial.line.file.clone()) {
             let texts: Vec<String> = trials.iter().map(|(_, trial)| trial.mutated()).collect();
             let alike = vitest.alike(&file, trials[0].1.original(), &texts)?;
             for ((index, _), is_alike) in trials.iter().zip(alike) {
-                if is_alike && matches!(swept.changes[*index], sweep::Noticed::Alone(_)) {
+                if is_alike && matches!(swept.changes[*index], sweep::Noticed::Alone(_) | sweep::Noticed::Unsure(_)) {
                     swept.changes[*index] = sweep::Noticed::Not { is_reached: true };
                 }
             }

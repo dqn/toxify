@@ -85,6 +85,13 @@ struct ReadsRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct PutRequest<'a> {
+    put: PathBuf,
+    /// Each with where to write what comes of it.
+    texts: &'a [(PathBuf, String)],
+}
+
+#[derive(Serialize)]
 struct AlikeRequest<'a> {
     alike: PathBuf,
     text: &'a str,
@@ -298,6 +305,15 @@ impl KeptVitest {
         Ok(match self.process.ask::<Vec<bool>>(&request, Limits::default())? {
             Answer::Reply(reads) => reads,
             _ => vec![true; texts.len()],
+        })
+    }
+
+    /// Write what the workers get to run of each text as that of the file. Tells which of them it could write.
+    pub fn put(&self, file: &str, texts: &[(PathBuf, String)]) -> Result<Vec<bool>> {
+        let request = PutRequest { put: self.root.join(file), texts };
+        Ok(match self.process.ask::<Vec<bool>>(&request, Limits::default())? {
+            Answer::Reply(can_load) => can_load,
+            _ => vec![false; texts.len()],
         })
     }
 

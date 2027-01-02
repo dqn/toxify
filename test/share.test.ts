@@ -76,6 +76,37 @@ test("adds", () => expect(sums(10)).toEqual(${sums}));`,
   });
 });
 
+describe.concurrent("maomao with changes that cannot be turned on where they are", () => {
+  const files = {
+    "src/one.ts": "export const one = 1;\nexport const other = 2;\n",
+    "src/sum.ts": 'import { one } from "./one.ts";\nimport "./other.ts";\nexport class Sum {\n  from = one;\n  unused = 3;\n  of(n: number) {\n    return this.from + n;\n  }\n}\n',
+    "src/other.ts": "export const other = 1;\n",
+  };
+  const removed = { "src/sum.ts:1": "killed", "src/sum.ts:2": "survived", "src/sum.ts:4": "killed", "src/sum.ts:5": "survived" };
+
+  test("loads the file with each of them in the same workers", async ({ expect }) => {
+    const sums = testOf('import { Sum } from "./sum.ts";', 'test("adds", () => expect(new Sum().of(2)).toBe(3));');
+    const dynamic = testOf("", 'test("adds", async () => expect(new (await import("./sum.ts")).Sum().of(2)).toBe(3));');
+    for (const text of [sums, dynamic]) {
+      using repo = new Repo({ ...files, "src/sum.test.ts": text });
+      const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "src/sum.ts:1-5"]);
+      expect(verdicts(stdout)).toMatchObject(removed);
+      expect(stderr).not.toContain("by themselves");
+    }
+  });
+
+  test("tries them by themselves where another process loads the file", async ({ expect }) => {
+    using repo = new Repo({
+      ...files,
+      "src/main.ts": 'import { Sum } from "./sum.ts";\nconsole.log(new Sum().of(2));\n',
+      "src/sum.test.ts": testOf('import { execFileSync } from "node:child_process";', 'test("prints", () => expect(String(execFileSync(process.execPath, ["src/main.ts"]))).toBe("3\\n"));'),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "src/sum.ts:1-5", "--", "vitest", "run"]);
+    expect(verdicts(stdout)).toMatchObject(removed);
+    expect(stderr).toContain("by themselves");
+  });
+});
+
 describe.concurrent("maomao with tests that start processes", () => {
   const STEPS = 'for (const [at, name] of ["a", "b"].entries()) console.log(name + at);\n';
   const processes = (wait: number) => testOf(
