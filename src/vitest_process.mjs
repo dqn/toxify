@@ -89,7 +89,10 @@ async function start(report, args, modules) {
   for (const { vite } of [vitest, ...projects]) serveRunner(vite.config);
   // Workers take most of the memory. A thread does not take such options, and shares those of its process.
   const small = [...process.execArgv, "--heap-growing-percent=20"];
-  for (const { config } of projects) if (config.pool === "forks") config.execArgv = [...(config.execArgv ?? []), ...small];
+  // A call takes more of the stack where changes can be turned on, and has to go as deep as without that. This is twice
+  // as much as usual, and a quarter of what systems give a process. A thread has more from the start.
+  const deep = "--stack-size=1968";
+  for (const { config } of projects) if (config.pool === "forks") config.execArgv = [deep, ...(config.execArgv ?? []), ...small];
   let found;
   return { vitest, tests: () => (found ??= vitest.getRelevantTestSpecifications(filter)), bail: config.bail ?? 0, early, setups: new Setups(projects) };
 }

@@ -334,6 +334,21 @@ export const other = (n: number) => (n > 1 ? "more" : "less");
     expect(changes(stdout)).toMatchObject(TRIED);
   });
 
+  test("does not leave a test file out whose code calls itself about as deep as it can", async ({ expect }) => {
+    const depth = (n: number): number => (n === 0 ? 0 : 1 + depth(n - 1));
+    let most = 1000;
+    try {
+      for (; ; most += 100) depth(most);
+    } catch {}
+    using repo = new Repo({
+      "src/depth.ts": "export const depth = (n: number): number => (n === 0 ? 0 : 1 + depth(n - 1));\n",
+      "src/depth.test.ts": testOf('import { depth } from "./depth.ts";', `test("goes deep", () => expect(depth(${Math.floor(most * 0.8)})).toBeGreaterThan(9));`),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/depth.ts"]);
+    expect(stderr).not.toContain("failing without a change");
+    expect(changes(stdout)).toMatchObject({ "1: 0 -> 1": "survived", "1: + -> -": "killed" });
+  });
+
   test.for([
     ["", ""],
     [", also when no other worker gets to its end", ends],
