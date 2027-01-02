@@ -31,12 +31,15 @@ struct Found {
     is_worse: bool,
     /// The errors that stop tsc before it checks a file, as the files are.
     stopping: Vec<String>,
+    /// How many such processes there is memory for.
+    fits: usize,
 }
 
 /// The same for several texts, or None where it has to check one by itself.
 #[derive(Deserialize)]
 struct FoundOfEach {
     each: Vec<Option<bool>>,
+    fits: usize,
 }
 
 #[derive(Default)]
@@ -57,6 +60,8 @@ struct Pace {
     start: Duration,
     checks: u32,
     checking: Duration,
+    /// How many such processes there is memory for, as far as is known.
+    fits: usize,
 }
 
 /// Tells which changes to a file add a type error, apart from the runs of the tests: one after another
@@ -258,6 +263,7 @@ impl Types {
             let request = json!({ "base": compiler.base, "config": config, "file": self.absolute(file), "text": text });
             match process.ask::<Found>(&request, Limits::default())? {
                 Answer::Reply(found) => {
+                    self.pace.lock().unwrap().fits = found.fits;
                     found.stopping.iter().for_each(|message| state.stops.tell(message));
                     if found.is_worse {
                         return Ok(Some(true));
@@ -284,7 +290,8 @@ impl Types {
         let config = json!({ "file": config, "contents": contents });
         let request =
             json!({ "base": compiler.base, "config": config, "file": self.absolute(file), "importers": names[1..], "all": texts });
-        if let Answer::Reply(FoundOfEach { each }) = self.process()?.ask(&request, Limits::default())? {
+        if let Answer::Reply(FoundOfEach { each, fits }) = self.process()?.ask(&request, Limits::default())? {
+            self.pace.lock().unwrap().fits = fits;
             return Ok(each);
         }
         state.has_ended = true;
@@ -311,8 +318,9 @@ impl Types {
     }
 }
 
-/// How many others to start for so many checks. Each takes as long to get ready as the first did, and much memory.
+/// How many others to start for so many checks. Each takes as long to get ready as the first did, and as much memory.
 fn others_for(checks: usize, pace: Pace, known: usize, most: usize) -> usize {
+    let most = most.min(pace.fits.saturating_sub(1));
     let rest = pace.checking.as_secs_f64() / f64::from(pace.checks.max(1)) * checks as f64;
     let start = pace.start.as_secs_f64();
     // Those that are there go on while the new ones get ready.
@@ -516,6 +524,7 @@ export const free = 1;
             start: Duration::from_secs_f64(start),
             checks,
             checking: Duration::from_secs_f64(checking),
+            fits: 8,
         };
         // Nothing is known yet of how long one takes.
         assert_eq!(others_for(1000, pace(1.0, 0, 0.0), 0, 5), 0);
@@ -525,6 +534,7 @@ export const free = 1;
         assert_eq!(others_for(1000, pace(1.0, 100, 10.0), 0, 5), 5);
         assert_eq!(others_for(1000, pace(1.0, 100, 10.0), 2, 5), 3);
         assert_eq!(others_for(1000, pace(1.0, 100, 10.0), 2, 2), 0);
+        assert_eq!(others_for(1000, Pace { fits: 3, ..pace(1.0, 100, 10.0) }, 0, 5), 2);
     }
 
     #[test]

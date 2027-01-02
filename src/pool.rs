@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
 
 use crate::bench::{Bench, Judged, Shared, noticed_by};
@@ -11,11 +11,12 @@ use crate::task::{Task, at_once, join_all};
 use crate::text::group_by;
 use crate::trials::{Trial, Verdict, address};
 use crate::types::Types;
+use crate::vitest::WORKERS;
 
 pub type Trials<'a> = &'a [Arc<Trial>];
-/// How many more TypeScripts at most check beside the tests, and how many while none runs.
-const OTHERS_BESIDE: usize = 2;
-const OTHERS_ALONE: usize = 5;
+/// How many more TypeScripts at most check beside the tests, and how many while none runs. Each takes much of a core.
+static OTHERS_BESIDE: LazyLock<usize> = LazyLock::new(|| (*WORKERS / 4).min(2));
+static OTHERS_ALONE: LazyLock<usize> = LazyLock::new(|| (*WORKERS - 1).min(5));
 /// How many changes of a file one TypeScript checks at once.
 const AT_ONCE: usize = 32;
 
@@ -101,15 +102,15 @@ impl Pool {
 
     /// Check the trials for types until `is_over`, where a TypeScript stays for that.
     pub fn check_until(&self, trials: Trials, is_over: &AtomicBool) -> Result<()> {
-        self.check_with(trials, is_over, OTHERS_BESIDE)
+        self.check_with(trials, is_over, *OTHERS_BESIDE)
     }
 
     /// The same for all of them, while no test runs.
     pub fn check_rest(&self, trials: Trials) -> Result<()> {
-        let found = self.check_with(trials, &AtomicBool::new(false), OTHERS_ALONE);
+        let found = self.check_with(trials, &AtomicBool::new(false), *OTHERS_ALONE);
         // Tests can run again after that.
         let mut others = self.others.lock().unwrap();
-        let most = others.len().min(OTHERS_BESIDE);
+        let most = others.len().min(*OTHERS_BESIDE);
         others.drain(most..).for_each(|types| types.close());
         found
     }

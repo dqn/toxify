@@ -2,6 +2,7 @@
  *  file 3, with a TypeScript before 7. */
 import { createRequire } from "node:module";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import v8 from "node:v8";
@@ -297,13 +298,20 @@ function open({ base, config: { file: config, contents } }) {
   };
 }
 
+/** How many such processes a third of the memory holds, as the workers that load tests count themselves. */
+function fits() {
+  const limit = process.constrainedMemory?.() || Infinity;
+  return Math.max(1, Math.floor(Math.min(os.totalmem(), limit) / 3 / (process.resourceUsage().maxRSS * 1024)));
+}
+
 const channel = new net.Socket({ fd: 3, readable: true, writable: true });
 channel.on("error", () => process.exit());
 channel.on("close", () => process.exit());
 const answer = (request) => {
   if (request.taken) return taken(request.taken);
   if (!projects.has(request.base)) projects.set(request.base, open(request));
-  return projects.get(request.base)(request);
+  const found = projects.get(request.base)(request);
+  return request.errors ? found : { ...found, fits: fits() };
 };
 createInterface({ input: channel }).on("line", (line) => {
   const request = JSON.parse(line);
