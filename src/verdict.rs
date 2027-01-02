@@ -35,6 +35,13 @@ pub struct Judged {
     pub reason: String,
 }
 
+impl Judged {
+    /// The same as that of its results.
+    pub fn key(&self) -> (&str, usize, &str) {
+        (&self.file, self.line, &self.name)
+    }
+}
+
 /// Which tests a change adds or edits.
 pub struct Touched<'a> {
     /// The lines each test file gains, without those where it declares a test from before.

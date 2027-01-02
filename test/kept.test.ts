@@ -237,12 +237,12 @@ describe.concurrent("maomao tests with a Vitest that it keeps", () => {
   const judged = (stdout: string) =>
     Object.fromEntries((JSON.parse(stdout) as { tests: { name: string; verdict: string }[] }).tests.map(({ name, verdict }) => [name, verdict]));
 
-  test("starts it once to judge the tests of a change", async ({ expect }) => {
+  test("starts one for each copy to judge the tests of a change", async ({ expect }) => {
     using repo = new Repo(before);
     repo.commit(after);
     const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
     expect(judged(stdout)).toEqual({ limits: "proved", most: "unproved", "row 2": "unproved" });
-    expect(starts(repo)).toBe(1);
+    expect(starts(repo)).toBe(Math.min(WORKERS, 2));
   });
 
   for (const [name, options, extra] of [

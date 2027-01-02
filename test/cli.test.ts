@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "vitest";
+import { WORKERS } from "./lines.ts";
 import { Repo } from "./repo.ts";
 
 const IMPORTS = `import { expect, expectTypeOf, test } from "vitest";\nimport { add } from "./add.ts";\n`;
@@ -128,13 +129,37 @@ describe.concurrent("maomao tests", () => {
   test("is inconclusive when a test fails only sometimes without the change", async ({ expect }) => {
     using repo = new Repo(base);
     const runs = JSON.stringify(path.join(repo.dir, ".git/runs"));
-    const second = `import fs from "node:fs";\ntest("fails in the second run", () => {\n  fs.appendFileSync(${runs}, "x");\n  expect(fs.statSync(${runs}).size).not.toBe(2);\n});\n`;
-    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + second });
+    const odd = `import fs from "node:fs";\ntest("fails in every other run", () => {\n  if (add(-1, 0) === 0) return;\n  fs.appendFileSync(${runs}, "x");\n  expect(fs.statSync(${runs}).size % 2).toBe(0);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + odd });
     const { stdout, status } = await repo.run(["tests", "--commit", "HEAD"]);
     expect(stdout).toContain(" ✓ src/add.test.ts:6 clamps\n");
-    expect(stdout).toContain(" ? src/add.test.ts:10 fails in the second run\n     fails only sometimes without the change\n");
+    expect(stdout).toContain(" ? src/add.test.ts:10 fails in every other run\n     fails only sometimes without the change\n");
     expect(stdout).toContain("2 added: 1 fail without the change, 0 pass, 1 not judged\n");
     expect(status).toBe(0);
+  });
+
+  test("runs the tests with the change and without it at the same time", async ({ expect }) => {
+    using repo = new Repo(base);
+    const directory = JSON.stringify(path.join(repo.dir, ".git"));
+    const meets = `import fs from "node:fs";\ntest("meets the other run", async () => {\n  const [own, other] = add(-1, 0) === 0 ? ["with", "without"] : ["without", "with"];\n  fs.writeFileSync(${directory} + "/" + own, "");\n  for (let left = 200; left > 0 && !fs.existsSync(${directory} + "/" + other); left--) await new Promise((resolve) => setTimeout(resolve, 20));\n  expect(fs.existsSync(${directory} + "/" + other)).toBe(true);\n});\n`;
+    repo.commit({ "src/add.ts": CLAMPED, "src/add.test.ts": IMPORTS + OLD_TEST + PROVES + meets });
+    const { stdout } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", "meets the other run": WORKERS > 1 ? "unproved" : "broken" });
+  });
+
+  test("judges tests that fail while the other run needs the same", async ({ expect }) => {
+    using repo = new Repo(base);
+    const lock = JSON.stringify(path.join(repo.dir, ".git/lock"));
+    const hold = `import fs from "node:fs";\nconst hold = async () => {\n  fs.mkdirSync(${lock});\n  await new Promise((resolve) => setTimeout(resolve, 700));\n  fs.rmdirSync(${lock});\n};\n`;
+    const held = (name: string, a: number) => `test("${name}", async () => {\n  await hold();\n  expect(add(${a}, 0)).toBe(0);\n});\n`;
+    const inSuite = `import { beforeAll, describe } from "vitest";\ndescribe("locked", () => {\n  beforeAll(hold);\n  ${PROVES.replaceAll("\n", "\n  ").trim()}\n});\n`;
+    repo.commit({
+      "src/add.ts": CLAMPED,
+      "src/add.test.ts": hold + IMPORTS + OLD_TEST + held("clamps", -1) + held("adds zero", 0) + inSuite,
+    });
+    const { stdout, status } = await repo.run(["tests", "--json", "--commit", "HEAD"]);
+    expect(verdicts(stdout)).toEqual({ clamps: "proved", "adds zero": "unproved", "locked clamps": "proved" });
+    expect(status).toBe(1);
   });
 
   test("is inconclusive when the test file does not load without the change", async ({ expect }) => {

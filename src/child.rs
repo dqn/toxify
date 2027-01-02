@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -228,9 +228,11 @@ fn grouped(program: &OsStr, args: &[String], cwd: &Path, env: &Env) -> Command {
 
 /// How long an answer or a command may take, and how long all processes of the program may compute for it.
 #[derive(Clone, Copy, Default)]
-pub struct Limits {
+pub struct Limits<'a> {
     pub time: Option<Duration>,
     pub cpu: Option<Duration>,
+    /// What tells how long they may compute once that is known, after the program started.
+    pub later: Option<&'a OnceLock<Duration>>,
 }
 
 /// How often to look at how long a program that does not answer has computed.
@@ -263,10 +265,10 @@ fn receive<T>(events: &Receiver<T>, group: u32, limits: Limits) -> std::result::
     let mut before = None;
     loop {
         let left = limits.time.map(|time| time.saturating_sub(started.elapsed()));
-        let wait = match (left, limits.cpu) {
-            (Some(left), Some(_)) => Some(left.min(LOOK)),
-            (left, None) => left,
-            (None, Some(_)) => Some(LOOK),
+        let wait = match (left, limits.cpu.is_some() || limits.later.is_some()) {
+            (Some(left), true) => Some(left.min(LOOK)),
+            (left, false) => left,
+            (None, true) => Some(LOOK),
         };
         let event = match wait {
             Some(wait) => events.recv_timeout(wait),
@@ -281,7 +283,7 @@ fn receive<T>(events: &Receiver<T>, group: u32, limits: Limits) -> std::result::
             before = before.or(now);
             now.zip(before).is_some_and(|(now, before)| now.saturating_sub(before) > cpu)
         };
-        if is_late || limits.cpu.is_some_and(is_far_over) {
+        if is_late || limits.cpu.or_else(|| limits.later?.get().copied()).is_some_and(is_far_over) {
             return event;
         }
     }
@@ -423,7 +425,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let started = start(&Runner::new().unwrap(), dir.path(), body, &[]);
         let since = Instant::now();
-        let limits = Limits { time: Some(Duration::from_millis(time)), cpu: Some(Duration::from_millis(cpu)) };
+        let limits = Limits { time: Some(Duration::from_millis(time)), cpu: Some(Duration::from_millis(cpu)), ..Limits::default() };
         let answer = started.ask(&json!({ "a": 1 }), limits).unwrap();
         let took = since.elapsed();
         started.stop();
@@ -463,7 +465,7 @@ mod tests {
     #[test]
     fn stops_a_command_that_runs_for_too_long_and_what_it_started() {
         let args = ["-c", "echo started; sleep 30 & sleep 30"].map(str::to_owned);
-        let limits = Limits { time: Some(Duration::from_millis(500)), cpu: None };
+        let limits = Limits { time: Some(Duration::from_millis(500)), cpu: None, ..Limits::default() };
         let run = Runner::new().unwrap().run(OsStr::new("sh"), &args, Path::new("/"), &[], limits).unwrap();
         assert_eq!((run.status, run.output.as_str(), run.timed_out), (None, "started\n", true));
     }
@@ -471,7 +473,7 @@ mod tests {
     #[test]
     fn stops_a_command_that_computes_for_too_long_and_not_one_that_waits() {
         let run = |script: &str| {
-            let limits = Limits { time: None, cpu: Some(Duration::from_millis(300)) };
+            let limits = Limits { time: None, cpu: Some(Duration::from_millis(300)), ..Limits::default() };
             Runner::new().unwrap().run(OsStr::new("sh"), &["-c".into(), script.into()], Path::new("/"), &[], limits).unwrap()
         };
         assert!(run("while :; do :; done").timed_out);
@@ -517,7 +519,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let runner = Runner::new().unwrap();
         let started = start(&runner, dir.path(), "send({ b: message.a });", &temporary(dir.path()));
-        let limits = Limits { time: Some(Duration::from_secs(60)), cpu: None };
+        let limits = Limits { time: Some(Duration::from_secs(60)), cpu: None, ..Limits::default() };
         let ask = || started.ask::<Value>(&json!({ "a": 1 }), limits).unwrap();
         assert_eq!(ask(), Answer::Reply(json!({ "b": 1 })));
         let (left, _) = leave(&runner, &temporary(dir.path()));

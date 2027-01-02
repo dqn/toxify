@@ -12,7 +12,7 @@ use crate::directories::temporary_in;
 use crate::errors::{Error, Result};
 use crate::paths::{find_up, name_in, on_path, text};
 use crate::task::cores;
-use crate::text::{first_line, pattern, tail};
+use crate::text::{distinct, first_line, pattern, tail};
 
 pub struct TestResult {
     pub file: String,
@@ -48,6 +48,19 @@ pub struct Report {
 }
 
 impl Report {
+    /// The test files that did not load, or in which anything failed.
+    pub fn failing(&self) -> Vec<String> {
+        distinct(self.failed.iter().chain(self.load_errors.keys()))
+    }
+
+    /// Take what another run says of some files instead.
+    pub fn replace(&mut self, files: &[String], other: Self) {
+        self.tests.retain(|test| !files.contains(&test.file));
+        self.load_errors.retain(|file, _| !files.contains(file));
+        self.failed.retain(|file| !files.contains(file));
+        self.extend(other);
+    }
+
     /// Add what another run says of other files.
     pub fn extend(&mut self, other: Self) {
         self.tests.extend(other.tests);

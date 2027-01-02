@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::thread;
@@ -8,7 +7,7 @@ use crate::args::{Spec, flag, parse, value};
 use crate::change::{Change, Chosen, committed, read_change};
 use crate::checkout::Checkout;
 use crate::child::Runner;
-use crate::comparison::{Comparison, Kept, left_out};
+use crate::comparison::{Comparison, Kept, Side, left_out};
 use crate::copy::{Copy, Listing};
 use crate::describe_tests::{describe, json, notices};
 use crate::errors::{Error, Result, log, only_print, print};
@@ -16,7 +15,7 @@ use crate::files::is_e2e;
 use crate::log::{LogRecord, append_log, iso, logged_tests};
 use crate::paths::{directory_in, text as path_text};
 use crate::verdict::{Judged, Verdict};
-use crate::vitest::require_vitest;
+use crate::vitest::{WORKERS, require_vitest};
 
 pub const HELP: &str = r#"usage: maomao tests [options] [-- <vitest args>]
        maomao tests report <log>   (sums up what --log wrote)
@@ -124,27 +123,31 @@ fn judge_added(given: &[String], at: SystemTime, logged: &mut Logged) -> Result<
     let runner = Runner::new()?;
     let vitest_args = args.rest.as_deref().unwrap_or_default();
     let directory = here.directory();
-    let root = listing.directory(&directory)?;
-    let cwd = directory_in(&root, &directory);
+    // With a copy for each, the tests run with the change and without it at the same time, unless they may act on
+    // the same services.
+    let count = if *WORKERS > 1 && !files.iter().any(|name| is_e2e(name)) { 2 } else { 1 };
+    let roots = (0..count).map(|_| listing.directory(&directory)).collect::<Result<Vec<_>>>()?;
+    let cwds: Vec<PathBuf> = roots.iter().map(|root| directory_in(root, &directory)).collect();
     // Without it, each run says what is wrong.
-    let kept = Kept::load(&runner, (&root, &cwd), &here.cwd, &change, vitest_args).ok().flatten();
-    let copy = thread::scope(|scope| {
+    let load = |(root, cwd): (&PathBuf, &PathBuf)| Kept::load(&runner, (root, cwd), &here.cwd, &change, vitest_args).ok().flatten();
+    let kept: Vec<Option<Kept>> = roots.iter().zip(&cwds).map(load).collect();
+    let copies = thread::scope(|scope| {
         let telling = scope.spawn(|| here.log_uncommitted(change.reverted.iter().chain(&files)));
-        let copy = runner.unless_stopped(Copy::create(root, listing, Some(&range.head), &directory))?;
+        let copies = runner.unless_stopped(Copy::in_each(&roots, listing, Some(&range.head), &directory))?;
         match telling.join().unwrap_or_else(|panic| resume_unwind(panic)) {
-            Ok(()) => Ok(copy),
+            Ok(()) => Ok(copies),
             Err(error) => {
-                copy.remove();
+                copies.iter().for_each(|copy| copy.remove());
                 Err(error)
             }
         }
     })?;
-    let (kept, restored) = (RefCell::new(kept), RefCell::default());
-    let comparison =
-        Comparison { runner: &runner, copy: &copy, cwd: &cwd, range: &range, change: &change, args: vitest_args, kept, restored };
+    let side = |((copy, cwd), kept)| Side::new(&runner, copy, cwd, &change.reverted, vitest_args, kept);
+    let mut sides = copies.into_iter().zip(cwds).zip(kept).map(side);
+    let with = sides.next().expect("there is at least one copy");
+    let comparison = Comparison { range: &range, change: &change, with, without: sides.next() };
     let judged = comparison.judge(&files);
-    comparison.close();
-    copy.remove();
+    comparison.remove();
     let Some(judged) = runner.unless_stopped(judged)? else {
         finish(&left_out(&files), &[]);
         return Ok(0);

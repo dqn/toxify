@@ -1092,7 +1092,7 @@ impl Bench {
         }
         let changed: Vec<String> = state.written.drain(..).collect();
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
-        let limits = Limits { time: options.timeout.map(duration), cpu: None };
+        let limits = Limits { time: options.timeout.map(duration), cpu: None, ..Limits::default() };
         let answer = vitest.sweep(&changed, command.tests.as_deref(), plan, pace, spread, limits)?;
         self.restore(state)?;
         Ok(match answer {
@@ -1279,7 +1279,7 @@ impl Bench {
             &self.cwd,
             tests,
             &args,
-            Limits { time: options.timeout.map(duration), cpu: None },
+            Limits { time: options.timeout.map(duration), cpu: None, ..Limits::default() },
         )?;
         let ms = ms_since(started);
         self.copy.restore()?;
@@ -1305,7 +1305,7 @@ impl Bench {
         let workers = self.workers_for(command, options.workers);
         let request =
             RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure, workers, ..RunRequest::default() };
-        let limits = Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration) };
+        let limits = Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration), ..Limits::default() };
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let started = Instant::now();
         let answer = vitest.run(&request, limits)?;
@@ -1357,7 +1357,7 @@ impl Bench {
             &words[1..],
             &self.cwd,
             &self.env,
-            Limits { time: options.timeout.map(duration), cpu: None },
+            Limits { time: options.timeout.map(duration), cpu: None, ..Limits::default() },
         )?;
         self.restore(state)?;
         let read = if is_reporting { read_run(&report, &self.copy.dir)? } else { None };

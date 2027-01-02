@@ -263,8 +263,20 @@ impl Copy {
     }
 
     /// Make one in `dir`, which `Listing::directory` made for `within`.
+    #[cfg(test)]
     pub fn create(dir: PathBuf, listing: Listing, commit: Option<&str>, within: &Path) -> Result<Arc<Self>> {
-        Arc::new(Self::new(dir, listing, commit, within)?).fill()
+        Ok(Self::in_each(&[dir], listing, commit, within)?.swap_remove(0))
+    }
+
+    /// Make one in each of the directories, which `Listing::directory` made for `within`, at the same time.
+    pub fn in_each(dirs: &[PathBuf], listing: Listing, commit: Option<&str>, within: &Path) -> Result<Vec<Arc<Self>>> {
+        let first = Self::new(dirs[0].clone(), listing, commit, within).inspect_err(|_| dirs[1..].iter().for_each(|dir| remove(dir)))?;
+        let first = &Arc::new(first);
+        let make = |dir: &PathBuf| if *dir == first.dir { Arc::clone(first).fill() } else { first.another_in(dir.clone()) };
+        let (made, failed): (Vec<_>, Vec<_>) = spread(dirs, dirs.len(), make).into_iter().partition(Result::is_ok);
+        let made: Vec<Arc<Self>> = made.into_iter().flatten().collect();
+        failed.into_iter().find_map(Result::err).map_or(Ok(()), Err).inspect_err(|_| made.iter().for_each(|copy| copy.remove()))?;
+        Ok(made)
     }
 
     /// Another copy of the same files.
