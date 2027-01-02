@@ -1058,6 +1058,10 @@ class OnceMoreRunner extends Runner {
   ran = 0;
   /** How long each test took, in milliseconds, and how often its loops went on. */
   tests = new Map();
+  /** The line of each test and suite, which takes Vitest as long as all the rest to find. So this only asks for
+   *  them as long as they are not known. */
+  lines;
+  keyOf = (task) => `${task?.id} ${nameOf(task)}`;
 
   onBeforeCollect(paths) {
     run.reached = new Set();
@@ -1068,10 +1072,19 @@ class OnceMoreRunner extends Runner {
 
   notice(test, error, isUncaught = false) {
     if (this.failure) return;
-    [this.failure, this.isUncaught] = [failureOf(test, error), isUncaught];
+    const failure = failureOf(test, error);
+    [this.failure, this.isUncaught] = [{ ...failure, line: failure.line || (this.lines?.[this.keyOf(test)] ?? 0) }, isUncaught];
   }
 
   onCollected(files) {
+    if (!this.lines) {
+      this.lines = {};
+      const add = (task) => {
+        if (task.location) this.lines[this.keyOf(task)] = task.location.line;
+        task.tasks?.forEach(add);
+      };
+      files.forEach(add);
+    }
     for (const { result } of files) if (result?.state === "fail") this.notice(undefined, result.errors?.[0]);
     return super.onCollected?.(files);
   }
@@ -1194,13 +1207,13 @@ class ReloadingRunner extends Runner {
     note("try", file, label);
     const started = performance.now();
     const spare = [...notReaching, ...(usual?.slow ?? [])];
-    const { failure, isUncaught, ran, reached, rounds, isEndless, tests } = await this.load(file, {
+    const { failure, isUncaught, ran, reached, rounds, isEndless, tests, lines } = await this.load(file, {
       ids: id === undefined ? [] : [id],
       spare,
       ...this.within(id === undefined ? undefined : usual),
     });
     note("loaded", file, label);
-    if (id === undefined) return this.learn(file, failure, usual ?? { ...usualWith(tests, performance.now() - started, rounds), reached: [...reached], fits: roomForMore() });
+    if (id === undefined) return this.learn(file, failure, usual ?? { ...usualWith(tests, performance.now() - started, rounds), reached: [...reached], lines, fits: roomForMore() });
     if (isEndless) note("late", file, id);
     else if (!failure) note("passed", file, id, reached.has(plan.places[id]));
     // What ran before can still go on, so this does not tell.
@@ -1265,7 +1278,9 @@ class ReloadingRunner extends Runner {
     state.evaluatedModules?.idToModuleMap?.forEach((node, name) => {
       if (name.startsWith("mock:")) Object.assign(node, { promise: undefined, exports: undefined, evaluated: false });
     });
-    const runner = Object.assign(new OnceMoreRunner(this.config), { ids, spare, usual, most, _otel: this._otel, config: withPatience(this.config, patience) });
+    const lines = this.usualOf(file)?.lines;
+    const config = { ...withPatience(this.config, patience), includeTaskLocation: !lines };
+    const runner = Object.assign(new OnceMoreRunner(this.config), { ids, spare, usual, most, lines, _otel: this._otel, config });
     Object.defineProperty(runner, "moduleRunner", { value: this.moduleRunner });
     runner.onTestAnnotate ??= (_, annotation) => annotation;
     const caught = (error) => runner.notice(undefined, error ?? new Error("rejected"), true);
@@ -1282,7 +1297,7 @@ class ReloadingRunner extends Runner {
     for (const place of apartNow) run.reached.add(place);
     if (apartNow.length > 0 || hasChildren()) endLeftovers({ all: true });
     const { failure, isUncaught, ran, tests } = runner;
-    const found = { failure, isUncaught, ran, tests, reached: run.reached, rounds: run.rounds, isEndless: isLate() };
+    const found = { failure, isUncaught, ran, tests, lines: runner.lines, reached: run.reached, rounds: run.rounds, isEndless: isLate() };
     run.reached = undefined;
     turnOn([]);
     return found;
