@@ -694,6 +694,8 @@ class SwitchingRunner extends Runner {
         return;
       } else if (own.isOnceMore) {
         note("untried", this.file, [own.id]);
+      } else if (!reached.has(plan.places[own.id])) {
+        this.leaveHidden(own, reached);
       }
     } else if (isFailed) {
       return this.spoil(test, own);
@@ -714,6 +716,14 @@ class SwitchingRunner extends Runner {
     }
     own.step = "over";
     if (!this.isOver) this.finish(test);
+  }
+
+  /** What an earlier run left, such as in a cache, keeps the test from reaching the change again. So this run was
+   *  as one without a change, and tells what else is not worth trying before the file loads again. */
+  leaveHidden(own, reached) {
+    const isHidden = (id) => !reached.has(plan.places[id]);
+    note("untried", this.file, [own.id, ...own.queue.filter(isHidden)]);
+    own.queue = own.queue.filter((id) => !isHidden(id));
   }
 
   tellNoticed({ id, failure }) {

@@ -217,7 +217,7 @@ const MOST_LATE: usize = 5;
 const MOST_SHARED: usize = 8;
 
 /// From how many milliseconds on a test file takes so much longer than the start of a worker that it is not worth
-/// it to first load it in one that stays: what passes there is to load once more.
+/// it to first load it in one that stays, where its slow tests are left out: what passes there is to load once more.
 const LASTING: f64 = 1000.0;
 
 /// How many workers load a test file at once to see whether it fails beside itself.
@@ -1022,7 +1022,7 @@ impl Bench {
         let (mut passed, mut usual) = Reloaded::default();
         loop {
             let mut pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
-            let is_quick = |name: &String| loading.swept.took.get(name).is_none_or(|took| *took < LASTING);
+            let is_quick = |name: &String| loading.swept.quick.get(name).is_none_or(|took| *took < LASTING);
             pairs.retain(|(ids, name)| is_quick(name) && !passed.contains(&(ids[0] - 1, name.clone())));
             if loading.options.every_failure || pairs.len() < 2 * workers {
                 return Ok((passed, usual));

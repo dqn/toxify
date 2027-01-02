@@ -18,6 +18,10 @@ const RUNNER: &str = include_str!("switching_runner.mjs");
 /// How long the tests of a file may take for it to be cheap to run all of them again, in milliseconds.
 const LONG: f64 = 1000.0;
 
+/// As `SLOW` in the runner.
+const SLOW: f64 = 100.0;
+const OTHERS: usize = 5;
+
 /// What came of a change in one run of tests that turned on one after another.
 #[derive(Clone, Debug)]
 pub enum Noticed {
@@ -49,6 +53,8 @@ pub struct Swept {
     pub changes: Vec<Noticed>,
     /// The test files that ran, with how long the tests of each took once, in milliseconds.
     pub took: HashMap<String, f64>,
+    /// How long they take without their slow tests, as `usualWith` in the runner leaves those out.
+    pub quick: HashMap<String, f64>,
     /// The test files in which something fails without a change.
     pub failing: Vec<String>,
     /// How often the loops of each test file go on, in the code that was switched.
@@ -375,6 +381,12 @@ impl FileNotes {
         self.has_ended() && !self.untried.contains(&id) && !self.outside.contains(&place)
     }
 
+    /// How long the tests take without the slow ones, where there are many times more others.
+    fn without_slow(&self) -> f64 {
+        let slow: Vec<f64> = self.tests.values().map(|test| test.took).filter(|took| *took > SLOW).collect();
+        if slow.len() * (OTHERS + 1) <= self.tests.len() { self.took - slow.iter().sum::<f64>() } else { self.took }
+    }
+
     /// The tests to leave out when the file loads again with a change at the place.
     fn spare(&self, place: usize) -> HashSet<String> {
         if !self.has_ended() || self.is_failing || self.outside.contains(&place) || !self.reached.contains(&place) {
@@ -401,6 +413,7 @@ impl Swept {
     /// Add what other test files say, apart from the changes.
     pub fn add(&mut self, other: Self) {
         self.took.extend(other.took);
+        self.quick.extend(other.quick);
         self.rounds.extend(other.rounds);
         self.failing.extend(other.failing);
         self.reached.extend(other.reached);
@@ -709,6 +722,7 @@ impl Notes {
             spare,
             changes: places.iter().enumerate().map(of).collect(),
             took: self.files.iter().map(|(name, notes)| (name.clone(), notes.took)).collect(),
+            quick: self.files.iter().map(|(name, notes)| (name.clone(), notes.without_slow())).collect(),
             rounds: self.files.iter().filter(|(name, _)| self.is_sure(name)).map(|(name, notes)| (name.clone(), notes.rounds)).collect(),
             failing: tests.iter().filter(|name| failing(name)).cloned().collect(),
             reached: self.files.iter().map(|(name, notes)| (name.clone(), notes.reached.len())).collect(),

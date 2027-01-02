@@ -188,6 +188,49 @@ export const other = (n: number) => {
     expect(stderr.includes("spreading the tests of test/long.test.ts")).toBe(imports !== "" && WORKERS > 1);
   });
 
+  /** A cache keeps all but the first run of a test from what \`adds\` has, which are as many changes. */
+  const hiding = (adds: number) => `const cache = new Map<string, number[]>();
+const make = (n: number) => {
+${Array.from({ length: adds }, (_, index) => `  const by${index} = n + ${100 + index};\n`).join("")}  return [${Array.from({ length: adds }, (_, index) => `by${index}`).join(", ")}];
+};
+export const sums = (n: number) => {
+  if (!cache.has(String(n))) cache.set(String(n), make(n));
+  return cache.get(String(n))!;
+};
+`;
+  const TAKES = ["--sub-literal", "+", "--to", "-"];
+
+  test("does not try one change after another with a test that a cache keeps from all of them", async ({ expect }) => {
+    using repo = new Repo({ "src/sums.ts": hiding(20) });
+    const runs = `${repo.dir}-runs`;
+    repo.write({
+      "src/sums.test.ts": testOf(
+        'import { appendFileSync } from "node:fs";\nimport { sums } from "./sums.ts";',
+        `test("adds", () => {\n  const isKept = globalThis.ran;\n  globalThis.ran = true;\n  if (isKept) appendFileSync(${JSON.stringify(runs)}, "x");\n  expect(sums(1)[0]).toBe(101);\n});`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/sums.ts:3-22", ...TAKES], undefined, ONE_WORKER);
+    expect(Object.values(changes(stdout)).filter((verdict) => verdict === "killed")).toHaveLength(1);
+    expect(Object.keys(changes(stdout))).toHaveLength(20);
+    // The first change shows that none of them is reached again.
+    expect(fs.readFileSync(runs, "utf8").length).toBeLessThan(5);
+  });
+
+  test("tries what the quick tests of a file notice without its slow ones", async ({ expect }) => {
+    using repo = new Repo({ "src/sums.ts": hiding(30) });
+    const runs = `${repo.dir}-runs`;
+    const quick = Array.from({ length: 30 }, (_, index) => `test("adds ${index}", () => expect(sums(1)[${index}]).toBe(${101 + index}));`).join("\n");
+    repo.write({
+      "src/sums.test.ts": testOf(
+        'import { appendFileSync } from "node:fs";\nimport { sums } from "./sums.ts";',
+        `test("takes long", async () => {\n  appendFileSync(${JSON.stringify(runs)}, "x");\n  await new Promise((resolve) => setTimeout(resolve, 1200));\n  expect(sums(1)).toHaveLength(30);\n});\n${quick}`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/sums.ts:3-32", ...TAKES]);
+    expect(Object.values(changes(stdout))).toEqual(Array(30).fill("killed"));
+    expect(fs.readFileSync(runs, "utf8").length).toBeLessThan(15);
+  });
+
   test.for([
     ["", "starts"],
     // Nothing undoes that, so the file fails when the same worker loads it again.
