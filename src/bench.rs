@@ -1014,10 +1014,9 @@ impl Bench {
             // The others are still to come.
             loaded.add_loaded(found, places, false);
         }
-        // What they do not pass with takes less when each change has a worker than in halves, one after another.
-        // That holds for those as well that did not pass with others on before.
+        // Those are left out that did not pass with others on before.
         let may_share = |index: usize, name: &str| is_lasting(name) && !loading.passed.contains(&(index, name.to_owned()));
-        self.load_together(state, loading, &pairs_of(found, places, reached, &may_share), found)
+        self.load_shared(state, loading, found, &may_share, &[])
     }
 
     /// Load the test files with all changes of each pair on at once, and leave out what passes.
@@ -1051,17 +1050,25 @@ impl Bench {
             let untried: Vec<Pair> = pairs.iter().filter(|pair| !tried.contains(pair)).cloned().collect();
             self.load_together(state, loading, &untried, found)?;
             let is_left = |id: &usize, name: &String| matches!(&found[id - 1], sweep::Noticed::Unsure(tests) if tests.contains(name));
+            let mut unreached: HashSet<(usize, String)> = HashSet::new();
             let halves = |(ids, name): Pair| {
-                // Each of those takes less in a worker of its own than in halves, one after another.
+                let left: Vec<usize> = ids.iter().copied().filter(|id| is_left(id, &name)).collect();
+                if left.len() < ids.len() {
+                    unreached.extend(left.iter().map(|id| (id - 1, name.clone())));
+                    return Vec::new();
+                }
+                // One of them can be noticed, or how they go together. Each of those that take long takes less in a worker
+                // of its own than in halves, one after another.
                 if loading.is_lasting(&name) {
                     return Vec::new();
                 }
-                let left: Vec<usize> = ids.iter().copied().filter(|id| is_left(id, &name)).collect();
-                // One of them can be noticed, or how they go together.
-                let most = if left.len() == ids.len() { ids.len().div_ceil(2) } else { ids.len() };
-                left.chunks(most).map(|ids| (ids.to_vec(), name.clone())).collect::<Vec<_>>()
+                left.chunks(ids.len().div_ceil(2)).map(|ids| (ids.to_vec(), name.clone())).collect::<Vec<_>>()
             };
             pairs = pairs.into_iter().flat_map(halves).collect();
+            // What one of them kept the tests from reaching goes together without that, unless there is a worker for each.
+            if unreached.len() > options.workers.unwrap_or(*WORKERS) {
+                pairs.extend(pairs_of(found, places, &swept.reached, &|index, name| unreached.contains(&(index, name.to_owned()))));
+            }
         }
     }
 
