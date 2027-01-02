@@ -781,6 +781,18 @@ console.log(size(3));
     expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");
   });
 
+  test("does not take a loop for one without an end when something else keeps it from going on", async ({ expect }) => {
+    using repo = new Repo({
+      "src/walk.ts": "export const walk = (wait: () => void) => {\n  let steps = 0;\n  for (let at = 0; at < 300000; at += 300000) if (++steps === 150000) wait();\n  return steps > 0;\n};\n",
+      "src/walk.test.ts": testOf(
+        'import { walk } from "./walk.ts";',
+        'test("arrives", () => expect(walk(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400))).toBe(true));',
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/walk.ts:3", "--sub-literal", "at += 300000", "--to", "at += 1"]);
+    expect(Object.values(changes(stdout))).toEqual(["survived"]);
+  });
+
   test("goes on without many changes that tests do not end with", async ({ expect }) => {
     const names = ["a", "b", "c", "d", "e", "f", "g"];
     using repo = new Repo({
