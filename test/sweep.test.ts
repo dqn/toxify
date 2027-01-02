@@ -306,6 +306,46 @@ test("knows sizes", () => {
     expect(stderr).not.toContain("by themselves");
   });
 
+  const VISITS = `export const seen: string[] = [];
+export const visit = (name: string, keeps: boolean) => {
+  if (keeps) seen.push(name);
+  return name.length;
+};
+export const other = (n: number) => (n > 1 ? "more" : "less");
+`;
+  const visiting = (body: string) =>
+    testOf('import { other, seen, visit } from "./visits.ts";', `${body}\ntest("keeps", () => {\n  visit("ab", true);\n  expect([seen.pop(), other(1)]).toEqual(["ab", "less"]);\n});`);
+  const TRIED = { "3: keeps -> true": "killed", "3: keeps -> false": "killed", "6: > -> >=": "killed", '6: "more" -> ""': "survived" };
+  // The ID is one that a worker has which goes on with a test file after another.
+  const ends = 'if (/^\\d+0\\d+$/.test(process.env.VITEST_WORKER_ID ?? "")) process.kill(process.pid, "SIGKILL");\n';
+  // Each passes as it is, and fails after a change that the first test does not notice.
+  test.for([
+    ["a test", 'test("visits", () => expect(visit("a", false)).toBe(1));\ntest("keeps none", () => expect(seen).toEqual([]));'],
+    [
+      "a test that needs the one before it",
+      'let size = 0;\ntest("visits", () => void (size = visit("a", false)));\ntest("keeps none", () => expect([size, ...seen]).toEqual([1]));',
+    ],
+    ["a test, which no other worker gets to,", `${ends}test("visits", () => expect(visit("a", false)).toBe(1));\ntest("keeps none", () => expect(seen).toEqual([]));`],
+    ["a hook", 'test("visits", () => expect(visit("a", false)).toBe(1));\nbeforeAll(() => () => expect(seen).toEqual([]));'],
+  ] as const)("does not leave a test file out as %s fails for what a change left there", async ([, body], { expect }) => {
+    using repo = new Repo({ "src/visits.ts": VISITS, "src/visits.test.ts": visiting(body) });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/visits.ts"]);
+    expect(stderr).not.toContain("failing without a change");
+    expect(changes(stdout)).toMatchObject(TRIED);
+  });
+
+  test.for([
+    ["", ""],
+    [", also when no other worker gets to its end", ends],
+  ])("leaves a test file out that fails without a change after it tried some%s", async ([, before], { expect }) => {
+    const body = `${before}test("visits", () => expect(visit("a", false)).toBe(1));\ntest("fails", () => expect(other(2)).toBe("less"));`;
+    const own = testOf('import { visit } from "./visits.ts";', 'test("visits", () => expect(visit("ab", true)).toBe(2));');
+    using repo = new Repo({ "src/visits.ts": VISITS, "src/visits.test.ts": visiting(body), "src/own.test.ts": own });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/visits.ts:3-6"]);
+    expect(stderr).toContain("left out, failing without a change: src/visits.test.ts");
+    expect(verdicts(stdout)).toMatchObject({ "src/visits.ts:3": "survived", "src/visits.ts:4": "killed", "src/visits.ts:6": "survived" });
+  });
+
   test("does not take it for noticing a change that a test file fails beside itself", async ({ expect }) => {
     using repo = new Repo({
       "src/size.ts": 'const sizes = new Map([["small", 1], ["large", 5], ["huge", 9]]);\nexport const sizeOf = (name: string) => sizes.get(name);\n',

@@ -104,8 +104,8 @@ const run = (globalThis.__maomao_run ??= {
   makesSure: undefined,
   /** Whether this worker is the first to come to a loop that seems not to end with the change. */
   isFirst: () => true,
-  /** Whether something that a change left behind made a test fail here. */
-  isSpoilt: false,
+  /** Whether any change was on here, which can have left something behind. */
+  hasTried: false,
   /** How much was read of the file where processes note the places that they reach. */
   read: { file: undefined, size: 0 },
   /** Called each time that a loop goes on. Nothing else can end one that waits for nothing. */
@@ -180,6 +180,7 @@ let turn = 0;
 /** Turn on these changes and no others, here and in the processes that start from now on. */
 function turnOn(ids) {
   run.on = new Map(ids.map((id) => [plan.places[id], id]));
+  run.hasTried ||= ids.length > 0;
   run.unsettle();
   run.left = ids.length > 1 ? SHARED.reached : MOST;
   [run.rounds, run.next, run.since, run.used] = [0, 0, performance.now(), computed()];
@@ -545,6 +546,8 @@ class SwitchingRunner extends Runner {
   isShared = false;
   /** Whether no more workers are to join, as one failed beside the others, or without the tests before. */
   isAlone = false;
+  /** Whether it also runs the tests that are over, without a change, as one failed without them. */
+  isWhole = false;
   /** Whether tests were left out here that come before others. */
   hasSkipped = false;
   /** What the first one tried before others joined, which are changes with the test that ran then. */
@@ -569,7 +572,7 @@ class SwitchingRunner extends Runner {
   onBeforeCollect(paths) {
     run.isFirst = (id) => this.endless.has(id) || (new Board("endless-").take(id) && Boolean(this.endless.add(id)));
     // Without isolation, one can have a file after another.
-    Object.assign(this, { isOver: false, numbers: new Map(), before: 0, isShared: false, isAlone: false, hasSkipped: false, done: undefined });
+    Object.assign(this, { isOver: false, numbers: new Map(), before: 0, isShared: false, isAlone: false, isWhole: false, hasSkipped: false, done: undefined });
     Object.assign(this, { finished: [], toldOutside: 0, noticed: [], cost: -performance.now(), spent: 0, used: 0, begun: 0 });
     this.file = paths[0];
     const own = sharing?.boards[`${this.config.name ?? ""} ${this.file}`];
@@ -578,7 +581,7 @@ class SwitchingRunner extends Runner {
       this.progress = new Progress(`${plan.claims}/${own}/progress`);
       while (!this.board.take(`session-${this.before}`)) this.before++;
       this.isShared = this.before > 0;
-      this.isAlone = this.board.has("alone");
+      [this.isAlone, this.isWhole] = ["alone", "whole"].map((name) => this.board.has(name));
       if (this.isShared) this.keepApart();
       else new Board("pool-").take(process.env.VITEST_POOL_ID);
       this.board.put(`by-${worker}`, { before: this.before, pool: process.env.VITEST_POOL_ID });
@@ -600,20 +603,25 @@ class SwitchingRunner extends Runner {
     });
   }
 
-  /** It fails without a change. That is so always, or for what another worker does or an earlier file left, or for
-   *  want of the tests before. */
+  /** It fails without a change. That is so always, or for what another worker does, a change or an earlier file left,
+   *  or for want of the tests before. */
   failBefore(test) {
     this.isOver = true;
     const isJoined = this.board?.has("joined");
-    if (!isJoined && !this.hasSkipped && !(this.board && run.isSpoilt)) {
+    const isSpoilt = this.board !== undefined && run.hasTried;
+    if (!isJoined && !this.hasSkipped && !isSpoilt) {
       note("failing", this.file);
       this.board?.put("over");
     } else if (this.before === 0 && isJoined) {
       note("beside", this.file);
       for (const name of ["alone", "over"]) this.board.put(name);
-    } else if (this.before > 0) {
+    } else if (this.board) {
+      note("stopped", this.file);
+      if (!this.isShared) this.share(test);
       if (test) this.progress.add(`!${test.id}`);
-      this.board.put(isJoined ? "alone" : "over");
+      // A new worker goes on with the test, and when it fails there too, one more that runs those before it as well.
+      if (!isJoined && isSpoilt) return;
+      for (const name of isJoined ? ["alone"] : this.isWhole ? ["over"] : ["alone", "whole"]) this.board.put(name);
       this.doubt(0);
     }
   }
@@ -650,7 +658,7 @@ class SwitchingRunner extends Runner {
       note("start", this.file, run.rounds, this.config.name ?? "");
     } else {
       this.board.put("ready");
-      const first = this.choose();
+      const first = this.isWhole ? 0 : this.choose();
       this.hasSkipped = first > 0;
       beginWith(files, this.numbers, first);
     }
@@ -696,13 +704,15 @@ class SwitchingRunner extends Runner {
     test.retry = 0;
     // Nothing in here can end a process that the test waits for.
     if (test.timeout > 0 && test.timeout < Infinity) note("begin", this.file, test.timeout);
-    this.test = { id: undefined, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, wasHeld: false, held: 0, tried: [], portions: new Map() };
+    const isDone = this.isWhole && this.progress.read().over.has(test.id);
+    this.test = { id: undefined, isDone, step: "before", queue: [], limit: undefined, started: 0, took: 0, rounds: 0, memory: 0, isCut: false, isOnceMore: false, wasHeld: false, held: 0, tried: [], portions: new Map() };
   }
 
   /** Whether no other worker began with the test, or there is much left to help with. */
   isFor(test) {
     const { begun, over } = this.progress.read();
-    if (over.has(test.id) || !begun.has(test.id)) return !over.has(test.id);
+    if (over.has(test.id)) return this.isWhole;
+    if (!begun.has(test.id)) return true;
     const { left = 0, took = 0 } = this.board.look(`c/left-${test.id}`) ?? {};
     return left > took * JOINING + PORTION;
   }
@@ -821,7 +831,7 @@ class SwitchingRunner extends Runner {
       if (plan.waits.includes(this.file) && own.took > WAITS && mayWait()) return this.leaveToOthers(own);
       const within = [...reached].filter((place) => !run.outside.has(place)).flatMap((place) => plan.changes[place] ?? []);
       // With one that gives the same values, the test would run as it just did.
-      own.queue = within.filter((id) => seen.get(id) !== true);
+      own.queue = own.isDone ? [] : within.filter((id) => seen.get(id) !== true);
       if (this.isShared && own.queue.length > 0) await this.learnDone(test);
     } else if (own.step === "change") {
       if (isHeld) own.held++;
@@ -901,7 +911,7 @@ class SwitchingRunner extends Runner {
     note("spoilt", this.file, own.id);
     Object.assign(test.result, { state: "pass", errors: undefined });
     own.step = "over";
-    this.isOver = run.isSpoilt = true;
+    this.isOver = true;
     if (!this.board) return;
     this.board.put(`c/bad-${own.id}`);
     if (!this.isShared) this.share(test, own);
@@ -987,12 +997,13 @@ class SwitchingRunner extends Runner {
 
   async onAfterRunSuite(suite) {
     if ("filepath" in suite) {
-      if (suite.result?.state === "fail") this.failBefore();
+      const isFailing = suite.result?.state === "fail" && !this.isOver;
+      if (isFailing) this.failBefore();
       for (const place of reachedApart()) run.outside.add(place);
       if (this.hasChildren) endLeftovers({ all: false });
       // One that had to stop can have been the last one with something to do.
       const isDone = this.isShared ? [...this.numbers.keys()].every(({ id }) => this.progress.read().over.has(id)) : !this.isOver;
-      if (isDone && !this.board?.has("over")) {
+      if (isDone && !isFailing && !this.board?.has("over")) {
         note("end", this.file, [...run.outside], this.config.name ?? "");
         this.board?.put("over");
       }

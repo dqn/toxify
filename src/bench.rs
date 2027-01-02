@@ -799,7 +799,7 @@ impl Bench {
             };
             let known = std::mem::take(&mut noted);
             let logged = known.clone() + &plan.read();
-            let notes = Notes::read(root, &logged);
+            let mut notes = Notes::read(root, &logged);
             let Sweep { tests, repeats, .. } = match ran {
                 Ran::Done(sweep) => sweep,
                 // Only what had not ended by then is to run again.
@@ -847,6 +847,13 @@ impl Bench {
                 }
                 (swept, done.into_iter().map(|(name, _)| name.clone()).collect())
             } else {
+                let stopped = notes.stopped();
+                if !stopped.is_empty() {
+                    let task = Task { loads: &stopped, whole, doubted: Some(Vec::new()), ..Task::default() };
+                    let (loaded, _) = self.run_loads(state, plan, places, task, &command, options)?;
+                    let names = stopped.iter().map(|load| &load.pair.1);
+                    names.filter(|name| !loaded.unchanged.contains(name)).for_each(|name| notes.leave_out(name));
+                }
                 let beside = notes.beside();
                 let waiting = notes.waiting();
                 doubted = Some(notes.noticed_by(&beside));
@@ -1144,20 +1151,33 @@ impl Bench {
             Load { spare: loading.spare(&pair.0, &pair.1), took, rounds, pair }
         };
         let loads: Vec<Load> = pairs.into_iter().map(load).collect();
-        plan.write(&self.copy.dir, places, Task { every: options.every_failure, loads: &loads, whole, ..Task::default() })?;
-        let took = loads.iter().map(|load| load.took).fold(0.0, f64::max);
-        let names: Vec<String> = loads.into_iter().map(|load| load.pair.1).collect();
-        let names = if plan.reloads.get() { distinct(&names) } else { names };
-        let fits = names.iter().filter_map(|name| loading.reloaded.usual.get(name)).map(|usual| usual.fits).min();
-        let command = Command { tests: Some(names), ..(*command).clone() };
+        let fits = loads.iter().filter_map(|load| loading.reloaded.usual.get(&load.pair.1)).map(|usual| usual.fits).min();
         let options = RunOptions { workers: Some(workers.min(fits.unwrap_or(workers))), ..(*options).clone() };
+        let task = Task { every: options.every_failure, loads: &loads, whole, ..Task::default() };
+        self.run_loads(state, plan, places, task, command, &options)
+    }
+
+    fn run_loads(
+        &self,
+        state: &mut State,
+        plan: &Plan,
+        places: &[Option<usize>],
+        task: Task,
+        command: &Command,
+        options: &RunOptions,
+    ) -> Result<(Notes, Ran<Sweep>)> {
+        let took = task.loads.iter().map(|load| load.took).fold(0.0, f64::max);
+        let names: Vec<String> = task.loads.iter().map(|load| load.pair.1.clone()).collect();
+        let names = if plan.reloads.get() { distinct(&names) } else { names };
+        plan.write(&self.copy.dir, places, task)?;
+        let command = Command { tests: Some(names), ..command.clone() };
         let pace = Pace {
             workers: options.workers.unwrap_or(*WORKERS),
             patience: (took * 10.0) as usize + 15_000,
             usual: took as usize,
             helps: false,
         };
-        let ran = self.run_sweep(state, plan, &pace, None, &command, &options)?;
+        let ran = self.run_sweep(state, plan, &pace, None, &command, options)?;
         Ok((Notes::read(&self.copy.dir, &plan.read()), ran))
     }
 

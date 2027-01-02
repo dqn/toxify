@@ -350,6 +350,8 @@ struct FileNotes {
     started: HashSet<String>,
     ended: HashSet<String>,
     is_failing: bool,
+    /// Whether a worker left it to others as it failed without a change, which can be for what that one did before.
+    is_stopped: bool,
     /// Whether it is to run once more, by one worker: it fails beside itself.
     is_beside: bool,
     /// Whether it is left to workers that share its tests.
@@ -476,6 +478,7 @@ impl Notes {
                 "waits" => notes.waits = true,
                 "untried" => notes.untried.extend(numbers(2)),
                 "failing" => notes.is_failing = true,
+                "stopped" => notes.is_stopped = true,
                 "late" => own.late.extend(number(2)),
                 // One that the file does not reach then says nothing.
                 "passed" if entry[3] == true => own.passed.extend(number(2).map(|id| (id, name))),
@@ -584,6 +587,24 @@ impl Notes {
                 Noticed::Alone(tests.clone())
             };
         }
+    }
+
+    /// The test files that failed without a change, where no other worker got to the end to tell whether they always
+    /// do, to load as they are.
+    pub fn stopped(&self) -> Vec<Load> {
+        let is_open = |notes: &FileNotes| notes.is_stopped && !notes.has_ended() && !notes.is_failing && !notes.is_beside && !notes.waits;
+        let load = |(name, notes): (&String, &FileNotes)| Load {
+            pair: (Vec::new(), name.clone()),
+            spare: HashSet::new(),
+            took: notes.took,
+            rounds: None,
+        };
+        self.files.iter().filter(|(_, notes)| is_open(notes)).map(load).collect()
+    }
+
+    /// Take a test file for one that always fails.
+    pub fn leave_out(&mut self, name: &str) {
+        self.files.entry(name.to_owned()).or_default().is_failing = true;
     }
 
     /// Whether all tests of the file passed without a change.

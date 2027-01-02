@@ -507,19 +507,18 @@ const COMPUTING = Math.ceil(os.availableParallelism() / 2);
 const SESSIONS = { all: 40, after: 12 };
 /** How often to look whether one is needed, in milliseconds. */
 const LOOK_AROUND = 25;
-/** Starts more workers on test files that have much left to try, or whose worker had to stop, while there is room
- *  for them. They tell each other what they do by files of a directory for each test file. */
+/** Starts more workers on test files whose worker had to stop, or, where they may help, that have much left to try,
+ *  while there is room for them. They tell each other what they do by files of a directory for each test file. */
 class Helpers {
   pending = new Set();
   /** Whether the run is over that has each test file once. */
   isLast = false;
 
-  constructor(vitest, specs, { claims, workers, log, plan }) {
+  constructor(vitest, specs, { claims, workers, log, plan, helps }) {
     this.vitest = vitest;
-    Object.assign(this, { claims, log, plan });
+    Object.assign(this, { claims, log, plan, helps });
     const projects = [...new Set(specs.map((spec) => spec.project))];
     this.most = Math.min(workers, ...projects.map(({ config }) => workersOf(config, { workers }) ?? Infinity));
-    if (this.most < 2) return;
     this.files = specs.map((spec, at) => ({ spec, directory: path.join(claims, String(at)), hasLeft: false, count: 1, after: 0, isOver: false }));
     for (const { directory } of this.files) fs.mkdirSync(path.join(directory, "c"), { recursive: true });
     const boards = Object.fromEntries(specs.map((spec, at) => [`${spec.project.config.name ?? ""} ${spec.moduleId}`, at]));
@@ -554,7 +553,7 @@ class Helpers {
       file.isOver = isGone || names.includes("over");
       if (file.isOver) continue;
       if (workers === 0 && file.after < SESSIONS.after) return { file, isJoining: false };
-      if (workers === 0 || !names.includes("busy") || names.includes("alone")) continue;
+      if (workers === 0 || !this.helps || !names.includes("busy") || names.includes("alone")) continue;
       const { spent, cost, left, share, isApart, fits } = JSON.parse(fs.readFileSync(path.join(file.directory, "busy"), "utf8"));
       const rank = left / workers;
       const isWorth = spent > JOIN.spent && rank > cost * JOIN.times && rank > (best?.rank ?? 0);
@@ -616,17 +615,18 @@ class Helpers {
   /** Wait until nothing is left to do. Workers that still load a file then have nothing to try. */
   async end() {
     this.isLast = true;
-    if (this.most < 2) return;
-    for (this.look(); this.pending.size > 0; await new Promise((resolve) => setTimeout(resolve, LOOK_AROUND))) {
+    // One that ended can have left something for a new one.
+    for (this.look(); this.pending.size > 0; this.look()) {
+      await new Promise((resolve) => setTimeout(resolve, LOOK_AROUND));
       const isDone = ({ file: { directory } }) => {
         const names = fs.readdirSync(directory);
         return names.includes("over") && names.filter((name) => name.startsWith("in-")).every((name) => names.includes(name.replace("in-", "out-")));
       };
-      if (![...this.pending].every(isDone)) continue;
+      if (this.pending.size === 0 || ![...this.pending].every(isDone)) continue;
       const ended = [...this.pending].map((one) => one.ended);
       await this.vitest.cancelCurrentRun("keyboard-input").catch(() => {});
       await Promise.all(ended);
-      this.look();
+      this.vitest.isCancelling = false;
     }
   }
 }
@@ -680,7 +680,7 @@ async function sweep({ vitest, tests, early, setups }, request) {
   };
   // Vitest 5 keeps the one that it made first.
   vitest.getSequencer = () => new sequence.sequencer();
-  const helpers = request.helps ? new Helpers(vitest, specs, request) : undefined;
+  const helpers = request.patience || isSpread ? undefined : new Helpers(vitest, specs, request);
   const watching = watch(request, { onOver: () => void vitest.cancelCurrentRun("keyboard-input").catch(() => {}), helpers });
   try {
     await vitest.runTestSpecifications(specs);
