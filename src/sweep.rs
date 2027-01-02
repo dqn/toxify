@@ -614,7 +614,8 @@ impl Notes {
 
     /// The test files that are left to workers that share their tests.
     pub fn waiting(&self) -> Vec<String> {
-        let mut names: Vec<_> = self.files.iter().filter(|(_, notes)| notes.waits && !notes.is_beside).map(|(name, _)| name.clone()).collect();
+        let mut names: Vec<_> =
+            self.files.iter().filter(|(_, notes)| notes.waits && !notes.is_beside).map(|(name, _)| name.clone()).collect();
         names.sort();
         names
     }
@@ -672,7 +673,8 @@ impl Notes {
         let used: Vec<&String> = tests.iter().filter(|name| !failing(name)).collect();
         let of = |(index, place): (usize, &Option<usize>)| {
             let id = index + 1;
-            let noticed = self.files.values().filter(|notes| !notes.is_failing && !notes.is_beside).filter_map(|notes| notes.noticed.get(&id));
+            let noticed =
+                self.files.values().filter(|notes| !notes.is_failing && !notes.is_beside).filter_map(|notes| notes.noticed.get(&id));
             let failures: Vec<Failure> = noticed.flatten().cloned().collect();
             if self.late.contains(&id) {
                 return Noticed::Late;

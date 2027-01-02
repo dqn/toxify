@@ -19,6 +19,7 @@ use crate::files::{is_declaration, is_e2e};
 use crate::functions::lines_around;
 use crate::paths::{is_outside, relative, text as path_text};
 use crate::syntax::{Lines, is_parsed, parses};
+use crate::task::{cores, spread};
 use crate::trials::{Trial, Tried, Verdict, Wanted, chosen, each_of, replacements_in, trials_in};
 use crate::type_lines::type_lines;
 use crate::vitest::require_vitest_by_name;
@@ -142,29 +143,35 @@ fn lines_to_try(asked: &Asked, copy: &Copy, here: &Checkout, committed: Option<B
 fn trials_for(asked: &Asked, copy: &Copy, here: &Checkout, found: &Found) -> Result<Vec<Arc<Trial>>> {
     let Asked { args, replacements, .. } = asked;
     let excluded = excluded_lines(asked, copy, here)?;
-    let mut trials = Vec::new();
-    for (file, wanted) in &found.files {
+    let trials_of = |(file, wanted): &(&String, &Lines)| -> Result<(Vec<Arc<Trial>>, Option<String>)> {
         let bytes = copy.bytes(file)?;
         if bytes.contains(&0) {
-            continue;
+            return Ok((Vec::new(), None));
         }
         let Ok(text) = String::from_utf8(bytes) else {
-            log(format!("not tried, not UTF-8: {file}"));
-            continue;
+            return Ok((Vec::new(), Some(format!("not tried, not UTF-8: {file}"))));
         };
         let none = Lines::new();
-        let excluded = excluded.get(file).unwrap_or(&none);
+        let excluded = excluded.get(*file).unwrap_or(&none);
         let around = if args.has("around") { &(&lines_around(file, &text, wanted) - wanted) - excluded } else { Lines::new() };
-        let lines = wanted - excluded;
+        let lines = *wanted - excluded;
         let with_variants = replacements.is_empty() && !args.has("whole-lines");
-        if with_variants && parses(file, &text) == Some(false) {
-            log(format!("changes inside a line are not tried, the file does not parse: {file}"));
-        }
-        trials.extend(if replacements.is_empty() {
-            trials_in(file, &text, &Wanted { lines, around, moved: found.moved.get(file), with_variants })
+        let is_broken = with_variants && parses(file, &text) == Some(false);
+        let broken = is_broken.then(|| format!("changes inside a line are not tried, the file does not parse: {file}"));
+        let trials = if replacements.is_empty() {
+            trials_in(file, &text, &Wanted { lines, around, moved: found.moved.get(*file), with_variants })
         } else {
             replacements_in(file, &text, &(&lines | &around), replacements)
-        });
+        };
+        Ok((trials, broken))
+    };
+    // Replacements log what they leave out, in the order of the files.
+    let workers = if replacements.is_empty() { cores() } else { 1 };
+    let mut trials = Vec::new();
+    for of_file in spread(&found.files.iter().collect::<Vec<_>>(), workers, trials_of) {
+        let (found, message) = of_file?;
+        message.into_iter().for_each(log);
+        trials.extend(found);
     }
     let trials = match &asked.again {
         Some((file, ids)) => still_there(&trials, ids, file, &found.label)?,

@@ -5,7 +5,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{JSXExpression, JSXExpressionContainer, Program, Statement, TSModuleReference};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser, ParserReturn};
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 
 use crate::edit::Edit;
 use crate::paths::{normalize, text as path_text};
@@ -94,10 +94,17 @@ pub fn line_at(starts: &[usize], offset: usize) -> usize {
     starts.partition_point(|start| *start <= offset)
 }
 
+fn kind_of(file: &str) -> SourceType {
+    SourceType::from_path(Path::new(file).file_name().unwrap_or_default()).unwrap_or_default()
+}
+
 fn read<'a>(allocator: &'a Allocator, file: &str, text: &'a str) -> ParserReturn<'a> {
-    let name = Path::new(file).file_name().unwrap_or_default();
+    read_as(allocator, kind_of(file), text)
+}
+
+fn read_as<'a>(allocator: &'a Allocator, kind: SourceType, text: &'a str) -> ParserReturn<'a> {
     let options = ParseOptions { enable_ident_hashes: false, ..ParseOptions::default() };
-    Parser::new(allocator, text, SourceType::from_path(name).unwrap_or_default()).with_options(options).parse()
+    Parser::new(allocator, text, kind).with_options(options).parse()
 }
 
 /// The syntax tree of a JavaScript or TypeScript file, or None when it does not parse, or is in another
@@ -139,11 +146,71 @@ const WORTH_A_THREAD: usize = 200_000;
 
 /// Whether the file, which has a parser, still parses with each edit by itself.
 pub fn parses_with(file: &str, text: &str, edits: &[&Edit]) -> Vec<bool> {
-    let workers = (edits.len() * text.len() / WORTH_A_THREAD).clamp(1, cores());
-    spread_with(edits, workers, Allocator::default, |allocator, edit| {
+    let statements = if edits.len() > 1 { statements_of(file, text) } else { Vec::new() };
+    let kind = kind_of(file);
+    let parts: Vec<(&Edit, Option<Part>)> = edits.iter().map(|edit| (*edit, Part::around(edit, &statements, text, kind))).collect();
+    let length = parts.iter().map(|(_, part)| part.as_ref().map_or(text.len(), |part| part.end - part.start)).sum::<usize>();
+    spread_with(&parts, (length / WORTH_A_THREAD).clamp(1, cores()), Allocator::default, |allocator, (edit, part)| {
+        allocator.reset();
+        if part.as_ref().is_some_and(|part| part.parses_with(edit, allocator, text)) {
+            return true;
+        }
         allocator.reset();
         parse(allocator, file, &edit.apply(text)).is_some()
     })
+}
+
+/// Where the statements of a file are that are in no other one, each with whether it imports or exports something.
+fn statements_of(file: &str, text: &str) -> Vec<(Span, bool)> {
+    let allocator = Allocator::default();
+    let is_of_module = |statement: &Statement| {
+        matches!(
+            statement,
+            Statement::ImportDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+        )
+    };
+    let of = |program: Program| program.body.iter().map(|statement| (statement.span(), is_of_module(statement))).collect();
+    parse(&allocator, file, text).map(of).unwrap_or_default()
+}
+
+/// The statements that an edit is in, with the one before them and the one after.
+struct Part {
+    start: usize,
+    end: usize,
+    /// Where the one after starts.
+    next: usize,
+    kind: SourceType,
+}
+
+impl Part {
+    /// None when it is not smaller than the text, or when the text can be something else than a module with the edit.
+    fn around(edit: &Edit, statements: &[(Span, bool)], text: &str, kind: SourceType) -> Option<Self> {
+        let first = statements.partition_point(|(span, _)| (span.end as usize) < edit.start);
+        let after = statements.partition_point(|(span, _)| span.start as usize <= edit.end);
+        let (next, _) = statements.get(after)?;
+        let is_module = || statements[..first].iter().chain(&statements[after..]).any(|(_, is_of_module)| *is_of_module);
+        let kind = match kind.is_unambiguous() {
+            true if !is_module() => return None,
+            true => kind.with_module(true),
+            false => kind,
+        };
+        // How the one before ends can depend on what comes then.
+        let start = first.checked_sub(1).map_or(0, |before| statements[before].0.start as usize);
+        let part = Self { start, end: next.end as usize, next: next.start as usize, kind };
+        (part.end - part.start < text.len()).then_some(part)
+    }
+
+    /// Whether the text parses with the edit, as far as this part tells: when the statement after starts where it
+    /// did, what follows is read as before.
+    fn parses_with(&self, edit: &Edit, allocator: &Allocator, text: &str) -> bool {
+        let edited = [&text[self.start..edit.start], &edit.to, &text[edit.end..self.end]].concat();
+        let next = self.next - self.start + edit.to.len() - (edit.end - edit.start);
+        let read = read_as(allocator, self.kind, &edited);
+        read.diagnostics.is_empty() && read.program.body.iter().any(|statement| statement.span().start as usize == next)
+    }
 }
 
 /// Whether a JavaScript or TypeScript file imports another, going by the names it imports from.
@@ -187,6 +254,22 @@ mod tests {
         assert_eq!(empty("a.ts", "a(\n  { /* two */ },\n  // three\n);\n"), [3, 5]);
         assert_eq!(empty("a.sh", "#!/bin/sh\n# two\necho '#'\n"), [2, 4]);
         assert_eq!(empty("a.txt", "# one\n// two\n"), [3]);
+    }
+
+    #[test]
+    fn tells_for_each_edit_whether_the_whole_file_parses_with_it() {
+        let code = "import a from 'a';\nconst b = `${a}`;\nb\n(a);\nif (a) {\n  b();\n} else {\n  a();\n}\nexport { b };\nfoo();\n";
+        let awaiting = "await 1;\nfoo();\nexport {};\nbar();\n";
+        let script = "foo();\nvar await = 1;\nawait;\nbar();\n";
+        for (file, text) in [("a.ts", code), ("a.mjs", code), ("a.js", awaiting), ("a.js", script), ("a.cjs", script), ("a.tsx", code)] {
+            let to = ["", "{", "}", "/*", "`", "(", ";", "=>", "await ", "'"];
+            let places = (0..text.len()).flat_map(|start| [0, 1, 5, 20].map(|length| (start, (start + length).min(text.len()))));
+            let edits: Vec<Edit> = places.flat_map(|(start, end)| to.map(|to| Edit::new(start, end, to))).collect();
+            let parsing = parses_with(file, text, &edits.iter().collect::<Vec<_>>());
+            for (edit, parsing) in edits.iter().zip(parsing) {
+                assert_eq!(parsing, parses(file, &edit.apply(text)).unwrap(), "{file} {edit:?}: {}", edit.apply(text));
+            }
+        }
     }
 
     #[test]

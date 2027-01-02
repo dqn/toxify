@@ -669,7 +669,8 @@ impl Bench {
             if vitest.reads(file, &[self.copy.read(file)?])?[0] {
                 continue;
             }
-            let is_own = |index: &usize| switching.places[*index].is_some() && !switching.is_whole(*index) && trials[*index].line.file == *file;
+            let is_own =
+                |index: &usize| switching.places[*index].is_some() && !switching.is_whole(*index) && trials[*index].line.file == *file;
             let own: Vec<&Arc<Trial>> = (0..trials.len()).filter(is_own).map(|index| &trials[index]).collect();
             let texts: Vec<String> = own.iter().map(|trial| trial.mutated()).collect();
             let reads = vitest.reads(file, &texts)?;
@@ -812,7 +813,8 @@ impl Bench {
             let with_tests = |tests: Vec<String>| Command { tests: Some(tests), ..command.clone() };
             let (mut swept, done): (_, Vec<String>) = if spread.is_some() {
                 let shared = |name: &String| notes.sum_up_spread(&open, std::slice::from_ref(name)).filter(|_| repeats && !has_written);
-                let (done, apart): (Vec<_>, Vec<_>) = tests.iter().map(|name| (name, shared(name))).partition(|(_, shared)| shared.is_some());
+                let (done, apart): (Vec<_>, Vec<_>) =
+                    tests.iter().map(|name| (name, shared(name))).partition(|(_, shared)| shared.is_some());
                 if !apart.is_empty() {
                     left.push((with_tests(apart.into_iter().map(|(name, _)| name.clone()).collect()), Way::Apart));
                 }
@@ -1310,7 +1312,8 @@ impl Bench {
         let workers = self.workers_for(command, options.workers);
         let request =
             RunRequest { changed, tests: command.tests.clone(), every_failure: options.every_failure, workers, ..RunRequest::default() };
-        let limits = Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration), ..Limits::default() };
+        let limits =
+            Limits { time: options.timeout.map(duration), cpu: self.cpu_limit(command, options).map(duration), ..Limits::default() };
         let Some((_, vitest)) = &state.kept else { return Ok(Ran::Impossible) };
         let started = Instant::now();
         let answer = vitest.run(&request, limits)?;
