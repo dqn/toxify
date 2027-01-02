@@ -68,6 +68,8 @@ const run = (globalThis.__maomao_run ??= {
   isEndless: false,
   /** Whether something that a change left behind made a test fail here. */
   isSpoilt: false,
+  /** How much was read of the file where processes note the places that they reach. */
+  read: { file: undefined, size: 0 },
   /** Called each time that a loop goes on. Nothing else can end one that waits for nothing. */
   go() {
     if (++this.rounds < this.next) return;
@@ -130,13 +132,17 @@ const isLate = () => run.isEndless;
 
 /** Where the processes that this worker starts note the places that they reach. */
 const apart = `${plan.log}-${worker}`;
+const sizeOfApart = () => fs.statSync(apart, { throwIfNoEntry: false })?.size ?? 0;
+if (run.read.file !== apart) run.read = { file: apart, size: sizeOfApart() };
 
 /** The places that they reached since the last call. */
 function reachedApart() {
-  if (!fs.existsSync(apart)) return [];
-  // One can note more meanwhile.
-  fs.renameSync(apart, `${apart}-read`);
-  const places = fs.readFileSync(`${apart}-read`, "utf8").split("\n").filter(Boolean).map(Number);
+  // The file stays, as a process can have opened it and not written to it yet.
+  if (sizeOfApart() === run.read.size) return [];
+  const text = fs.readFileSync(apart, "latin1");
+  const added = text.slice(run.read.size, text.lastIndexOf("\n") + 1);
+  run.read.size += added.length;
+  const places = added.split("\n").filter(Boolean).map(Number);
   for (const place of places) if (whole.has(place)) note("outside", place);
   return places;
 }

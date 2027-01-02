@@ -118,6 +118,25 @@ test("says both", async () => {
 });`,
   );
 
+  test("sees what a process reaches that takes a while to tell", { timeout: 120_000 }, async ({ expect }) => {
+    using repo = new Repo({ "src/main.ts": "" });
+    repo.commit({
+      "slow.mjs": `import fs from "node:fs";
+fs.appendFileSync = (file, text) => {
+  const to = fs.openSync(file, "a");
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  fs.writeSync(to, text);
+  fs.closeSync(to);
+};
+`,
+      "src/main.ts": STEPS,
+      "src/main.test.ts": processes(1100).replace('["src/main.ts"]', '["--import", "./slow.mjs", "src/main.ts"]'),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD", "--exclude", "slow.mjs"]);
+    expect(stderr.includes("over many workers")).toBe(WORKERS > 1);
+    expect(verdicts(stdout)).toEqual({ "src/main.ts:1": "killed" });
+  });
+
   test("spreads only those that take long, and keeps what the others said", { timeout: 120_000 }, async ({ expect }) => {
     for (const wait of [1100, 0]) {
       using repo = new Repo({ "src/main.ts": "" });

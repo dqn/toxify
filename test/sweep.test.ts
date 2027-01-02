@@ -301,7 +301,7 @@ test("knows sizes", () => expect(${JSON.stringify(names)}.map(sizeOf)).toEqual([
     repo.write({
       "src/wait.test.ts": testOf(
         'import { appendFileSync } from "node:fs";\nimport { wait } from "./wait.ts";',
-        `test("waits", async () => {\n  appendFileSync(${JSON.stringify(runs)}, "x");\n  expect(await wait(1500)).toBe(8);\n});`,
+        `test("waits", async () => {\n  appendFileSync(${JSON.stringify(runs)}, "x");\n  expect(await wait(4000)).toBe(8);\n});`,
       ),
     });
     const { stdout } = await repo.run(["run", "--json", "src/wait.ts:2-9", "--sub-literal", " = 0", "--to", ' = "0"', "--", "vitest", "run"]);
