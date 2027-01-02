@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 
 use crate::errors::Result;
@@ -551,7 +551,7 @@ impl Notes {
             let (id, Noticed::Unsure(tests)) = (index + 1, &mut *noticed) else { continue };
             tests.retain(|name| !self.unreached.contains(&(id, name.clone())));
             let is_over = tests.is_empty();
-            let failures = in_order(self.files.values().flat_map(|notes| notes.noticed.get(&id)).flatten().cloned().collect());
+            let failures = distinct(self.files.values().flat_map(|notes| notes.noticed.get(&id)).flatten());
             if self.late.contains(&id) {
                 *noticed = Noticed::Late;
             } else if !failures.is_empty() && !ran_out_of_time(&failures) {
@@ -567,7 +567,7 @@ impl Notes {
     pub fn add_loaded(&self, changes: &mut [Noticed], places: &[Option<usize>], has_ended: bool) {
         for (index, noticed) in changes.iter_mut().enumerate() {
             let (id, Noticed::Unsure(tests)) = (index + 1, &*noticed) else { continue };
-            let failures = in_order(self.files.values().flat_map(|notes| notes.noticed.get(&id)).flatten().cloned().collect());
+            let failures = distinct(self.files.values().flat_map(|notes| notes.noticed.get(&id)).flatten());
             let is_apart = places[index].is_none_or(|place| self.apart.contains(&place));
             *noticed = if self.late.contains(&id) {
                 Noticed::Late
@@ -662,11 +662,11 @@ impl Notes {
         }
         let of = |(index, place): (usize, &Option<usize>)| {
             let id = index + 1;
-            let failures: Vec<Failure> = files.iter().flat_map(|(_, notes)| notes.failures(id)).cloned().collect();
+            let failures = distinct(files.iter().flat_map(|(_, notes)| notes.failures(id)));
             if self.late.contains(&id) {
                 return Noticed::Late;
             } else if !failures.is_empty() {
-                return Noticed::By(in_order(failures));
+                return Noticed::By(failures);
             }
             let Some(place) = place.filter(|place| !self.apart.contains(place)) else { return Noticed::Alone(tests.to_vec()) };
             let reaches: Vec<_> = files.iter().map(|(name, notes)| (*name, notes.reaches(id, place))).collect();
@@ -689,11 +689,11 @@ impl Notes {
             let id = index + 1;
             let noticed =
                 self.files.values().filter(|notes| !notes.is_failing && !notes.is_beside).filter_map(|notes| notes.noticed.get(&id));
-            let failures: Vec<Failure> = noticed.flatten().cloned().collect();
+            let failures = distinct(noticed.flatten());
             if self.late.contains(&id) {
                 return Noticed::Late;
             } else if !failures.is_empty() {
-                return Noticed::By(in_order(failures));
+                return Noticed::By(failures);
             }
             let Some(place) = place.filter(|place| repeats && !self.apart.contains(place)) else {
                 return Noticed::Alone(used.iter().map(|name| (*name).clone()).collect());
@@ -732,6 +732,11 @@ impl Notes {
     }
 }
 
+/// Each of them once, since several workers can notice the same.
+fn distinct<'a>(failures: impl Iterator<Item = &'a Failure>) -> Vec<Failure> {
+    in_order(failures.collect::<IndexSet<_>>().into_iter().cloned().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +759,18 @@ mod tests {
         assert!(matches!(&found[0], Noticed::Unsure(tests) if tests[..] == ["all.test.ts", "one.test.ts", "quick.test.ts"]), "{found:?}");
         assert!(matches!(&found[1], Noticed::Unsure(tests) if tests[..] == ["one.test.ts"]), "{found:?}");
         assert!(matches!(found[2], Noticed::Not { is_reached: false }), "{found:?}");
+    }
+
+    #[test]
+    fn tells_once_of_what_two_workers_noticed() {
+        let log = r#"["test","/copy/one.test.ts",10,[1]]
+["noticed","/copy/one.test.ts",1,{"line":6,"name":"clamp","message":"no"}]
+["noticed","/copy/one.test.ts",1,{"line":9,"name":"clamp","message":"no"}]
+["noticed","/copy/one.test.ts",1,{"line":6,"name":"clamp","message":"no"}]
+["end","/copy/one.test.ts",[]]
+"#;
+        let found = swept(log, &[Some(1)]);
+        assert!(matches!(&found[0], Noticed::By(failures) if failures.iter().map(|one| one.line).eq([6, 9])), "{found:?}");
     }
 
     #[test]

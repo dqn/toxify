@@ -71,7 +71,7 @@ impl Report {
 }
 
 /// A test that failed, or a test file that did not load, which has no line and no name.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Failure {
     pub file: String,
     pub line: usize,
