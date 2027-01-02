@@ -137,6 +137,9 @@ const isLate = () => run.isEndless;
 /** What a process notes that had to end a loop. */
 const ENDLESS = "endless";
 
+// A Node that a test starts again and again takes half as long when it finds what the one before compiled.
+if (!process.env.NODE_DISABLE_COMPILE_CACHE) process.env.NODE_COMPILE_CACHE ||= `${plan.claims}/compiled`;
+
 /** Where the processes that this worker starts note the places that they reach. */
 const apart = `${plan.log}-${worker}`;
 const sizeOfApart = () => fs.statSync(apart, { throwIfNoEntry: false })?.size ?? 0;
@@ -869,7 +872,7 @@ class SwitchingRunner extends Runner {
     const isApart = this.hasChildren || plan.waits.includes(this.file);
     const share = Math.max(this.used / this.spent, isApart ? 1 : 0);
     const about = { begun: this.before === 0 ? this.begun : 0, test: this.before === 0 ? test?.id : undefined };
-    this.board.put("busy", { ...about, spent: this.spent, cost: this.cost + STARTING, left: left + (this.spent * open) / this.begun, share, fits: roomForMore() });
+    this.board.put("busy", { ...about, spent: this.spent, cost: this.cost + STARTING, left: left + (this.spent * open) / this.begun, share, isApart, fits: roomForMore() });
   }
 
   /** Whether it is for this worker to try the change with the test. */

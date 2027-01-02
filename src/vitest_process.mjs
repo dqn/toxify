@@ -508,10 +508,11 @@ class Helpers {
       if (file.isOver) continue;
       if (workers === 0 && file.after < SESSIONS.after) return { file, isJoining: false };
       if (workers === 0 || !names.includes("busy") || names.includes("alone")) continue;
-      const { spent, cost, left, share, fits } = JSON.parse(fs.readFileSync(path.join(file.directory, "busy"), "utf8"));
+      const { spent, cost, left, share, isApart, fits } = JSON.parse(fs.readFileSync(path.join(file.directory, "busy"), "utf8"));
       const rank = left / workers;
       const isWorth = spent > JOIN.spent && rank > cost * JOIN.times && rank > (best?.rank ?? 0);
-      if (isWorth && running < Math.min(fits, COMPUTING / share)) best = { file, isJoining: true, rank };
+      // What short processes compute goes to all cores.
+      if (isWorth && running < Math.min(fits, isApart ? this.most : COMPUTING / share)) best = { file, isJoining: true, rank };
     }
     return best;
   }

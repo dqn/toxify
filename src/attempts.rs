@@ -374,12 +374,7 @@ impl Attempts {
             // The lines, and then the parts of those that turned out to be noticed. What is left of both goes
             // into new workers at once, which takes as long as the longest of them.
             let mut staying: HashSet<usize> = HashSet::new();
-            for round in 0.. {
-                // What the type check finds wrong has parts to load. Each round for a few of them takes longer than
-                // to wait for all.
-                if round == 2 {
-                    self.pool.check_until(&passed(found), &AtomicBool::new(false))?;
-                }
+            for _ in 0..2 {
                 to_load = self.to_load(trials, found);
                 to_load.retain(|trial| staying.insert(address(trial)));
                 if to_load.is_empty() {
@@ -389,6 +384,8 @@ impl Attempts {
             }
             self.load(command, (&self.to_load(trials, found), &passed(found)), found, (swept, &mut reloaded), Loads::New)?;
         }
+        // What the type check finds wrong has parts to load too. They all go at once, as each round takes long.
+        self.pool.check_until(&passed(found), &AtomicBool::new(false))?;
         // The parts of the lines that only turned out to be noticed there.
         self.load(command, (&self.to_load(trials, found), &passed(found)), found, (swept, &mut reloaded), Loads::Both)
     }
