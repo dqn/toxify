@@ -684,7 +684,7 @@ class SwitchingRunner extends Runner {
     const quiet = Math.max(own.isOnceMore ? QUIET.again : QUIET.first, own.took * PATIENCE.times);
     const giveUpQuiet = () => {
       own.wasHeld = !staysInside();
-      giveUp(`Test timed out in ${Math.round(performance.now() - own.started)}ms, with nothing left to wait for.`);
+      giveUp(quietAfter(own.started));
     };
     const stopLooking = isChanged ? whenQuiet(quiet, giveUpQuiet) : () => {};
     try {
@@ -928,6 +928,36 @@ const withPatience = (config, ms) => {
   return { ...config, testTimeout: longer(config.testTimeout), hookTimeout: longer(config.hookTimeout) };
 };
 
+/** Whether what this worker waited for had to be ended since the last call. */
+function wasEnded() {
+  const mark = `${plan.claims}/ended-${worker}`;
+  const isThere = fs.existsSync(mark);
+  if (isThere) fs.rmSync(mark);
+  return isThere;
+}
+
+/** What a test that is given up for that says of how long it took. */
+const quietAfter = (since) => `Test timed out in ${Math.round(performance.now() - since)}ms, with nothing left to wait for.`;
+
+/** Gives a test up that has nothing left to wait for with the changes that are on. */
+class LoadedRunner extends Runner {
+  async runTask(test) {
+    const body = Runner.getTestFn(test);
+    if (run.on.size === 0) return body();
+    const since = performance.now();
+    let stopLooking;
+    const quiet = new Promise((_, reject) => {
+      // Several changes are tried apart then, so that giving up too soon costs little.
+      stopLooking = whenQuiet(run.on.size > 1 ? QUIET.first : QUIET.again, () => reject(new Error(quietAfter(since))));
+    });
+    try {
+      return await Promise.race([body(), quiet]);
+    } finally {
+      stopLooking();
+    }
+  }
+}
+
 /** Waits until the workers are there that load the file as it is at the same time, to see whether it passes beside
  *  itself, as it tells nothing when one of them does so after the other. Returns whether they are. `first` is how
  *  many load it before that. */
@@ -944,7 +974,7 @@ async function meet(file, project, { first = 0 } = {}) {
 
 /** Runs a test file with changes turned on from the start: one that the loading of the file can reach, or
  *  several at once that its tests pass with one by one. */
-class LoadingRunner extends Runner {
+class LoadingRunner extends LoadedRunner {
   file = "";
   ids = [];
   /** The tests to leave out. */
@@ -956,6 +986,9 @@ class LoadingRunner extends Runner {
   isNoticed = false;
   /** Whether the others loaded the file as it is at the same time, if any were to. */
   hasMet = true;
+  /** What this took to load, and where it tells that this says nothing, so that it loads once more. */
+  claimed;
+  held;
 
   async onBeforeCollect(paths) {
     this.file = paths[0];
@@ -982,7 +1015,9 @@ class LoadingRunner extends Runner {
       const open = ids.filter(isOpen);
       if (file !== this.file || (ids.length > 0 && open.length === 0)) continue;
       try {
-        fs.closeSync(fs.openSync(`${plan.claims}/${index}-${encodeURIComponent(this.config.name ?? "")}`, "wx"));
+        const name = `${index}-${encodeURIComponent(this.config.name ?? "")}`;
+        fs.closeSync(fs.openSync(`${plan.claims}/${name}`, "wx"));
+        [this.claimed, this.held] = [`${plan.claims}/${name}`, `${plan.claims}/held-${name}`];
         // It loads the code too, which the time is not known of.
         [this.spare, this.usual] = [spare, { took: rounds === null ? Infinity : took + LOADING, rounds: rounds ?? 0, most: took * 10 + 15_000 }];
         return open;
@@ -994,6 +1029,11 @@ class LoadingRunner extends Runner {
   notice(test, error) {
     if (this.isOver) return;
     this.isNoticed = true;
+    if (!fs.existsSync(this.held) && wasEnded()) {
+      this.isOver = true;
+      fs.writeFileSync(this.held, JSON.stringify({ claim: this.claimed, file: this.file, project: this.config.name ?? "" }));
+      return;
+    }
     this.isOver = !plan.every;
     const [id, ...others] = this.ids;
     // Any of them can be why, or none.
@@ -1073,7 +1113,7 @@ class Surroundings {
 
 /** Loads a test file once more in a worker that loaded it before, with one change on or with none, and
  *  tells what came of it. */
-class OnceMoreRunner extends Runner {
+class OnceMoreRunner extends LoadedRunner {
   /** The changes that are on, the tests to leave out, and how many of the others to run. */
   ids = [];
   spare = [];
@@ -1292,7 +1332,13 @@ class ReloadingRunner extends Runner {
     }
   }
 
-  async load(file, { ids, spare, usual, patience, most = Infinity }) {
+  async load(file, options) {
+    wasEnded();
+    const found = await this.loadOnce(file, options);
+    return found.failure && wasEnded() ? this.loadOnce(file, options) : found;
+  }
+
+  async loadOnce(file, { ids, spare, usual, patience, most = Infinity }) {
     const { vi } = vitest;
     const state = globalThis.__vitest_worker__;
     vi.useRealTimers();

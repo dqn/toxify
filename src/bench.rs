@@ -791,7 +791,7 @@ impl Bench {
                 ..Task::default()
             };
             plan.write(root, &open, task)?;
-            let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: 0, helps: matches!(way, Way::Together) };
+            let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: 0, usual: 0, helps: matches!(way, Way::Together) };
             let ran = if command.tests.as_ref().is_some_and(Vec::is_empty) {
                 Ran::Done(Sweep { tests: Vec::new(), repeats: true, is_outdated: false })
             } else {
@@ -1136,7 +1136,12 @@ impl Bench {
         let fits = names.iter().filter_map(|name| loading.reloaded.usual.get(name)).map(|usual| usual.fits).min();
         let command = Command { tests: Some(names), ..(*command).clone() };
         let options = RunOptions { workers: Some(workers.min(fits.unwrap_or(workers))), ..(*options).clone() };
-        let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: (took * 10.0) as usize + 15_000, helps: false };
+        let pace = Pace {
+            workers: options.workers.unwrap_or(*WORKERS),
+            patience: (took * 10.0) as usize + 15_000,
+            usual: took as usize,
+            helps: false,
+        };
         let ran = self.run_sweep(state, plan, &pace, None, &command, &options)?;
         Ok((Notes::read(&self.copy.dir, &plan.read()), ran))
     }

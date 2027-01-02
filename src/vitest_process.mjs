@@ -357,6 +357,10 @@ const UNCHANGED = 60_000;
 /** How often to end what a worker waits for before this process ends. */
 const MOST_ENDED = 5;
 
+/** After how long to do so while a test file loads with changes on: after so many times what the longest one takes
+ *  without them, and so many milliseconds. Several changes at once are tried apart then, which changes no verdict. */
+const AWAITED = { alone: { times: 3, more: 3000 }, together: { times: 1.5, more: 1000 } };
+
 /** End the processes that the last test of the worker started, and those that they did. One that hangs, which can
  *  be for the system's sake, keeps a worker that waits for it from ending it itself. Returns whether there was any. */
 function endAwaited(log, worker) {
@@ -398,7 +402,7 @@ function processes() {
 /** End this process once a test has gone on for too long with a change on, which nothing in its worker
  *  can end, and call `onOver` once nothing is left to do for the tests that workers share. Before that, end
  *  what the worker waits for. The function it returns stops watching. */
-function watch({ log, patience, spread }, onOver) {
+function watch({ log, claims, patience, usual, spread }, onOver) {
   const files = new Map();
   /** How long each shared test takes, and which files are done. */
   const [shared, over] = [new Map(), new Set()];
@@ -431,11 +435,20 @@ function watch({ log, patience, spread }, onOver) {
     const limitOf = ({ name, number, test, took }) =>
       test === undefined ? (patience ? patience + (isUnchanged(number) ? UNCHANGED : 0) : 5000 + 10 * took) : SHARED + 10 * (test === "load" ? 0 : (shared.get(`${name} ${test}`) ?? Infinity));
     const isLate = (one) => one.kind === "try" && now - one.since > limitOf(one);
-    // A test that begins without a change tells its own limit.
-    const mostOf = (one) => (one.kind === "begin" ? one.number * 1.5 : one.kind === "try" && one.test === undefined ? limitOf(one) / 2 : Infinity);
+    const mostOf = (one) => {
+      // A test that begins without a change tells its own limit.
+      if (one.kind === "begin") return one.number * 1.5;
+      if (one.kind !== "try" || one.test !== undefined) return Infinity;
+      // What fails for that in a load is loaded again, so that it need not wait for long.
+      if (!patience) return limitOf(one) / 2;
+      const { times, more } = String(one.number).includes(",") ? AWAITED.together : AWAITED.alone;
+      return usual * times + more;
+    };
     for (const one of files.values()) {
       if (one.ended >= MOST_ENDED || now - one.since <= mostOf(one)) continue;
-      if (endAwaited(log, one.worker)) [one.since, one.ended] = [now, one.ended + 1];
+      if (!endAwaited(log, one.worker)) continue;
+      [one.since, one.ended] = [now, one.ended + 1];
+      fs.writeFileSync(path.join(claims, `ended-${one.worker}`), "");
     }
     const late = [...files.values()].filter(isLate);
     // It is null for several changes at once, which are then tried one by one.
@@ -606,6 +619,12 @@ async function sweep({ vitest, tests, early, setups }, request) {
   try {
     await vitest.runTestSpecifications(specs);
     await helpers?.end();
+    // What a worker waited for had to be ended, which can be for the system's sake. Those loads are free again.
+    const held = fs.readdirSync(request.claims).filter((name) => name.startsWith("held-"));
+    const again = held.map((name) => JSON.parse(fs.readFileSync(path.join(request.claims, name), "utf8")));
+    for (const { claim } of again) fs.rmSync(claim);
+    const specOf = ({ file, project }) => specs.find((spec) => spec.moduleId === file && (spec.project.config.name ?? "") === project);
+    if (again.length > 0) await vitest.runTestSpecifications(again.map(specOf));
   } finally {
     stop();
     helpers?.stop();

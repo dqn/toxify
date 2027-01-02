@@ -296,8 +296,11 @@ pub fn read_run(out: &Path, root: &Path) -> Result<Option<(Vec<Failure>, usize)>
     Ok(Some((in_order(unloaded.chain(failed).collect()), ran)))
 }
 
+/// Whether nothing else failed, which can be for what runs beside the tests. That a test has nothing left to wait for
+/// is not.
 pub fn ran_out_of_time(failed: &[Failure]) -> bool {
-    !failed.is_empty() && failed.iter().all(|failure| TIMED_OUT.is_match(&failure.message))
+    let is_slow = |message: &str| TIMED_OUT.is_match(message) && !message.contains("with nothing left to wait for");
+    !failed.is_empty() && failed.iter().all(|failure| is_slow(&failure.message))
 }
 
 /// Test files end in any order.

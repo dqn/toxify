@@ -49,6 +49,8 @@ pub struct Pace {
     pub workers: usize,
     /// How long a test file may take with a change on, in milliseconds, or 0 to go by what it took.
     pub patience: usize,
+    /// How long the longest of the files takes without a change then, in milliseconds.
+    pub usual: usize,
     /// Whether those that have nothing left to do may join others on their test files.
     pub helps: bool,
 }
@@ -65,6 +67,7 @@ struct SweepRequest {
     workers: usize,
     /// How long a test file may take with a change on, in milliseconds, or 0 to go by what it took.
     patience: usize,
+    usual: usize,
     /// The test files whose tests many workers share, and how many workers that can be for each.
     spread: Vec<String>,
     copies: usize,
@@ -274,6 +277,7 @@ impl KeptVitest {
             log: plan.log().to_owned(),
             workers: pace.workers,
             patience: pace.patience,
+            usual: pace.usual,
             helps: pace.helps,
             spread: spread.map_or_else(Vec::new, |spread| self.absolute(&spread.names)),
             copies: spread.map_or(0, Spread::most),
