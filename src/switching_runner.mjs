@@ -122,7 +122,7 @@ let turn = 0;
 function turnOn(ids) {
   run.on = new Map(ids.map((id) => [plan.places[id], id]));
   run.unsettle();
-  run.left = MOST;
+  run.left = ids.length > 1 ? SHARED.reached : MOST;
   [run.rounds, run.next, run.since, run.isEndless] = [0, ROUNDS.look, performance.now(), false];
   process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn]);
 }
@@ -274,8 +274,9 @@ const MOST = 1e6;
 /** How much more often than without a change the loops of a test may go on once it also takes longer, in
  *  milliseconds, and how often to look at the time. */
 const ROUNDS = { times: 10, more: 1e5, ms: 100, look: 1e4 };
-/** Several changes at once can make a test take much longer than any of them does, and are then tried apart. */
-const SHARED = { times: 1.5, rounds: 2 };
+/** Several changes at once can make a test take much longer than any of them does, and are then tried apart. So
+ *  giving up too soon costs little. */
+const SHARED = { times: 1.5, rounds: 2, reached: 1e5 };
 turnOn([]);
 
 const failureOf = (test, error) => ({ line: test?.location?.line ?? 0, name: nameOf(test), message: String(error?.stack || error?.message || error) });

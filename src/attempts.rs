@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::batch::{Batch, split};
-use crate::bench::{Before, Bench, Command, Judged, Known, Ran, RunOptions, Shared};
+use crate::bench::{Before, Bench, Command, Judged, Known, Loads, Ran, Reloaded, RunOptions, Shared};
 use crate::child::Runner;
 use crate::copy::Copy;
 use crate::errors::{Error, Result, log};
@@ -230,7 +230,7 @@ impl Attempts {
         let open = each.iter().enumerate().filter(|(index, trial)| is_open.contains(index) && !self.is_worse(trial));
         let lines: Vec<_> = open.filter(|(_, trial)| trial.line.change.is_none()).map(|(_, trial)| Arc::clone(trial)).collect();
         let known = lines.iter().map(|trial| found[&address(trial)].clone()).collect();
-        let loaded = bench.load(command, &lines, known, &swept, &options)?;
+        let loaded = bench.load(command, &lines, known, (&swept, &mut Reloaded::default()), Loads::Both, &options)?;
         found.extend(lines.iter().map(address).zip(loaded));
         Ok(Some((swept, found)))
     }
@@ -328,20 +328,31 @@ impl Attempts {
         to_check.retain(|trial| !matches!(found[&address(trial)], Noticed::By(_) | Noticed::Late));
         let mut to_load = self.to_load(trials, found);
         let pairs = to_load.iter().map(|trial| if let Noticed::Unsure(tests) = &found[&address(trial)] { tests.len() } else { 0 });
+        let mut reloaded = Reloaded::default();
         // A few load as fast as one, while the types are checked.
         if pairs.sum::<usize>() <= *WORKERS {
             thread::scope(|scope| {
                 let checked = scope.spawn(|| self.pool.check_at_once(&to_check));
-                self.load(command, (&to_load, &passed(found)), found, swept)?;
+                self.load(command, (&to_load, &passed(found)), found, (swept, &mut reloaded), Loads::Both)?;
                 join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()
             })?;
         } else {
             self.pool.check_at_once(&to_check)?;
-            to_load = self.to_load(trials, found);
-            self.load(command, (&to_load, &passed(found)), found, swept)?;
+            // The lines, and then the parts of those that turned out to be noticed. What is left of both goes
+            // into new workers at once, which takes as long as the longest of them.
+            let mut staying: HashSet<usize> = HashSet::new();
+            loop {
+                to_load = self.to_load(trials, found);
+                to_load.retain(|trial| staying.insert(address(trial)));
+                if to_load.is_empty() {
+                    break;
+                }
+                self.load(command, (&to_load, &passed(found)), found, (swept, &mut reloaded), Loads::Staying)?;
+            }
+            self.load(command, (&self.to_load(trials, found), &passed(found)), found, (swept, &mut reloaded), Loads::New)?;
         }
-        // The parts of the lines that turned out to be noticed.
-        self.load(command, (&self.to_load(trials, found), &passed(found)), found, swept)
+        // The parts of the lines that only turned out to be noticed there.
+        self.load(command, (&self.to_load(trials, found), &passed(found)), found, (swept, &mut reloaded), Loads::Both)
     }
 
     /// What the tests have to load again with: the parts of a line only once something noticed the line.
@@ -359,16 +370,23 @@ impl Attempts {
     }
 
     /// Load the tests again with the trials, and check the types of those in `passed` meanwhile.
-    fn load(&self, command: &Command, (trials, passed): (Trials, Trials), found: &mut Found, swept: &Swept) -> Result<()> {
+    fn load(
+        &self,
+        command: &Command,
+        (trials, passed): (Trials, Trials),
+        found: &mut Found,
+        known: (&Swept, &mut Reloaded),
+        loads: Loads,
+    ) -> Result<()> {
         if trials.is_empty() {
             return Ok(());
         }
         log(format!("making sure of {} of them, with test files that load again", trials.len()));
-        let known = trials.iter().map(|trial| found[&address(trial)].clone()).collect();
+        let before = trials.iter().map(|trial| found[&address(trial)].clone()).collect();
         let (bench, is_over) = (self.first()?, AtomicBool::new(false));
         let loaded = thread::scope(|scope| {
             let checked = scope.spawn(|| self.pool.check_until(passed, &is_over));
-            let loaded = bench.load(command, trials, known, swept, &self.sweeping(command));
+            let loaded = bench.load(command, trials, before, known, loads, &self.sweeping(command));
             is_over.store(true, Ordering::SeqCst);
             join_all(vec![checked]).into_iter().collect::<Result<Vec<()>>>()?;
             loaded

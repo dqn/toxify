@@ -340,13 +340,17 @@ struct Loading<'a> {
     /// The trials, counted from 0, and the test files that passed with each of them, but which do not count
     /// until they load in a new worker.
     passed: HashSet<(usize, String)>,
-    /// What is usual for the test files, as far as their loading again told.
-    usual: HashMap<String, Usual>,
+    reloaded: &'a mut Reloaded,
     /// Whether to run every test of a file, also the ones that do not reach the trial.
     is_whole: bool,
 }
 
 impl Loading<'_> {
+    /// Whether the test file takes so much longer than the start of a worker that only its own time counts.
+    fn is_lasting(&self, name: &str) -> bool {
+        self.swept.took.get(name).is_some_and(|took| *took >= LASTING)
+    }
+
     /// The tests of the file to leave out with all of the trials on, which are counted from 1.
     fn spare(&self, ids: &[usize], name: &str) -> HashSet<String> {
         let of = |id: &usize| self.swept.spare.get(&(address(&self.trials[id - 1]), name.to_owned())).cloned().unwrap_or_default();
@@ -390,8 +394,26 @@ fn pairs_of(
 /// The test files that use some code with how many modules each is away, and the files that none of them uses.
 pub type Users = (BTreeMap<String, usize>, HashSet<String>);
 
-/// The trials and test files that pass when they load again, and what is usual for those files.
-type Reloaded = (HashSet<(usize, String)>, HashMap<String, Usual>);
+/// What loading the test files again and again in the same workers told.
+#[derive(Default)]
+pub struct Reloaded {
+    /// The addresses of the trials, and the test files that passed with them.
+    passed: HashSet<(usize, String)>,
+    /// What is usual for the files.
+    usual: HashMap<String, Usual>,
+    /// The files that passed without a change while other workers ran them too.
+    beside: HashSet<String>,
+}
+
+/// What to load the test files for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Loads {
+    /// To learn what they notice, in workers that stay.
+    Staying,
+    /// To make sure of the rest, in new ones.
+    New,
+    Both,
+}
 
 /// What the modules of the copy use of each other.
 struct Modules {
@@ -862,30 +884,42 @@ impl Bench {
         Ok(Ran::Done(swept))
     }
 
-    /// Load the test files that `swept` is not sure of again with each trial on from the start, each in a
-    /// worker of its own. Returns what comes of each, where `found` is what is known.
+    /// Load the test files that `swept` is not sure of again with each trial on from the start. Returns what
+    /// comes of each, where `found` is what is known. `reloaded` goes from loads that stay to the new ones.
     pub fn load(
         &self,
         command: &Command,
         trials: &[Arc<Trial>],
         mut found: Vec<sweep::Noticed>,
-        swept: &Swept,
+        (swept, reloaded): (&Swept, &mut Reloaded),
+        loads: Loads,
         options: &RunOptions,
     ) -> Result<Vec<sweep::Noticed>> {
         let mut state = self.state.lock().unwrap();
         let plan = Plan::new(&self.copy.dir, None)?;
         let switching = self.switch(&mut state, &plan, trials)?;
-        let passed = (0..trials.len())
-            .flat_map(|index| {
-                swept.passed.iter().filter(move |(trial, _)| *trial == address(&trials[index])).map(move |(_, name)| (index, name.clone()))
-            })
-            .collect();
-        let mut loading =
-            Loading { plan, trials, switching: &switching, command, swept, options, passed, usual: HashMap::new(), is_whole: false };
+        let index_of: HashMap<usize, usize> = trials.iter().enumerate().map(|(index, trial)| (address(trial), index)).collect();
+        let passed_in = |passed: &HashSet<(usize, String)>| {
+            passed.iter().filter_map(|(trial, name)| Some((*index_of.get(trial)?, name.clone()))).collect::<HashSet<_>>()
+        };
+        let passed = passed_in(&swept.passed);
+        let mut loading = Loading { plan, trials, switching: &switching, command, swept, options, passed, reloaded, is_whole: false };
         self.put_others(&state, &loading, &mut found)?;
         let workers = options.workers.unwrap_or(*WORKERS);
-        self.load_shared(&mut state, &loading, &mut found, &|index, name| loading.passed.contains(&(index, name.to_owned())))?;
-        (loading.passed, loading.usual) = self.reload(&mut state, &loading, workers, &mut found)?;
+        if loads != Loads::New {
+            self.load_shared(&mut state, &loading, &mut found, &|index, name| {
+                !loading.is_lasting(name) && loading.passed.contains(&(index, name.to_owned()))
+            })?;
+            self.reload(&mut state, &mut loading, workers, &mut found)?;
+        }
+        if loads == Loads::Staying {
+            self.switch_back(&mut state, &switching)?;
+            return Ok(found);
+        }
+        let again = passed_in(&loading.reloaded.passed);
+        // What a long file passed with in the sweep did not load with it since then.
+        loading.passed.retain(|(_, name)| loading.swept.took.get(name).is_some_and(|took| *took >= LASTING));
+        loading.passed.extend(again);
         if !loading.passed.is_empty() {
             self.load_shared(&mut state, &loading, &mut found, &|index, name| loading.passed.contains(&(index, name.to_owned())))?;
         }
@@ -962,7 +996,7 @@ impl Bench {
     /// Load the test files that take long with several changes on at once, after the others, which notice most of
     /// what there is to notice.
     fn load_lasting(&self, state: &mut State, loading: &Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<()> {
-        let is_lasting = |name: &str| loading.swept.took.get(name).is_some_and(|took| *took >= LASTING);
+        let is_lasting = |name: &str| loading.is_lasting(name);
         let (places, reached) = (&loading.switching.places, &loading.swept.reached);
         let pairs = pairs_of(found, places, reached, &|_, _| false);
         let (lasting, quick): (Vec<Pair>, Vec<Pair>) = pairs.into_iter().partition(|(_, name)| is_lasting(name));
@@ -975,7 +1009,9 @@ impl Bench {
             loaded.add_loaded(found, places, false);
         }
         // What they do not pass with takes less when each change has a worker than in halves, one after another.
-        self.load_together(state, loading, &pairs_of(found, places, reached, &|_, name| is_lasting(name)), found)
+        // That holds for those as well that did not pass with others on before.
+        let may_share = |index: usize, name: &str| is_lasting(name) && !loading.passed.contains(&(index, name.to_owned()));
+        self.load_together(state, loading, &pairs_of(found, places, reached, &may_share), found)
     }
 
     /// Load the test files with all changes of each pair on at once, and leave out what passes.
@@ -1007,6 +1043,10 @@ impl Bench {
             self.load_together(state, loading, &pairs, found)?;
             let is_left = |id: &usize, name: &String| matches!(&found[id - 1], sweep::Noticed::Unsure(tests) if tests.contains(name));
             let halves = |(ids, name): Pair| {
+                // Each of those takes less in a worker of its own than in halves, one after another.
+                if loading.is_lasting(&name) {
+                    return Vec::new();
+                }
                 let left: Vec<usize> = ids.iter().copied().filter(|id| is_left(id, &name)).collect();
                 // One of them can be noticed, or how they go together.
                 let most = if left.len() == ids.len() { ids.len().div_ceil(2) } else { ids.len() };
@@ -1017,30 +1057,39 @@ impl Bench {
     }
 
     /// Load the test files that `found` is not sure of again and again in the same workers, which takes much
-    /// less for each than a worker of its own. Returns what passes there.
-    fn reload(&self, state: &mut State, loading: &Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<Reloaded> {
-        let (mut passed, mut usual) = Reloaded::default();
+    /// less for each than a worker of its own, and keep what passes there.
+    fn reload(&self, state: &mut State, loading: &mut Loading, workers: usize, found: &mut [sweep::Noticed]) -> Result<()> {
+        let mut passed: HashSet<(usize, String)> = HashSet::new();
         loop {
             let mut pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
             let is_quick = |name: &String| loading.swept.quick.get(name).is_none_or(|took| *took < LASTING);
-            pairs.retain(|(ids, name)| is_quick(name) && !passed.contains(&(ids[0] - 1, name.clone())));
+            let is_passed =
+                |pair: &(usize, String)| passed.contains(pair) || (loading.is_lasting(&pair.1) && loading.passed.contains(pair));
+            pairs.retain(|(ids, name)| is_quick(name) && !is_passed(&(ids[0] - 1, name.clone())));
             if loading.options.every_failure || pairs.len() < 2 * workers {
-                return Ok((passed, usual));
+                return Ok(());
             }
             // Each file first runs without a change, several times at once if it is going to.
             let counts = group_by(pairs.iter(), |(_, name)| name.clone());
             let first = counts.keys().map(|name| (Vec::new(), name.clone()));
             let beside = counts.iter().flat_map(|(name, pairs)| vec![(Vec::new(), name.clone()); pairs.len().min(workers).min(BESIDE) - 1]);
-            let pairs = first.chain(beside).chain(pairs.iter().cloned()).collect();
+            let pairs: Vec<Pair> = first.chain(beside).chain(pairs.iter().cloned()).collect();
+            let wanted = group_by(pairs.iter().filter(|(ids, _)| ids.is_empty()), |(_, name)| name.clone());
+            let wanted: HashMap<String, usize> = wanted.into_iter().map(|(name, pairs)| (name, pairs.len())).collect();
             loading.plan.reloads.set(true);
             let ran = self.run_pairs(state, loading, workers, pairs);
             loading.plan.reloads.set(false);
             let (notes, ran) = ran?;
-            passed.extend(notes.add_reloaded(found));
-            usual.extend(notes.usual);
+            let now = notes.add_reloaded(found);
+            loading.reloaded.passed.extend(now.iter().map(|(index, name)| (address(&loading.trials[*index]), name.clone())));
+            passed.extend(now);
+            let count = |name: &String| notes.unchanged.iter().filter(|one| *one == name).count();
+            let beside = wanted.iter().filter(|(name, wanted)| **wanted > 1 && count(name) == **wanted);
+            loading.reloaded.beside.extend(beside.map(|(name, _)| name.clone()));
+            loading.reloaded.usual.extend(notes.usual);
             // A test that does not end with a change ends the run for the others too.
             if !matches!(ran, Ran::Impossible) || notes.late.is_empty() {
-                return Ok((passed, usual));
+                return Ok(());
             }
         }
     }
@@ -1050,6 +1099,9 @@ impl Bench {
     fn pass_beside(&self, state: &mut State, loading: &Loading, workers: usize, found: &[sweep::Noticed]) -> Result<bool> {
         let pairs = pairs_of(found, &loading.switching.places, &loading.swept.reached, &|_, _| false);
         let names = distinct(pairs.iter().map(|(_, name)| name));
+        if names.iter().all(|name| loading.reloaded.beside.contains(name)) {
+            return Ok(true);
+        }
         let times = workers.min(BESIDE);
         if times < 2 || names.len() * times >= pairs.len() {
             return Ok(false);
@@ -1075,7 +1127,7 @@ impl Bench {
     fn run_pairs(&self, state: &mut State, loading: &Loading, workers: usize, pairs: Vec<Pair>) -> Result<(Notes, Ran<Sweep>)> {
         let Loading { plan, switching: Switching { places, whole, .. }, command, swept, options, .. } = loading;
         let load = |pair: Pair| {
-            let known = loading.usual.get(&pair.1).map(|usual| (usual.took, Some(usual.rounds)));
+            let known = loading.reloaded.usual.get(&pair.1).map(|usual| (usual.took, Some(usual.rounds)));
             let (took, rounds) =
                 known.unwrap_or_else(|| (swept.took.get(&pair.1).copied().unwrap_or(0.0), swept.rounds.get(&pair.1).copied()));
             Load { spare: loading.spare(&pair.0, &pair.1), took, rounds, pair }
@@ -1085,7 +1137,7 @@ impl Bench {
         let took = loads.iter().map(|load| load.took).fold(0.0, f64::max);
         let names: Vec<String> = loads.into_iter().map(|load| load.pair.1).collect();
         let names = if plan.reloads.get() { distinct(&names) } else { names };
-        let fits = names.iter().filter_map(|name| loading.usual.get(name)).map(|usual| usual.fits).min();
+        let fits = names.iter().filter_map(|name| loading.reloaded.usual.get(name)).map(|usual| usual.fits).min();
         let command = Command { tests: Some(names), ..(*command).clone() };
         let options = RunOptions { workers: Some(workers.min(fits.unwrap_or(workers))), ..(*options).clone() };
         let pace = Pace { workers: options.workers.unwrap_or(*WORKERS), patience: (took * 10.0) as usize + 15_000, helps: false };
