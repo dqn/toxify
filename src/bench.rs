@@ -908,10 +908,15 @@ impl Bench {
         self.put_others(&state, &loading, &mut found)?;
         let workers = options.workers.unwrap_or(*WORKERS);
         if loads != Loads::New {
-            self.load_shared(&mut state, &loading, &mut found, &|index, name| {
+            let is_shared = |loading: &Loading, index: usize, name: &str| {
                 !loading.is_lasting(name) && loading.passed.contains(&(index, name.to_owned()))
-            })?;
+            };
+            // What does not pass with others on is told sooner by workers that stay than in halves, each in a new one.
+            let pairs = pairs_of(&found, &switching.places, &swept.reached, &|index, name| is_shared(&loading, index, name));
+            self.load_together(&mut state, &loading, &pairs, &mut found)?;
             self.reload(&mut state, &mut loading, workers, &mut found)?;
+            let may_share = |index: usize, name: &str| is_shared(&loading, index, name) && !loading.reloaded.usual.contains_key(name);
+            self.load_shared(&mut state, &loading, &mut found, &may_share, &pairs)?;
         }
         if loads == Loads::Staying {
             self.switch_back(&mut state, &switching)?;
@@ -922,7 +927,7 @@ impl Bench {
         loading.passed.retain(|(_, name)| loading.swept.took.get(name).is_some_and(|took| *took >= LASTING));
         loading.passed.extend(again);
         if !loading.passed.is_empty() {
-            self.load_shared(&mut state, &loading, &mut found, &|index, name| loading.passed.contains(&(index, name.to_owned())))?;
+            self.load_shared(&mut state, &loading, &mut found, &|index, name| loading.passed.contains(&(index, name.to_owned())), &[])?;
         }
         let unsure = found.clone();
         self.load_lasting(&mut state, &loading, workers, &mut found)?;
@@ -1018,7 +1023,7 @@ impl Bench {
     /// Load the test files with all changes of each pair on at once, and leave out what passes.
     fn load_together(&self, state: &mut State, loading: &Loading, pairs: &[Pair], found: &mut [sweep::Noticed]) -> Result<()> {
         let pairs: Vec<Pair> = pairs.iter().filter(|(ids, _)| ids.len() > 1).cloned().collect();
-        if !pairs.is_empty() {
+        if !pairs.is_empty() && !loading.options.every_failure {
             let workers = loading.options.workers.unwrap_or(*WORKERS);
             self.run_pairs(state, loading, workers, pairs)?.0.leave_out_passed(found);
         }
@@ -1026,13 +1031,15 @@ impl Bench {
     }
 
     /// Load the test files with all changes on at once that `may_share` tells of, which are those that they most likely
-    /// pass with. One that keeps another from being reached is to be tried without that.
+    /// pass with. One that keeps another from being reached is to be tried without that. They did not pass with those
+    /// together that are in `tried`.
     fn load_shared(
         &self,
         state: &mut State,
         loading: &Loading,
         found: &mut [sweep::Noticed],
         may_share: &dyn Fn(usize, &str) -> bool,
+        tried: &[Pair],
     ) -> Result<()> {
         let Loading { switching: Switching { places, .. }, swept, options, .. } = loading;
         let mut pairs = pairs_of(found, places, &swept.reached, may_share);
@@ -1041,7 +1048,8 @@ impl Bench {
             if pairs.is_empty() || options.every_failure {
                 return Ok(());
             }
-            self.load_together(state, loading, &pairs, found)?;
+            let untried: Vec<Pair> = pairs.iter().filter(|pair| !tried.contains(pair)).cloned().collect();
+            self.load_together(state, loading, &untried, found)?;
             let is_left = |id: &usize, name: &String| matches!(&found[id - 1], sweep::Noticed::Unsure(tests) if tests.contains(name));
             let halves = |(ids, name): Pair| {
                 // Each of those takes less in a worker of its own than in halves, one after another.
