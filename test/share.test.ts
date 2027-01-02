@@ -106,6 +106,27 @@ test("adds", () => expect(all.slice(0, 12)).toEqual(${JSON.stringify(by.slice(0,
     expect(changes(stdout)).toEqual(Object.fromEntries(by.map((by) => [`${by + 1}: + -> -`, by > 12 ? "survived" : "killed"])));
   });
 
+  test("loads a file that takes long with several of them on at once", { timeout: 60_000 }, async ({ expect }) => {
+    // Each in a statement of its own, as those in the same one cannot be on at once.
+    const adds = `export const sums = (n: number) => {\n${numbers.map((by) => `  const by${by} = n + ${by};\n`).join("")}  return [${numbers.map((by) => `by${by}`).join(", ")}];\n};\n`;
+    for (const seen of [[], [16]]) {
+      using repo = new Repo({ "src/sums.ts": adds });
+      const loads = `${repo.dir}-loads`;
+      const checks = (by: number[]) => by.map((by) => `expect(all[${by - 1}]).toBe(${10 + by});`).join(" ");
+      repo.write({
+        "src/quick.test.ts": testOf('import { sums } from "./sums.ts";\nconst all = sums(10);', `test("adds some", () => { ${checks(numbers.slice(0, 8))} });`),
+        "src/slow.test.ts": testOf(
+          'import { appendFileSync } from "node:fs";\nimport { sums } from "./sums.ts";\nconst all = sums(10);',
+          `appendFileSync(${JSON.stringify(loads)}, "x");\ntest("waits", async () => {\n  await new Promise((resolve) => setTimeout(resolve, 1100));\n  ${checks(seen)}\n});`,
+        ),
+      });
+      const { stdout } = await repo.run(["run", "--json", "src/sums.ts", ...TAKES]);
+      expect(changes(stdout)).toEqual(noticed(...numbers.slice(8).filter((by) => !seen.includes(by))));
+      // Once without a change, and once with all eight that the other file does not notice.
+      if (seen.length === 0) expect(fs.readFileSync(loads, "utf8").length).toBeLessThan(8);
+    }
+  });
+
   test("goes on in another worker after one that spoils what follows", async ({ expect }) => {
     using repo = new Repo({
       "src/sums.ts": ADDS,
