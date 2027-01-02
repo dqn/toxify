@@ -438,9 +438,9 @@ const STARTING = 300;
 /** How many changes may leave something behind that a test fails for, until the test counts as one that passes
  *  only once. */
 const SPOILT = 3;
-/** From when on many workers are to share the tests of a file that starts processes, in milliseconds: for one
- *  test, and for all of them when one comes that takes some time. What is left of quick ones is done sooner here. */
-const WAITS = { test: 1000, file: 10_000, some: 200 };
+/** From how long a test takes on many workers are to share the tests of its file, which starts processes, in
+ *  milliseconds. Quicker ones are done sooner where they are, as other workers join. */
+const WAITS = 1000;
 /** For how many files at most. They load with each change for that. */
 const MOST_WAITING = 2;
 /** Where the workers of each test file tell each other what they do, by the project and the file, and how many
@@ -783,7 +783,7 @@ class SwitchingRunner extends Runner {
         own.step = "over";
         return;
       }
-      if (plan.waits.includes(this.file) && (own.took > WAITS.test || (this.spent > WAITS.file && own.took > WAITS.some)) && mayWait()) return this.leaveToOthers(own);
+      if (plan.waits.includes(this.file) && own.took > WAITS && mayWait()) return this.leaveToOthers(own);
       const within = [...reached].filter((place) => !run.outside.has(place)).flatMap((place) => plan.changes[place] ?? []);
       // With one that gives the same values, the test would run as it just did.
       own.queue = within.filter((id) => seen.get(id) !== true);
@@ -1762,7 +1762,17 @@ class SpreadRunner extends Runner {
     };
     const timer = this.id > 0 ? setInterval(look, 100) : this.from !== undefined ? setInterval(tellReached, 100) : undefined;
     try {
-      return await Promise.race([body(), late]);
+      for (let held = 1; ; held++) {
+        try {
+          return await Promise.race([body(), late]);
+        } catch (error) {
+          // A process that the test still waits for when its time is over can hang by itself too.
+          const isHeld = hasChildren() && /timed out/.test(String(error?.message));
+          if (this.id === 0 || this.isCut || held >= (wasEnded() ? MOST_HELD : isHeld ? 2 : 0)) throw error;
+          endLeftovers({ all: true });
+          this.started = performance.now();
+        }
+      }
     } finally {
       clearInterval(timer);
       clearInterval(measuring);

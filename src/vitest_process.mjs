@@ -420,7 +420,7 @@ function watch({ log, claims, patience, usual, spread }, onOver) {
         if (spread.includes(name)) {
           if (kind === "failing" || kind === "over") over.add(name);
           if (kind === "before") shared.set(`${name} ${test}`, more);
-          if (kind === "try") files.set(`${name} ${number} ${test}`, { kind, name, number, test, since: now });
+          if (kind === "try") files.set(`${name} ${number} ${test}`, { kind, name, number, test, worker: entry.at(-1), since: now, ended: 0 });
           if (kind === "tried" || kind === "loaded") files.delete(`${name} ${number} ${test}`);
           continue;
         }
@@ -438,7 +438,9 @@ function watch({ log, claims, patience, usual, spread }, onOver) {
     const mostOf = (one) => {
       // A test that begins without a change tells its own limit.
       if (one.kind === "begin") return one.number * 1.5;
-      if (one.kind !== "try" || one.test !== undefined) return Infinity;
+      if (one.kind !== "try" || one.test === "load") return Infinity;
+      // Only those that last are shared.
+      if (one.test !== undefined) return one.number === 0 ? Infinity : (shared.get(`${one.name} ${one.test}`) ?? Infinity) * AWAITED.alone.times + AWAITED.alone.more;
       // What fails for that in a load is loaded again, so that it need not wait for long.
       if (!patience) return limitOf(one) / 2;
       const { times, more } = String(one.number).includes(",") ? AWAITED.together : AWAITED.alone;

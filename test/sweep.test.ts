@@ -358,9 +358,9 @@ test("keeps the largest one too", () => expect(run("s", "1") + run("l", "5")).to
 test("is gone without a word", () => expect(run("g", "1", "gone")).toBe("1"));`,
       ),
     });
-    const { stdout } = await repo.run(["run", "--json", "src/clamp.ts:2", "--sub-literal", "n > most", "--to", "n >= most", "--", "vitest", "run"]);
+    const { stdout } = await repo.run(["run", "--json", "src/clamp.ts:2", "--sub-literal", "n > most", "--to", "n >= most", "--", "vitest", "run"], undefined, ONE_WORKER);
     expect(changes(stdout)).toEqual({ "2: n > most -> n >= most": "survived" });
-    // The second one and the last one run with it too, and then all load with it.
+    // More workers can join when it takes long. The second one and the last one run with it too, and then all load with it.
     expect(fs.readFileSync(runs, "utf8")).toBe(["s", "slsl", "gg", "sslg"].join(""));
   });
 
@@ -484,6 +484,29 @@ test("says something", async () => expect(await run(0, 6)).toContain("a"));`,
     // Spread, some tests wait at the same moment. One worker runs them one after another.
     const atOnce = Math.max(...waits.map(([from]) => waits.filter(([other, until]) => other <= from && from < until).length));
     expect([atOnce > 1, stderr.includes("over many workers")]).toEqual([WORKERS > 1, WORKERS > 1]);
+  });
+
+  test.skipIf(WORKERS < 2)("tries a test again when its process hangs once while many workers share the tests", { timeout: 180_000 }, async ({ expect }) => {
+    using repo = new Repo({ "a.txt": "" });
+    const files = waiting("");
+    // Each worker has a directory for temporary files of its own then.
+    const hung = `${repo.dir}-hung`;
+    const hang = `import fs from "node:fs";
+const isNew = () => {
+  try {
+    return fs.writeFileSync(${JSON.stringify(hung)}, "", { flag: "wx" }) === undefined;
+  } catch {
+    return false;
+  }
+};
+// Only with a change that no test notices.
+if (!steps([]).includes("f") && JSON.parse(fs.readFileSync(".git/maomao-plan.json", "utf8")).spread && isNew()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+`;
+    repo.commit({ "vitest.config.ts": STARTS, ...files, "src/main.ts": files["src/main.ts"] + hang });
+    const { stdout } = await repo.run(["run", "--json", "--whole-lines", "--commit", "HEAD", "--exclude", "src/main.ts", "--exclude", "vitest.config.ts"]);
+    expect(linesOf(stdout)).toMatchObject(said);
+    expect(fs.existsSync(hung)).toBe(true);
+    expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");
   });
 
   // Its tests wait for more than 30 seconds one after another, which leaves little of the usual time while other tests run.
