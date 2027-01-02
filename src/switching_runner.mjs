@@ -128,13 +128,14 @@ function turnOn(ids) {
   run.left = ids.length > 1 ? SHARED.reached : MOST;
   [run.rounds, run.next, run.since, run.isEndless] = [0, 0, performance.now(), false];
   const most = ids.length > 0 && run.usual !== undefined ? run.usual.took * PATIENCE.times + PATIENCE.more : Infinity;
-  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn, Number.isFinite(most) ? Date.now() + most : undefined]);
+  process.env.MAOMAO_RUN = JSON.stringify([[...run.on], apart, ++turn, Number.isFinite(most) ? Date.now() + most : undefined, run.seen && turn]);
 }
 
 /** Whether what ran with the changes did not end by itself. */
 const isLate = () => run.isEndless;
 
-/** What a process notes that had to end a loop. */
+/** What a process notes that had to end a loop. Besides, one that looks for changes that give the same values notes
+ *  a "+" when it starts and a "-" when it ends, both with the turn that it is for. */
 const ENDLESS = "endless";
 
 // A Node that a test starts again and again takes half as long when it finds what the one before compiled.
@@ -145,18 +146,23 @@ const apart = `${plan.log}-${worker}`;
 const sizeOfApart = () => fs.statSync(apart, { throwIfNoEntry: false })?.size ?? 0;
 if (run.read.file !== apart) run.read = { file: apart, size: sizeOfApart() };
 
-/** The places that they reached since the last call. */
+/** The places that they reached since the last call, and with `isSame`, whether a change gave the same values in
+ *  each process that reached its place. */
 function reachedApart() {
   // The file stays, as a process can have opened it and not written to it yet.
-  if (sizeOfApart() === run.read.size) return [];
+  if (sizeOfApart() === run.read.size) return Object.assign([], { isSame: () => false });
   const text = fs.readFileSync(apart, "latin1");
   const added = text.slice(run.read.size, text.lastIndexOf("\n") + 1);
   run.read.size += added.length;
   const notes = added.split("\n").filter(Boolean);
   if (notes.includes(ENDLESS)) run.isEndless = true;
-  const places = notes.filter((one) => one !== ENDLESS).map(Number);
+  const places = notes.filter((one) => /^\d/.test(one)).map(Number);
   for (const place of places) if (whole.has(place)) note("outside", place);
-  return places;
+  const ended = notes.filter((one) => one.startsWith("-")).map((one) => JSON.parse(one.slice(1))).filter(([of]) => of === turn);
+  const areOver = ended.length > 0 && ended.length === notes.filter((one) => one === `+${turn}`).length;
+  const reaching = (place) => ended.filter(([, reached]) => reached.includes(place));
+  const isSame = (id, place) => areOver && reaching(place).length > 0 && reaching(place).every(([, , same]) => same.includes(id));
+  return Object.assign(places, { isSame });
 }
 
 /** The modules of Node that reach nothing outside of a process, those that this one loads, and what in the code of
@@ -225,7 +231,7 @@ function processes() {
  *  `since`, only those count that started in that turn. */
 async function memoryOfProcesses(since) {
   const rows = [];
-  const mark = since === undefined ? undefined : `${JSON.stringify(apart)},${since}]`;
+  const mark = since === undefined ? undefined : `${JSON.stringify(apart)},${since},`;
   const own = new Set(mark ? [] : [process.pid]);
   if (fs.existsSync("/proc/self/status")) {
     for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
@@ -700,11 +706,12 @@ class SwitchingRunner extends Runner {
       for (let tries = 0; tries < 20 && hasChildren(); tries++) await pause(5);
     }
     const { reached, seen } = run;
-    for (const place of reachedApart()) {
+    const [within, places] = [new Set(reached), reachedApart()];
+    for (const place of new Set(places)) {
       reached?.add(place);
-      // What another process makes of them stays there.
-      for (const id of plan.changes[place] ?? []) seen?.delete(id);
       this.hasChildren = true;
+      if (!seen) continue;
+      for (const id of plan.changes[place] ?? []) seen.set(id, places.isSame(id, place) && (!within.has(place) || seen.get(id) === true));
     }
     if (isLate()) note("late", this.file, this.test.id);
     const { rounds } = run;

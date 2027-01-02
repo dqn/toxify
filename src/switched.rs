@@ -298,13 +298,14 @@ function {NAME}(place) {{
 }}
 function {NAME}_start() {{
   if (globalThis.{NAME}_run) return ({NAME}_own = globalThis.{NAME}_run);
-  // In a process that a test started, its environment tells which change is on, where to note this, and until
-  // when it may go on, which nothing else can end while the test waits for the process.
+  // In a process that a test started, its environment tells which change is on, where to note this, until when it
+  // may go on, which nothing else can end while the test waits for the process, and for which run of a test it is
+  // to tell which changes give the same values.
   const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
-  const [all, file, , until] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
+  const [all, file, , until, looking] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
   const on = new Map(all);
   const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
-  const seen = new Set();
+  const noted = new Set();
   const states = [];
   let left = 1e6;
   let [rounds, next, isEndless] = [0, 0, false];
@@ -319,14 +320,24 @@ function {NAME}_start() {{
     throw new Error("maomao: it does not end");
   }};
   const reach = (place) => {{
-    if (!seen.has(place)) note(place);
-    seen.add(place);
+    if (!noted.has(place)) note(place);
+    noted.add(place);
     if (!on.has(place)) return (states[place] = 0);
     go();
     if (left-- < 0) throw new Error("maomao: reached too often");
     return on.get(place);
   }};
-  return ({NAME}_own = globalThis.{NAME}_run = {{ values: new Map(), states, reach, go }});
+  let seen;
+  if (looking) {{
+    seen = new Map();
+    // One that ends without the second note tells nothing.
+    appendFileSync(file, `+${{looking}}\n`);
+    process.on("exit", () => {{
+      const same = [...seen].filter(([id, isSame]) => id > 0 && isSame).map(([id]) => id);
+      appendFileSync(file, `-${{JSON.stringify([looking, [...noted], same])}}\n`);
+    }});
+  }}
+  return ({NAME}_own = globalThis.{NAME}_run = {{ values: new Map(), seen, states, reach, go }});
 }}
 function {NAME}_value(id, make) {{
   const {{ values }} = {NAME}_own;
@@ -845,6 +856,8 @@ export { SHARED as shared };
         let found =
             switched("a.js", &text, &edits.iter().collect::<Vec<_>>(), &(1..=200).collect::<Vec<_>>(), 1, Path::new("out")).unwrap();
         assert!(found.text.starts_with("export const f = (a, c) => {\n  if (__maomao(1)) {a.b(c);"));
-        assert!(found.text.len() < 80 * 200 + text.len(), "{}", found.text.len());
+        // Apart from what every file gets once.
+        let each = (found.text.len() - text.len() - switch(Path::new("out")).len()) / 200;
+        assert!(each < 70, "{each}");
     }
 }

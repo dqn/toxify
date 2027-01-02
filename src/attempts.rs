@@ -250,7 +250,7 @@ impl Attempts {
         let parts: HashMap<usize, usize> = each
             .iter()
             .enumerate()
-            .flat_map(|(line, trial)| trial.variants.iter().filter_map(move |part| Some((address(part), line))))
+            .flat_map(|(line, trial)| trial.variants.iter().map(move |part| (address(part), line)))
             .filter_map(|(part, line)| Some((*index_of.get(&part)?, line)))
             .collect();
         let mut checked: HashSet<usize> = HashSet::new();

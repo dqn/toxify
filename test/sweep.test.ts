@@ -340,6 +340,50 @@ test("knows small ones", () => expect(sizeOf("small")).toBe(1));`,
     expect(fs.readFileSync(runs, "utf8")).toBe("ssslllsl");
   });
 
+  test("does not try a change with a test for whose processes it gives the same values", async ({ expect }) => {
+    using repo = new Repo({ "src/clamp.ts": "export const clamp = (n: number, most: number) => {\n  if (n > most) return most;\n  return n;\n};\n" });
+    const runs = `${repo.dir}-runs`;
+    repo.write({
+      "src/main.ts": `import { appendFileSync, writeSync } from "node:fs";
+import { clamp } from "./clamp.ts";
+const [name, n, isGone] = process.argv.slice(2);
+appendFileSync(${JSON.stringify(runs)}, name!);
+writeSync(1, String(clamp(Number(n), 5)));
+if (isGone) process.kill(process.pid, "SIGKILL");
+`,
+      "src/clamp.test.ts": testOf(
+        'import { spawnSync } from "node:child_process";\nconst run = (...args: string[]) => spawnSync(process.execPath, ["src/main.ts", ...args], { encoding: "utf8" }).stdout;',
+        `test("keeps a small one", () => expect(run("s", "1")).toBe("1"));
+test("keeps the largest one too", () => expect(run("s", "1") + run("l", "5")).toBe("15"));
+test("is gone without a word", () => expect(run("g", "1", "gone")).toBe("1"));`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/clamp.ts:2", "--sub-literal", "n > most", "--to", "n >= most", "--", "vitest", "run"]);
+    expect(changes(stdout)).toEqual({ "2: n > most -> n >= most": "survived" });
+    // The second one and the last one run with it too, and then all load with it.
+    expect(fs.readFileSync(runs, "utf8")).toBe(["s", "slsl", "gg", "sslg"].join(""));
+  });
+
+  test.for([
+    ["in little time", 0],
+    ["in much time", 1100],
+  ] as const)("does not take a change for one that no test notices when another one makes up for it %s", async ([, ms], { expect }) => {
+    const names = ["a", "b", "c", "d"];
+    using repo = new Repo({
+      "src/shift.ts": `export const shift = (n: number) => {\n${names.map((name) => `  const ${name} = n + 3;\n  n = ${name} - 3;\n`).join("")}  return n;\n};\n`,
+      "src/shift.test.ts": testOf(
+        'import { shift } from "./shift.ts";',
+        `test("is back", async () => {
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(shift(1)).toBe(1);
+});
+test("waits", () => new Promise((resolve) => setTimeout(resolve, ${ms})));`,
+      ),
+    });
+    const { stdout } = await repo.run(["run", "--json", "src/shift.ts:2-9", "--sub-literal", "3", "--to", "4", "--", "vitest", "run", "--bail", "1"]);
+    expect(Object.values(changes(stdout))).toEqual(Array.from({ length: 8 }, () => "killed"));
+  });
+
   test("makes sure of many changes at the same time when a test file does not fail beside itself", async ({ expect }) => {
     const names = ["a", "b", "c", "d"];
     using repo = new Repo({
@@ -704,18 +748,24 @@ console.log(size(3));
     expect(fs.readFileSync(path.join(repo.tmp, "../starts"), "utf8")).toBe("x");
   });
 
-  test("goes on without a change that a test does not end with after many that it ends itself", async ({ expect }) => {
+  test("goes on without many changes that tests do not end with", async ({ expect }) => {
+    const names = ["a", "b", "c", "d", "e", "f", "g"];
     using repo = new Repo({
-      "src/counts.ts": `${COUNTS}export const most = () => 3;\nexport const last = () => 4;\n`,
-      "src/call.ts": `${CALLS}export const walk = (most: number) => {\n  let at = 0;\n  while (at !== most) at++;\n  return at;\n};\n`,
-      "src/counts.test.ts": testOf(
-        'import { call, walk } from "./call.ts";\nimport { last, most } from "./counts.ts";',
-        'test.each(["a", "b", "c", "d", "e", "f"])("counts %s", (name) => expect(call(name)).toBe(3));\ntest("walks", () => expect(walk(most())).toBe(3));\ntest("walks on", () => expect(walk(last())).toBe(4));',
+      "src/most.ts": names.map((name) => `export const ${name} = () => {\n  return 3;\n};\n`).join(""),
+      "src/walk.ts": "export const walk = (most: number) => {\n  let at = 0;\n  while (at !== most) at++;\n  return at;\n};\n",
+      // The last one is tried once the others are left out.
+      ...Object.fromEntries(
+        names.slice(0, -1).map((name) => [
+          `src/${name}.test.ts`,
+          testOf(
+            `import { g, ${name} } from "./most.ts";\nimport { walk } from "./walk.ts";`,
+            `test("walks", () => expect(walk(${name}())).toBe(3));\n${name === "f" ? 'test("walks on", () => expect(walk(g())).toBe(3));' : ""}`,
+          ),
+        ]),
       ),
     });
-    const subs = [["at < n", "true"], ["=> 3", "=> -1"], ["=> 4", "=> -1"]].flatMap(([from, to]) => ["--sub-literal", from!, "--to", to!]);
-    const { stdout, stderr } = await repo.run(["run", "--json", "src/counts.ts", ...subs], undefined, ONE_WORKER);
-    expect(Object.values(changes(stdout))).toEqual(Array.from({ length: 8 }, () => "timeout"));
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/most.ts", "--sub-literal", "return 3", "--to", "return -1"]);
+    expect(Object.values(changes(stdout))).toEqual(names.map(() => "timeout"));
     expect(stderr).not.toContain("with the tests that run them");
   });
 });
