@@ -8,7 +8,6 @@ import { threadId } from "node:worker_threads";
 import * as vitest from "VITEST";
 
 const { performance, setImmediate, setTimeout, clearTimeout, setInterval, clearInterval, process } = globalThis;
-const Runner = vitest.TestRunner ?? vitest.VitestTestRunner;
 const plan = JSON.parse(fs.readFileSync("PLAN", "utf8"));
 const log = fs.openSync(plan.log, "a");
 /** A byte for each change, which is 1 once a test noticed it, and 2 when it is not to be tried. */
@@ -20,6 +19,27 @@ const note = (...entry) => fs.writeSync(log, `${JSON.stringify([...entry, worker
 const byte = Buffer.alloc(1);
 const stateOf = (id) => (fs.readSync(noticed, byte, 0, 1, id) === 1 ? byte[0] : 0);
 const isOpen = (id) => stateOf(id) === 0 || (stateOf(id) === 1 && plan.every);
+
+/** What a test has that takes away from other processes what the code with changes needs to tell what it reaches. */
+const TAKES_PROCESS = /\bprocess\s*=(?!=)|\bdelete\s+\w+\.process\b/;
+
+/** Have each Node that starts from now on keep that before anything else runs. */
+function keepProcess() {
+  const file = `${plan.claims}/process.cjs`;
+  const option = `--require ${JSON.stringify(file)}`;
+  const { NODE_OPTIONS: options = "" } = process.env;
+  if (options.includes(option)) return;
+  fs.writeFileSync(`${file}-${worker}`, "globalThis.__maomao_process = process;\n");
+  fs.renameSync(`${file}-${worker}`, file);
+  process.env.NODE_OPTIONS = `${options} ${option}`.trim();
+}
+
+class Runner extends (vitest.TestRunner ?? vitest.VitestTestRunner) {
+  onBeforeCollect(paths) {
+    if (fs.existsSync(paths[0]) && TAKES_PROCESS.test(fs.readFileSync(paths[0], "utf8"))) keepProcess();
+    return super.onBeforeCollect?.(paths);
+  }
+}
 
 /** The places that are each for a file as a whole, with that file. The changes there are in what loads instead of it. */
 const whole = new Map(plan.whole);

@@ -664,6 +664,20 @@ export const add = (a: number, b: number) => {
     expect(stdout).toContain("not \ufffd but");
   });
 
+  test("tries a change in a process in which a test takes away what Node gives", async ({ expect }) => {
+    const program = (rest: string) => `globalThis.process = undefined;\nconst { one } = await import("./src/one.ts");\n${rest}`;
+    using repo = new Repo({
+      "src/one.ts": "export const one = () => 1;\nexport const two = () => 2;\n",
+      "src/one.test.ts": testOf(
+        'import { execFileSync } from "node:child_process";\nimport { two } from "./one.ts";',
+        `test("is one", () => expect(String(execFileSync(process.execPath, ["--input-type=module", "--eval", ${JSON.stringify(program("console.log(one());"))}]))).toBe("1\\n"));\ntest("is two", () => expect(two()).toBe(2));`,
+      ),
+    });
+    const { stdout, stderr } = await repo.run(["run", "--json", "src/one.ts"]);
+    expect(changes(stdout)).toEqual({ "1: 1 -> 2": "killed", "2: 2 -> 3": "killed" });
+    expect(stderr).not.toContain("failing without a change");
+  });
+
   test("goes on with the other test files while one does not end with a change", async ({ expect }) => {
     using repo = new Repo({
       "src/steps.ts": "export const steps = () => {\n  return 3;\n};\nexport const add = (a: number, b: number) => {\n  return a + b;\n};\nexport const less = (a: number) => {\n  return a - 1;\n};\n",

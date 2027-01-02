@@ -301,8 +301,9 @@ function {NAME}_start() {{
   // In a process that a test started, its environment tells which change is on, where to note this, until when it
   // may go on, which nothing else can end while the test waits for the process, and for which run of a test it is
   // to tell which changes give the same values.
-  const {{ appendFileSync }} = process.getBuiltinModule("node:fs");
-  const [all, file, , until, looking] = JSON.parse(process.env.MAOMAO_RUN ?? "[[]]");
+  const node = globalThis.__maomao_process ?? process;
+  const {{ appendFileSync }} = node.getBuiltinModule("node:fs");
+  const [all, file, , until, looking] = JSON.parse(node.env.MAOMAO_RUN ?? "[[]]");
   const on = new Map(all);
   const note = (place) => (file ? appendFileSync(file, place + "\n") : appendFileSync({out}, JSON.stringify(["outside", place]) + "\n"));
   const noted = new Set();
@@ -332,7 +333,7 @@ function {NAME}_start() {{
     seen = new Map();
     // One that ends without the second note tells nothing.
     appendFileSync(file, `+${{looking}}\n`);
-    process.on("exit", () => {{
+    node.on("exit", () => {{
       const same = [...seen].filter(([id, isSame]) => id > 0 && isSame).map(([id]) => id);
       appendFileSync(file, `-${{JSON.stringify([looking, [...noted], same])}}\n`);
     }});
